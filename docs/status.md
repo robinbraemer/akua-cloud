@@ -21,7 +21,7 @@ Each point has an automatic test that uses akua the way a person would.
 
 | | |
 | --- | --- |
-| **Next** | Move a cloud from the laptop to a server, with its data |
+| **Next** | Let a cloud grow out of the laptop: add a server, move the data, take the laptop out again. The laptop becomes a machine like any other |
 | **Before real use** | Encrypt everything in the bucket. Dangerous steps only with your fingerprint, and a second way on paper. Keep running while the bucket is out of reach. Remove an app, remove a server |
 | **For a first real cloud** | Own domain with HTTPS and rules for who may enter. Rebuild everything from a backup. Logs, metrics, warnings. The whole cloud described in one file. Workers that may run commands on servers |
 | **After that** | Own building blocks for apps, for example Postgres on object storage. Own rules for who may deploy. Propose and approve versions |

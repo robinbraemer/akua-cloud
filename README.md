@@ -2,7 +2,7 @@
 
 **Your own cloud for Cloudflare Workers and Durable Objects. On your laptop in seconds, on your servers when you need it.**
 
-One program turns a Mac, or a few Linux servers, into a cloud that runs the Worker project you already have. With two servers, one may die and no confirmed write is lost. No Kubernetes, no Docker, no YAML.
+One program turns a Mac, or a few Linux servers, into a cloud for the Worker project you already have: JavaScript or TypeScript, with its database built in. With two servers, one may die and no confirmed write is lost. No Kubernetes, no Docker, no YAML.
 
 ```sh
 akua up          # a whole cloud on this laptop. No account, no questions
@@ -68,15 +68,17 @@ You need Linux servers with systemd that reach each other on UDP port 7443, and 
 export AKUA_HOME=~/.config/akua-servers
 akua
 
-# on the first server
-sudo AKUA_BUCKET=s3://… S3_ENDPOINT=https://… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… akua up --owner YOUR_KEY
+# on the first server, with the program built for Linux
+sudo AKUA_BUCKET=s3://… S3_ENDPOINT=https://… \
+  AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
+  ./akua up --owner YOUR_KEY
 
 # on your laptop, with the address the server printed
 akua deploy --server ADDRESS
 akua invite
 
 # on the second server, with the invitation. It is valid for an hour, for one server
-sudo akua up INVITATION
+sudo ./akua up INVITATION
 ```
 
 Now switch one off. `akua` on your laptop tells you what is still running and what to do. Everything about running it day to day is in [operations](docs/operations.md).

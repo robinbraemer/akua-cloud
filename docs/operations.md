@@ -34,7 +34,9 @@ The JSON has `state`, `summary`, `apps`, `may_lose_a_server`, `servers` and `tod
 **Remove one for good:** there is no command yet. Switch it off, and it stays in the list as gone. It still knows the keys of your bucket, so replace them at your provider and give every remaining server the new ones:
 
 ```sh
-sudo AKUA_BUCKET=… S3_ENDPOINT=… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… akua up
+sudo AKUA_BUCKET=… S3_ENDPOINT=… \
+  AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
+  ./akua up
 ```
 
 **Change the bucket:** not possible yet once apps are online.

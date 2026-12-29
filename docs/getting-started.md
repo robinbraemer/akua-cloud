@@ -88,7 +88,9 @@ It prints a command that already contains your public key.
 **2. On the first server**, run it with the details of your bucket:
 
 ```sh
-sudo AKUA_BUCKET=s3://my-bucket S3_ENDPOINT=https://… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… ./akua up --owner YOUR_KEY
+sudo AKUA_BUCKET=s3://my-bucket S3_ENDPOINT=https://… \
+  AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
+  ./akua up --owner YOUR_KEY
 ```
 
 It checks the bucket, sets up two systemd services and prints the address of the server. If your provider wants a region, add `AWS_REGION=…`.

@@ -1,6 +1,6 @@
 # Architecture
 
-The base is the same on every machine: two programs and the disk. Everything else stands on it as a script.
+Look inside any machine of the cloud and you find the same: two programs and the disk. That is the base. Everything else stands on it as a script.
 
 <p>
 <picture>
@@ -61,10 +61,10 @@ A Durable Object lives on exactly one machine at a time and has its own SQLite d
 
 <p>
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/failure-narrow-dark.svg">
-  <source media="(max-width: 600px)" srcset="images/failure-narrow.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="images/failure-dark.svg">
-  <img width="100%" src="images/failure.svg" alt="Every write is on two machines before it counts. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/failure-steps-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="images/failure-steps-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="images/failure-steps-dark.svg">
+  <img width="100%" src="images/failure-steps.svg" alt="Every write is on two machines before it counts. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.">
 </picture>
 </p>
 

@@ -1,10 +1,10 @@
 # Getting started
 
-First one machine, then more. The steps are the same wherever the machines are.
+You need one computer to begin with. After that, just add machines.
 
 ## Build it
 
-There is no download yet.
+There is no download yet, so you build it once.
 
 ```sh
 sh scripts/build.sh
@@ -28,7 +28,7 @@ akua deploy examples/guestbook
 akua open guestbook
 ```
 
-`akua open` shows `http://guestbook.localhost:4400` and stays in the foreground. Names under `localhost` point to your own machine, so nothing has to be set up. Without a name, `akua open` shows the only app there is, or a list.
+`akua open` shows `http://guestbook.localhost:4400` and stays in the foreground. Names under `localhost` point to your own machine, so nothing has to be set up. Without a name, `akua open` shows the only app there is, or a list. If port 4400 is taken, add `--port 4401` and use that number below.
 
 Try to break it. In a second terminal, sign the guestbook, kill the runtime the hard way and look again:
 

@@ -1,6 +1,8 @@
 # Operations
 
-`akua` on your own machine is the place to look. It asks whichever machine of the cloud answers first.
+What you do once your cloud runs. Mostly: nothing.
+
+Type `akua` on your own machine to see how it is. It asks whichever machine of the cloud answers first.
 
 ```sh
 akua            # what runs, may a server fail, what is there to do

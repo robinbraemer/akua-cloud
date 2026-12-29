@@ -1,6 +1,6 @@
 # Security
 
-What protects a cloud today, and where it does not yet. Nobody outside the project has reviewed it. Do not put anything in it that must not leak.
+What protects your cloud today, and what does not yet. Nobody outside the project has reviewed it, so do not put anything in it that must not leak.
 
 ## Who may do what
 

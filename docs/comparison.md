@@ -1,6 +1,6 @@
 # What belongs where
 
-akua is a base. It does not replace what you know, it gives most of it a place: some things stand in front of it, most stand on top, and some are better off somewhere else. Facts about others link to their own pages, read on December 29, 2026.
+akua does not want to replace what you know. Most of it has a place here: some things stand in front, most stand on top, and some are better off somewhere else, and then we say so. Facts about others link to their own pages, read on December 29, 2026.
 
 ## In front: Cloudflare
 

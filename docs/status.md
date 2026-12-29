@@ -1,6 +1,6 @@
 # Status and roadmap
 
-As of December 29, 2026. Nobody uses akua in production, including us.
+As of December 29, 2026. Nobody uses akua in production, not even us. This page says what we have tried, what we have not, and what comes next.
 
 ## What works
 
@@ -55,6 +55,7 @@ All on one Mac, so they compare things with each other and say little about mach
 | How long from `akua up` to the first page? | 1.1 to 2.3 s | Mac, `akua` already built, sample app, nothing running before | 3 |
 | How long until a first Linux machine and its app are online? | 1.0 s | Linux machine in OrbStack, bucket next door, `akua` already there | 1 |
 | Do confirmed writes survive a dead machine? | 4,563 orders confirmed, 0 missing, longest pause 6.2 s | Two machines. Orders without a pause, then network off, processes killed, machine off | 1 |
+| Does it also work without a bucket, on the disks of the machines alone? | 4,635 orders confirmed, 0 missing, longest pause 5.5 s | An experiment, not in this repository. The same test, with a small store of our own on three virtual machines instead of the bucket | 1 |
 | The same with an earlier version | 3,771 confirmed, 0 missing, longest pause 6.0 s | the same | 1 |
 | Do visitors notice deploys of other apps and broken deploys? | 6,028 and 488 pages in two tests, 0 errors | One and two machines, page loaded over and over | 1 each |
 | How long does cello need to return after `kill -9`? | 1.1 and 1.5 s | Mac, all confirmed data there | 2 |

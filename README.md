@@ -12,9 +12,9 @@
 It's called akua. Start it on a computer you have, and that computer is a cloud: you deploy an app with one command, and it runs. Start it on more of them, and together they are still one cloud. Your apps don't have to know which machine they are on.
 
 ```sh
-akua up          # this machine is a cloud now
-akua deploy      # your app is online
-akua open        # there it is, and only you can see it
+akua up      # this is a cloud now
+akua deploy  # your app is online
+akua open    # only you can see it
 ```
 
 You write apps the way you do for Cloudflare Workers.

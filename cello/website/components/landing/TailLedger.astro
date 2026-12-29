@@ -1,0 +1,88 @@
+---
+import {
+  table,
+  tableBody,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { TAIL_LEDGER, VERIFY_STACK } from "./copy";
+import { join, s, sx } from "./styles";
+---
+
+<section id="benchmarks" class={join(sx(s.section), sx(s.sectionDivider))} aria-labelledby="cl-ledger-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.sectionTopRow)}>
+      <div>
+        <p class={sx(s.kicker)}>Benchmarks, cost &amp; verification</p>
+        <h2 id="cl-ledger-title" class={sx(s.h2)}>
+          3.3× faster DO writes. 86×–216× cheaper at scale.
+        </h2>
+        <p class={sx(s.lede)}>
+          Measured head-to-head against <code>celld 0.6.3</code> and Cloudflare's{" "}
+          <code>workerd</code> on Linux x86_64, plus continuous fleet chaos lab
+          testing with live node kills.
+        </p>
+      </div>
+      <a href="/concepts/testing" class={sx(s.link)}>
+        Read testing &amp; benchmarks →
+      </a>
+    </div>
+
+    <div class={sx(s.benchChartWrap)}>
+      <img
+        src="/cello-0.5.1-benchmarks.svg"
+        alt="Cello 0.5.1 speed, serving RSS memory, and monthly fleet cost compared against celld 0.6.3, workerd, and Cloudflare Durable Objects"
+        class={sx(s.benchChartImg)}
+        loading="lazy"
+      />
+    </div>
+
+    <div class={sx(s.benchSplit)}>
+      <div class={sx(s.ledgerCard)}>
+        <table class={table()}>
+          <thead class={tableHeader()}>
+            <tr class={tableRow()}>
+              <th scope="col" class={join(tableHead(), sx(s.ledgerHead))}>Measurement</th>
+              <th scope="col" class={join(tableHead(), sx(s.ledgerHead))}>Result</th>
+              <th scope="col" class={join(tableHead(), sx(s.ledgerHead))}>Condition</th>
+            </tr>
+          </thead>
+          <tbody class={tableBody()}>
+            {
+              TAIL_LEDGER.map((row) => (
+                <tr class={tableRow()}>
+                  <th scope="row" class={join(sx(s.ledgerCell), sx(s.ledgerMetric))}>
+                    {row.measurement}
+                  </th>
+                  <td class={join(sx(s.ledgerCell), sx(s.ledgerVal))}>
+                    {row.result}
+                  </td>
+                  <td class={sx(s.ledgerCell)}>
+                    {row.condition}
+                  </td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class={sx(s.verifyStack)}>
+        {
+          VERIFY_STACK.map((item) => (
+            <div class={sx(s.verifyItem)}>
+              <h3 class={sx(s.h3)}>{item.title}</h3>
+              <p class={sx(s.verifyDesc)}>
+                {item.desc}{" "}
+                <a href={item.href} class={sx(s.link)}>
+                  {item.link}
+                </a>
+              </p>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>

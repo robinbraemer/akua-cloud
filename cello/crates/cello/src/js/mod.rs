@@ -1,0 +1,18397 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
+// Modified by Ryuz Corp (Cello): node:crypto scrypt; container exec resize op; cross-isolate RPC stubs and streams; test-only fake exec ops; fake kill completion op; exec reads survive their subscribing event; per-node Workers Cache API ops; tenant egress policy; D1 export operator-ingress marker; stateless attribution tokens; reaction-aware request resources; fake close/signal completion ops; binding-forgery enforcement; trusted cell RPC; Queue DLQ forward host op; DLQ forward caller identity; WebSocket and TCP socket ownership; receiver-held stream lifetime; deployment cache scope key; share the /bundle tree per deployment generation.; cancelled requests reject pending ops so co-awaiters settle (upstream #317); answered drivers poll while waitUntil background is outstanding (upstream #300); refused handoffs reject instead of dropping resolvers (upstream #309); facet adoption drops the restored flag (upstream #292); background expiry for orphaned drives (upstream #275); unrefed AbortSignal.timeout timer (upstream #306); loader-fetch 101 webSocket join (upstream #305); nodejs process.env population (upstream #296); writable request /tmp files (upstream #280); synchronous loader abort publish (upstream #281); tenant fetch trusts the shared TLS roots (upstream #230); __traceparent op for handler-visible trace context (upstream #313); incoming fetch answers record their HTTP status for spans (upstream #285); response body pumps stream past the background budget (upstream #275).
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
+// The raw V8 adapter and its child modules remain outside the Actor execution
+// domain. The Actor-reachable wake and WebSocket state is injected through
+// HostServices.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+//! The JS engine: rusty_v8 directly. One isolate per cell.
+//!
+//! This slice runs actual Durable Objects: the worker's default-export `fetch`
+//! receives an `env` whose bindings are DO namespaces; `env.NS.get(id).fetch()`
+//! instantiates the exported DO class (once per id) with a `state` whose
+//! `storage` is backed by the cell's SQLite (crate::storage). DO storage is
+//! async in JS, synchronous underneath — the ops are sync Rust, wrapped in
+//! `async` by the JS harness.
+use crate::asyncrt;
+use crate::storage;
+use anyhow::{anyhow, Context as _, Result};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use v8::{ValueDeserializerHelper, ValueSerializerHelper};
+
+#[path = "ops/input_gate_lifecycle.rs"]
+pub(crate) mod input_gate_lifecycle;
+use input_gate_lifecycle::{CrossEntryGateClaim, CrossEntryGateClaims};
+
+pub use crate::engine_api::answer_ticket;
+pub use crate::engine_api::d1_cell_scope;
+pub(crate) use crate::engine_api::decode_durable_object_id;
+pub(crate) use crate::engine_api::durable_object_id_for_name;
+pub(crate) use crate::engine_api::durable_object_id_hex;
+pub(crate) use crate::engine_api::durable_object_id_hmac;
+pub(crate) use crate::engine_api::durable_object_id_key;
+pub(crate) use crate::engine_api::fail_in_turn_error;
+pub use crate::engine_api::failed_write_position;
+pub use crate::engine_api::handler_budget;
+pub use crate::engine_api::kv_cell_scope;
+pub(crate) use crate::engine_api::namespace_key;
+pub use crate::engine_api::next_do_request_id;
+pub use crate::engine_api::next_request_id;
+pub use crate::engine_api::parse_request_id;
+pub use crate::engine_api::queue_cell_scope;
+pub use crate::engine_api::request_id_string;
+pub use crate::engine_api::CellOverloaded;
+pub use crate::engine_api::Compat;
+pub use crate::engine_api::FailedInTurn;
+pub use crate::engine_api::FederatedCredentialBinding;
+pub use crate::engine_api::GatedAnswer;
+pub use crate::engine_api::HttpChunkStream;
+pub use crate::engine_api::HttpResponse;
+pub use crate::engine_api::HttpResponseWebSocket;
+pub use crate::engine_api::ModuleSource;
+pub use crate::engine_api::OidcTokenBinding;
+pub use crate::engine_api::QueueBatch;
+pub use crate::engine_api::QueueBinding;
+pub use crate::engine_api::QueueContentType;
+pub use crate::engine_api::QueueDispatchResult;
+pub use crate::engine_api::QueueMessage;
+pub use crate::engine_api::QueueMetrics;
+pub use crate::engine_api::QueueOutcome;
+pub use crate::engine_api::QueueRetryBatch;
+pub use crate::engine_api::QueueRetryMessage;
+pub use crate::engine_api::RequestBody;
+pub use crate::engine_api::RequestId;
+pub use crate::engine_api::RpcData;
+pub use crate::engine_api::RpcOutcome;
+pub use crate::engine_api::SendEmailBinding;
+pub use crate::engine_api::VersionMetadataBinding;
+pub use crate::engine_api::WorkerConfigOptions;
+pub use crate::engine_api::WorkflowBinding;
+pub use crate::engine_api::WsTarget;
+pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
+pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
+pub(crate) use crate::host_channels::outbound_ws_tx;
+pub use crate::host_channels::set_asset_call_tx;
+pub use crate::host_channels::set_facet_tx;
+pub use crate::host_channels::set_gate_tx;
+pub use crate::host_channels::set_kv_blob_store;
+pub use crate::host_channels::set_local_ws_pin_tx;
+pub use crate::host_channels::set_outbound_ws_tx;
+pub use crate::host_channels::set_queue_dispatch_tx;
+pub use crate::host_channels::set_rpc_call_tx;
+pub use crate::host_channels::set_stub_call_tx;
+pub use crate::host_channels::set_svc_call_tx;
+pub use crate::host_channels::set_svc_rpc_tx;
+pub use crate::host_channels::AssetCallReq;
+pub use crate::host_channels::FacetReq;
+pub use crate::host_channels::GateReq;
+pub use crate::host_channels::LocalWsPinReq;
+pub use crate::host_channels::QueueDispatchReq;
+pub use crate::host_channels::QueueLeaseRef;
+pub use crate::host_channels::RpcCallReq;
+pub use crate::host_channels::RpcStubReq;
+pub use crate::host_channels::StubOperation;
+pub use crate::host_channels::SvcCallReq;
+pub use crate::host_channels::SvcRpcReq;
+pub(crate) use crate::host_channels::ASSET_CALL_TX;
+pub(crate) use crate::host_channels::FACET_TX;
+pub(crate) use crate::host_channels::GATE_TX;
+pub(crate) use crate::host_channels::QUEUE_DISPATCH_TX;
+pub(crate) use crate::host_channels::RPC_CALL_TX;
+pub(crate) use crate::host_channels::STUB_CALL_TX;
+pub(crate) use crate::host_channels::SVC_CALL_TX;
+pub(crate) use crate::host_channels::SVC_RPC_TX;
+pub(crate) use crate::http_streams::claim_http_stream;
+pub(crate) use crate::http_streams::encode_http_response_native;
+pub(crate) use crate::http_streams::http_stream_read;
+pub(crate) use crate::http_streams::http_stream_service;
+pub(crate) use crate::http_streams::prepare_http_stream_tee;
+pub use crate::http_streams::register_body_stream;
+pub(crate) use crate::http_streams::response_stream_close;
+pub(crate) use crate::http_streams::response_stream_write;
+pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
+pub use crate::http_streams::take_body_stream;
+pub(crate) use crate::http_streams::HttpStreamClaim;
+pub(crate) use crate::http_streams::HttpStreamService;
+pub(crate) use crate::http_streams::HttpStreamSource;
+pub(crate) use crate::http_streams::HttpTransferredStream;
+pub use crate::http_streams::RequestBodyGuard;
+pub(crate) use crate::http_streams::ResponseStreamWriter;
+pub(crate) use crate::http_streams::TeeSkewBudget;
+pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
+pub(crate) use crate::http_streams::HTTP_STREAM_REGISTRATION_CLOSED;
+pub use crate::wake_entry::forget_wake_entry;
+pub(crate) use crate::wake_entry::launch_arm_gate;
+pub(crate) use crate::wake_entry::maintain_wake_entry;
+pub(crate) use crate::wake_entry::publish_observed_wake_entry;
+pub use crate::wake_entry::set_arm_gate;
+pub use crate::wake_entry::ArmGate;
+pub(crate) use crate::wake_entry::ArmGateRx;
+pub(crate) use crate::wake_entry::WakeEntryService;
+
+/// The pending exception text from a TryCatch scope (a macro so it needs no
+/// bound on the crate-private scope traits).
+macro_rules! exc {
+    ($tc:expr) => {
+        $tc.exception()
+            .map(|e| e.to_rust_string_lossy(&*$tc))
+            .unwrap_or_else(|| "<none>".into())
+    };
+}
+
+/// A cross-node dispatch: the isolate hit `env.NS.get(id)` for a cell this node
+/// does not own. The op hands this to the tokio runtime, which resolves the
+/// owner and HTTP-proxies the fetch, replying on `reply` (an async oneshot the
+/// async-op future awaits — the JS thread is never blocked).
+pub struct DoCallReq {
+    pub request_id: Option<RequestId>,
+    pub cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// An explicit JavaScript AbortSignal must reach the target handler, even
+    /// when it fires before cold routing completes. Transport cancellation has
+    /// no handler contract and can stop the cold route immediately.
+    pub deliver_abort_to_handler: bool,
+    pub scope: String,
+    pub name: Option<String>,
+    pub url: String,
+    pub method: String,
+    pub body: RequestBody,
+    /// Owns a streamed body while the call waits for routing or admission.
+    pub body_guard: RequestBodyGuard,
+    pub headers: Vec<(String, String)>,
+    pub reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+    /// Where this call sits in its caller's order for this cell.
+    pub order: Option<CallOrder>,
+    /// The dispatching handler's trace context, read from CPED at the
+    /// call site, so the cell's span joins the caller's trace.
+    pub parent: Option<crate::telemetry::TraceContext>,
+    /// True only for a call that entered over the authenticated operator
+    /// route (`/runtime/`), set by the host at ingress — never from a
+    /// header, a body, or script. It rides the owner-forwarding hop and
+    /// lands on the server-side Request, where operator-only branches
+    /// (D1 export) demand it.
+    pub operator_ingress: bool,
+}
+static DO_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<DoCallReq>> = OnceLock::new();
+
+/// Delivery order, per caller and per cell.
+///
+/// Two calls a script makes back-to-back on one Durable Object stub reach
+/// the cell in that order. Workerd guarantees it — one pipe per stub — and
+/// Cello did too, while a cell's events came off one channel. Nothing
+/// between the call and the cell keeps it now: the caller's two ops race to
+/// the proxy channel, the proxy polls them in a `FuturesUnordered`, and two
+/// drives race for the isolate. So the order is taken where it is still
+/// true, synchronously in `op_do_call_impl`, and carried to the one place
+/// that decides when an event is delivered.
+///
+/// It is a chain, not a counter: each call leaves behind the receiver its
+/// successor waits on, and takes its predecessor's.
+///
+/// **The chain lives on the caller.** It was a process-wide map keyed by
+/// `(context, cell)`, which made every Durable Object call in the node take
+/// one global lock to record something only its own caller could ever read.
+/// A shared mutex on a per-request path is a scalability cliff that a small
+/// machine cannot show you, and the state was never shared to begin with.
+///
+/// **Local delivery only.** A call routed to another node crosses HTTP,
+/// where this order has nowhere to ride, so it is dropped there. Workerd
+/// has the same seam in a different place, and a cell that moves mid-flight
+/// reorders under both.
+pub struct CallOrder {
+    /// The call before this one, or `None` if this is the first.
+    ahead: Option<tokio::sync::oneshot::Receiver<Place>>,
+    /// What the call behind this one waits on.
+    release: Option<tokio::sync::oneshot::Sender<Place>>,
+    /// The caller that owns the chain, and this call's place in it.
+    caller: Arc<IoContext>,
+    cell: String,
+    seq: u64,
+    delivered: bool,
+}
+
+/// What a call hands to the one behind it.
+///
+/// `None` once this call has been delivered: the queue has moved on. `Some`
+/// when it died on the way to a cell and never took its turn, and then it
+/// is this call's own unfinished place — so the call behind waits for what
+/// this one was waiting for instead of jumping the queue.
+///
+/// Without the handoff a failed call releases its successor immediately,
+/// and a third call can be delivered ahead of a first that is still in
+/// flight. Rare, since it needs a call to fail between two that do not, and
+/// silent, since every call involved still gets an answer.
+#[doc(hidden)]
+pub struct Place(Option<Box<tokio::sync::oneshot::Receiver<Place>>>);
+
+impl CallOrder {
+    /// Wait for every call before this one to be delivered.
+    ///
+    /// A loop rather than one await because a call that died hands back
+    /// what *it* was waiting for. `Err` is the chain ahead going away
+    /// entirely, which is nothing left to wait for.
+    pub async fn wait(&mut self) {
+        let mut ahead = self.ahead.take();
+        while let Some(place) = ahead {
+            ahead = match place.await {
+                Ok(Place(forward)) => forward.map(|boxed| *boxed),
+                Err(_) => None,
+            };
+        }
+    }
+
+    /// This call has been delivered; the one behind it may go.
+    pub fn delivered(&mut self) {
+        self.delivered = true;
+    }
+}
+
+impl Drop for CallOrder {
+    fn drop(&mut self) {
+        // Nothing followed this call, so the chain is empty and its tail is
+        // only a leak. A caller's chains outlive its calls otherwise, and a
+        // cell isolate's default caller outlives everything.
+        let mut chains = self.caller.call_chains.lock().unwrap();
+        if chains
+            .tails
+            .get(&self.cell)
+            .is_some_and(|(seq, _)| *seq == self.seq)
+        {
+            chains.tails.remove(&self.cell);
+        }
+        drop(chains);
+        if let Some(release) = self.release.take() {
+            let forward = (!self.delivered).then(|| self.ahead.take()).flatten();
+            let _ = release.send(Place(forward.map(Box::new)));
+        }
+    }
+}
+
+/// One caller's chains, one per cell it has called.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct CallChains {
+    next_seq: u64,
+    pub tails: HashMap<String, (u64, tokio::sync::oneshot::Receiver<Place>)>,
+}
+
+/// Take this call's place in its caller's chain for `cell`. Synchronous, so
+/// the places are taken in the order the script made the calls.
+#[doc(hidden)]
+pub fn enter_call_order(caller: Arc<IoContext>, cell: &str) -> CallOrder {
+    let (release, next) = tokio::sync::oneshot::channel();
+    let (seq, ahead) = {
+        let mut chains = caller.call_chains.lock().unwrap();
+        chains.next_seq += 1;
+        let seq = chains.next_seq;
+        let ahead = chains
+            .tails
+            .insert(cell.to_string(), (seq, next))
+            .map(|(_, ahead)| ahead);
+        (seq, ahead)
+    };
+    CallOrder {
+        ahead,
+        release: Some(release),
+        caller,
+        cell: cell.to_string(),
+        seq,
+        delivered: false,
+    }
+}
+
+pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) {
+    let _ = DO_CALL_TX.set(tx);
+}
+
+/// Hand a Durable Object call to the dispatcher. Public HTTP ingress uses the
+/// same queue a Worker's `env.NAME.get(id).fetch()` does, so both resolve
+/// ownership, forward, and redispatch by one policy rather than two.
+#[must_use]
+pub fn submit_do_call(call: DoCallReq) -> bool {
+    DO_CALL_TX.get().is_some_and(|tx| tx.send(call).is_ok())
+}
+
+pub use r2_ops::set_r2_store;
+
+/// Sample the source under its SQLite lock. A missing source cannot grant
+/// publication or cleanup authority; the output gate fails closed for an arm.
+pub(crate) fn observe_alarm(cell: &str, at_ms: Option<i64>) -> cello_logic::wake::AlarmSnapshot {
+    storage::alarm_snapshot(cell).unwrap_or_else(|error| {
+        tracing::warn!(%cell, %error, "alarm observation has no committed wake source");
+        cello_logic::wake::AlarmSnapshot::without_wake(at_ms)
+    })
+}
+
+/// A committed installation needs discovery coverage: launch the entry PUT
+/// and register it against the current event's output gate. No-op when the
+/// bound already covers it or no gate is configured.
+fn spawn_arm_gate(cell: &str, at_ms: i64, context: Option<Arc<IoContext>>) {
+    if let Some(rx) = launch_arm_gate(cell, observe_alarm(cell, Some(at_ms))) {
+        register_arm_gate_with_current_event(rx, context);
+    }
+}
+
+fn register_arm_gate_with_current_event(gate: ArmGateRx, context: Option<Arc<IoContext>>) {
+    let Some(context) = context else {
+        drop(gate);
+        return;
+    };
+    if let Err(gate) = context.register_arm_gate(gate) {
+        // The response boundary sealed this context. The PUT itself
+        // continues, but its receiver cannot migrate into a later event's
+        // reply batch.
+        drop(gate);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FetchRequest<'a> {
+    pub url: &'a str,
+    pub method: &'a str,
+    pub body: &'a [u8],
+    pub headers: &'a [(String, String)],
+    pub request_id: Option<RequestId>,
+}
+
+/// A cancellable call's abort sender, plus the request-cancellation lifetime
+/// a caller-side abort must publish to. The sender alone cannot reach a
+/// callee isolate: once the caller's entry retires, its driver stops polling
+/// the call's future, so a select waiting on the receiver never fires and
+/// the abort dies with the entry (upstream #281). Publishing synchronously
+/// from `__do_call_cancel` closes that race; the select stays for settling
+/// the caller-side promise.
+type DoCallCancels = std::sync::Mutex<
+    HashMap<
+        RequestId,
+        (
+            tokio::sync::oneshot::Sender<()>,
+            Option<Arc<crate::runtime::RequestCancellationLifetime>>,
+        ),
+    >,
+>;
+static DO_CALL_CANCELS: OnceLock<DoCallCancels> = OnceLock::new();
+fn do_call_cancels() -> &'static DoCallCancels {
+    DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+enum RpcSignalState {
+    Live(HashMap<RequestId, tokio::sync::oneshot::Sender<Option<Vec<u8>>>>),
+    Aborted(Vec<u8>),
+}
+
+struct RpcSignalEntry {
+    owner: Option<cello_logic::isolate::HeapId>,
+    state: RpcSignalState,
+}
+
+static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalEntry>>> =
+    OnceLock::new();
+
+fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalEntry>> {
+    RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Release every RPC `AbortSignal` created by a V8 isolate whose heap has
+/// just been freed. Live subscribers observe `None` (signal released) so they
+/// wake up cleanly instead of leaking table entries for the process lifetime.
+pub(crate) fn release_rpc_signals_for_heap(heap: cello_logic::isolate::HeapId) {
+    let mut released_subscribers = Vec::new();
+    {
+        let mut signals = rpc_signals().lock().unwrap();
+        let owned: Vec<RequestId> = signals
+            .iter()
+            .filter_map(|(id, entry)| (entry.owner == Some(heap)).then_some(*id))
+            .collect();
+        for id in owned {
+            if let Some(RpcSignalEntry {
+                state: RpcSignalState::Live(subscribers),
+                ..
+            }) = signals.remove(&id)
+            {
+                released_subscribers.extend(subscribers.into_values());
+            }
+        }
+        if signals.is_empty() && signals.capacity() > 64 {
+            signals.shrink_to_fit();
+        }
+    }
+    for subscriber in released_subscribers {
+        let _ = subscriber.send(None);
+    }
+}
+
+/// Whether the test-only retained-wait ops exist. True only with
+/// `CELLO_TEST_WAIT=1` (the cross-event wait conformance suite); the ops
+/// throw otherwise, so production tenants cannot mint or fire waits.
+fn test_wait_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CELLO_TEST_WAIT").as_deref() == Ok("1"))
+}
+
+/// One test-only retained wait: an unrefed native wait the harness holds
+/// across native-event retirements, standing in for a container exec wait
+/// (which needs a container engine the test environment has not got).
+/// The fired value is stored like an engine exit code, so a subscriber
+/// arriving after the fire resolves at once.
+struct TestWait {
+    fired: Option<String>,
+    waiters: Vec<tokio::sync::oneshot::Sender<String>>,
+}
+
+static TEST_WAITS: OnceLock<std::sync::Mutex<HashMap<String, TestWait>>> = OnceLock::new();
+
+fn test_waits() -> &'static std::sync::Mutex<HashMap<String, TestWait>> {
+    TEST_WAITS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Cap on stored test waits. Fired values persist for late subscribers
+/// (that is the point), so a runaway sender cannot grow the map without
+/// bound; eviction drops an already-fired entry only, never live waiters.
+const TEST_WAIT_CAP: usize = 1024;
+
+struct RpcSignalSubscriptionGuard {
+    signal: RequestId,
+    subscription: RequestId,
+}
+
+impl Drop for RpcSignalSubscriptionGuard {
+    fn drop(&mut self) {
+        let mut signals = rpc_signals().lock().unwrap();
+        if let Some(RpcSignalEntry {
+            state: RpcSignalState::Live(subscribers),
+            ..
+        }) = signals.get_mut(&self.signal)
+        {
+            subscribers.remove(&self.subscription);
+        }
+    }
+}
+
+/// Publish `request_id` on a pending call's promise as the token the JS
+/// harness hands back to `__do_call_cancel`.
+///
+/// The only writer of `__celloCancelId`, and the counterpart of
+/// [`parse_request_id`]. Each cancellable op used to spell the property name
+/// and the encoding out for itself, and `op_svc_call_impl` wrote decimal while
+/// `op_do_call_cancel` reads hexadecimal. Every decimal digit is also a
+/// hexadecimal digit, so the parse succeeded on a different number, the
+/// registry lookup missed, and the cancel was dropped with no error — a
+/// service-binding abort rejected the caller and left the target running. One
+/// writer paired with one parser removes the chance to disagree.
+fn attach_cancel_id(
+    scope: &mut v8::PinScope,
+    promise: v8::Local<v8::Value>,
+    request_id: RequestId,
+) {
+    let Some(object) = promise.to_object(scope) else {
+        return;
+    };
+    let key = v8::String::new(scope, "__celloCancelId").unwrap();
+    let value = v8::String::new(scope, &request_id_string(request_id)).unwrap();
+    object.set(scope, key.into(), value.into());
+}
+
+struct DoCallCancelGuard(Option<RequestId>);
+
+impl DoCallCancelGuard {
+    fn new(request: RequestId) -> Self {
+        Self(Some(request))
+    }
+
+    fn disarm(&mut self) {
+        if let Some(request) = self.0.take() {
+            do_call_cancels().lock().unwrap().remove(&request);
+        }
+    }
+}
+
+impl Drop for DoCallCancelGuard {
+    fn drop(&mut self) {
+        let Some(request) = self.0.take() else {
+            return;
+        };
+        if let Some((cancel, _)) = do_call_cancels().lock().unwrap().remove(&request) {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+/// Finish a loaded-fetch cancellation lifetime when its driver never starts.
+///
+/// An abort that lands while the call waits for the egress gate or the
+/// loaded worker slot is published to `pending_aborts`; if the caller
+/// retires during that wait, `drive_fetch_job` never runs, so no driver
+/// guard finishes the lifetime and the entry (and `PENDING_ABORT_COUNT`)
+/// leaks. Holding this guard across the dispatch awaits retires the
+/// lifetime on that retire-before-dispatch path out.
+///
+/// The guard must be disarmed once the driver spawns: from there the
+/// driver's own guard owns retirement, and this block finishing first
+/// would clear a published abort before the driver task polls it — the
+/// abort would never reach the child. `drive_fetch_job` installs its
+/// guard before it returns, so disarming right after the spawn leaves
+/// no path without an owner.
+struct LoaderFetchCancellationGuard(
+    Option<std::sync::Arc<crate::runtime::RequestCancellationLifetime>>,
+);
+
+impl LoaderFetchCancellationGuard {
+    fn armed(
+        lifetime: &Option<std::sync::Arc<crate::runtime::RequestCancellationLifetime>>,
+    ) -> Self {
+        Self(lifetime.clone())
+    }
+
+    fn disarm(&mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for LoaderFetchCancellationGuard {
+    fn drop(&mut self) {
+        if let Some(lifetime) = self.0.take() {
+            lifetime.finish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod loader_fetch_cancellation_tests {
+    use super::take_request_cancellation;
+    use super::LoaderFetchCancellationGuard;
+
+    /// A dispatch retired before its driver starts must not leak the abort
+    /// the cancel path already published. Without a finish-on-drop owner
+    /// the `pending_aborts` entry (and `PENDING_ABORT_COUNT`) survives the
+    /// call, so every such retire leaves one entry behind.
+    #[test]
+    fn retired_dispatch_clears_a_published_abort() {
+        let lifetime = crate::runtime::RequestCancellationLifetime::stateless();
+        let id = lifetime.request_id();
+        // The cancel path publishes synchronously once the caller's entry
+        // retires: the entry is observable until something finishes it.
+        lifetime.publish_abort();
+        assert!(
+            take_request_cancellation(Some(id)),
+            "a published abort must be observable",
+        );
+        // The dispatch future is dropped before `drive_fetch_job` starts,
+        // as on caller retire; the guard it holds retires the lifetime.
+        lifetime.publish_abort();
+        drop(LoaderFetchCancellationGuard::armed(&Some(lifetime)));
+        assert!(
+            !take_request_cancellation(Some(id)),
+            "a retired dispatch leaked its cancellation state",
+        );
+    }
+
+    /// Once the driver spawns, the dispatch guard is disarmed: a published
+    /// abort must survive this block's end so the driver task still
+    /// observes it. Finishing here first would clear the entry before the
+    /// driver polls, and the abort would never reach the child.
+    #[test]
+    fn disarmed_dispatch_leaves_a_published_abort_for_the_driver() {
+        let lifetime = crate::runtime::RequestCancellationLifetime::stateless();
+        let id = lifetime.request_id();
+        lifetime.publish_abort();
+        let mut guard = LoaderFetchCancellationGuard::armed(&Some(lifetime));
+        guard.disarm();
+        drop(guard);
+        assert!(
+            take_request_cancellation(Some(id)),
+            "the driver must still observe the abort",
+        );
+    }
+}
+
+#[cfg(test)]
+mod explicit_abort_cleanup_tests {
+    /// The direct-egress fetch op's cancel arm takes its explicit mark
+    /// instead of peeking it: a direct call has no callee entry to consume
+    /// the mark, so a peek leaves one `EXPLICIT_ABORTS` entry per aborted
+    /// fetch behind — and apps abort fetches routinely
+    /// (`AbortSignal.timeout`). This pins the arm's contract: consume on
+    /// observe, and the set ends empty.
+    #[test]
+    fn consumed_explicit_abort_leaves_the_set_empty() {
+        let id = super::next_do_request_id();
+        super::mark_explicit_abort(id);
+        assert!(
+            !super::explicit_aborts().lock().unwrap().is_empty(),
+            "the published mark must be observable",
+        );
+        // What the direct-egress fetch op's cancel arm does.
+        assert!(
+            super::take_explicit_abort(id),
+            "the op must consume its own mark",
+        );
+        assert!(
+            super::explicit_aborts().lock().unwrap().is_empty(),
+            "a consumed mark must leave nothing behind",
+        );
+    }
+}
+
+static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
+    OnceLock::new();
+fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
+    TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Which alarm a dispatch runs, and who owns its bookkeeping.
+pub enum AlarmDispatch {
+    /// Claim whatever is due now, and record the outcome.
+    Due,
+}
+
+/// One event a cell receives.
+///
+/// Every variant is something the outside world did to the cell, and each
+/// becomes an `InFlight` entry driven by its own tokio task. Lifecycle —
+/// taking a cell in, giving it back, cancelling a request — is not here: it
+/// is a direct call on the isolate, because it is not an event and has no
+/// handler to run.
+pub enum CellJob {
+    Fetch {
+        request_id: Option<RequestId>,
+        scope: String,
+        name: Option<String>,
+        url: String,
+        method: String,
+        body: RequestBody,
+        headers: Vec<(String, String)>,
+        reply: tokio::sync::oneshot::Sender<Result<HttpResponse>>,
+        /// Where this call sits in its caller's order for this cell, if it
+        /// came from a script rather than from a peer or the ingress.
+        order: Option<CallOrder>,
+        /// Whether the call entered over the authenticated operator route.
+        /// The drive hands it to `__dispatchTo`, which marks the
+        /// server-side Request for operator-only branches.
+        operator_ingress: bool,
+    },
+    Rpc {
+        request_id: Option<RequestId>,
+        scope: String,
+        name: Option<String>,
+        method: String,
+        args: RpcData,
+        /// A harness host op built this call: `__dispatchRpc` resolves the
+        /// method without the tenant allowlist. A stub call never sets it.
+        trusted: bool,
+        reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
+    },
+    /// One operation on a cross-isolate RPC stub owned by `scope`: a
+    /// method/property path against the exporting entry, or a release of
+    /// it. Answers an `RpcOutcome` like `Rpc`, so replies gate the same
+    /// way. Never creates the instance: dispatch validated the minting
+    /// residency before driving.
+    StubOp {
+        scope: String,
+        stub_id: String,
+        path: Vec<String>,
+        /// Structured-clone arguments, or `None` for a property GET.
+        /// Ignored for a release.
+        args: Option<RpcData>,
+        release: bool,
+        reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
+    },
+    WsOpen {
+        scope: String,
+        ws_id: u64,
+        /// As on `WsMessage`, for a socket that a facet dialed.
+        facet_opening: Option<u64>,
+        protocol: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+    },
+    WsMessage {
+        scope: String,
+        ws_id: u64,
+        /// The opening of the facet that accepted the socket, for an event of
+        /// a facet's socket. See `facet_socket_refusal`.
+        facet_opening: Option<u64>,
+        data: WsIn,
+        /// Released after the first turn, so the socket can deliver the next
+        /// message in order without waiting for this handler's async work.
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        reply: tokio::sync::oneshot::Sender<Result<WsDispatch>>,
+    },
+    WsClosed {
+        scope: String,
+        ws_id: u64,
+        /// As on `WsMessage`.
+        facet_opening: Option<u64>,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+    },
+    Alarm {
+        /// The shell task identity used to interrupt a firing during drain.
+        request_id: Option<RequestId>,
+        scope: String,
+        scheduled_ms: i64,
+        /// Which alarm to run, and who owns the bookkeeping.
+        claim: AlarmDispatch,
+        /// Replies with (next alarm, the handler's write delta). The delta is
+        /// sampled inside the turn — cell storage must never be reached from
+        /// the shell — and the shell uses it to prove the consuming commit
+        /// durable before the core settles. Every answer shape samples it the
+        /// same way now, in `InFlight::answer_settled`.
+        reply:
+            tokio::sync::oneshot::Sender<Result<(cello_logic::wake::AlarmSnapshot, Option<u64>)>>,
+    },
+}
+
+impl CellJob {
+    /// The cell this event addresses, which is also the realm it runs in.
+    pub fn scope(&self) -> &str {
+        match self {
+            CellJob::Fetch { scope, .. }
+            | CellJob::Rpc { scope, .. }
+            | CellJob::StubOp { scope, .. }
+            | CellJob::WsOpen { scope, .. }
+            | CellJob::WsMessage { scope, .. }
+            | CellJob::WsClosed { scope, .. }
+            | CellJob::Alarm { scope, .. } => scope,
+        }
+    }
+
+    /// The client request that can cancel this event, when it is a fetch.
+    pub(crate) fn request_id(&self) -> Option<RequestId> {
+        match self {
+            CellJob::Fetch { request_id, .. } => *request_id,
+            _ => None,
+        }
+    }
+
+    /// Queue sends use native RPC, so the method is the narrow seam where the
+    /// owner can bound producer events without limiting an ordinary Durable
+    /// Object RPC or a Queue alarm and settlement.
+    pub(crate) fn is_queue_producer(&self) -> bool {
+        matches!(self, CellJob::Rpc { scope, method, .. }
+            if scope.split_once(':').is_some_and(|(class, _)|
+                class == crate::deploy::QUEUE_CLASS) && method == "__queueSend")
+    }
+
+    /// This event's place in its caller's order, taken out so the drive can
+    /// wait on it and then release the call behind it.
+    pub fn take_order(&mut self) -> Option<CallOrder> {
+        match self {
+            CellJob::Fetch { order, .. } => order.take(),
+            _ => None,
+        }
+    }
+
+    /// Fail this event without running it.
+    pub fn fail(self, error: anyhow::Error) {
+        match self {
+            CellJob::Fetch { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::Rpc { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::StubOp { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::WsOpen { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
+        }
+    }
+}
+
+/// Trust the shared tenant roots for `fetch()`: Mozilla's plus the OS store
+/// and `SSL_CERT_FILE`, exactly what worker sockets and outbound WebSockets
+/// verify against (denoland/celld#230). reqwest 0.13's built-in rustls
+/// verifier only carries platform roots, so a host whose `SSL_CERT_FILE`
+/// replaces the native store would lose Mozilla's anchors; hand reqwest a
+/// preconfigured config built from the same `RootCertStore` instead.
+fn tenant_tls_config() -> rustls::ClientConfig {
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(crate::tls_roots::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports the default TLS protocol versions")
+            .with_root_certificates(crate::tls_roots::root_store())
+            .with_no_client_auth();
+    // reqwest's preconfigured TLS path does not populate ALPN from its
+    // HttpVersionPref; keep the default http/2 + http/1.1 negotiation.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+fn tenant_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    static CONFIG: std::sync::LazyLock<rustls::ClientConfig> =
+        std::sync::LazyLock::new(tenant_tls_config);
+    builder.tls_backend_preconfigured(CONFIG.clone())
+}
+
+#[cfg(test)]
+mod tenant_tls_tests {
+    use super::{tenant_tls, tenant_tls_config};
+
+    /// The tenant `fetch()` client uses the shared root store (Mozilla plus
+    /// the native store) through a preconfigured rustls backend, so setting
+    /// `SSL_CERT_FILE` cannot displace Mozilla's anchors.
+    #[test]
+    fn tenant_client_uses_shared_roots_and_http_alpn() {
+        let config = tenant_tls_config();
+        assert!(crate::tls_roots::root_store().roots.len() > 100);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        tenant_tls(reqwest::Client::builder())
+            .build()
+            .expect("tenant client builds with the shared roots");
+    }
+}
+
+/// The tenant `fetch()` client for one host hop: no native redirect policy,
+/// because the harness follows redirects one hop at a time. Shared across
+/// requests, so only for policies without port-scoped entries.
+fn tenant_manual_client() -> reqwest::Client {
+    let policy = crate::egress::EgressPolicy::global();
+    debug_assert!(
+        policy.is_open() || !policy.has_port_scoped_entries(),
+        "port-scoped policies take pinned per-request clients"
+    );
+    tenant_tls(crate::egress::apply_tenant_policy(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(30)),
+        &policy,
+        crate::egress::HopPort::unpinned(),
+    ))
+    .build()
+    .expect("build the tenant manual-redirect fetch client")
+}
+
+/// The tenant `fetch()` client for one request under a port-scoped policy:
+/// the filtering resolver is pinned to the hop's port so `host:port` entries
+/// match exactly. Built per request because only the request knows its port;
+/// single-use, never shared.
+fn tenant_pinned_client(
+    policy: &Arc<crate::egress::EgressPolicy>,
+    initial_port: u16,
+) -> reqwest::Client {
+    let pin = crate::egress::HopPort::new(initial_port);
+    tenant_tls(crate::egress::apply_tenant_policy(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0),
+        policy,
+        pin,
+    ))
+    .build()
+    .expect("build the pinned tenant fetch client")
+}
+
+// One process-wide outbound HTTP client shared across all JS worker threads
+// (`reqwest::Client` is Arc-backed and thread-safe). Avoids creating N_threads
+// duplicate TLS root stores, session caches, and idle connection pools.
+static HTTP_MANUAL: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn fetch_type_error(message: String, type_error: bool) -> String {
+    if type_error {
+        format!("{FETCH_TYPE_ERROR_MARKER}{message}")
+    } else {
+        message
+    }
+}
+
+/// `error` and each of its sources, separated by colons, matching workerd's
+/// kj-hyper cause text.
+fn error_causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        message.push_str(": ");
+        message.push_str(&next.to_string());
+        source = next.source();
+    }
+    message
+}
+
+/// Whether workerd's kj-rs-io classifies this I/O error as FAILED (a connect
+/// failure reported as `Network connection failed`) rather than DISCONNECTED,
+/// OVERLOADED or UNIMPLEMENTED.
+fn io_error_is_failed(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(errno) = error.raw_os_error() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if errno == libc::ENONET {
+            return false;
+        }
+        match errno {
+            libc::EDQUOT
+            | libc::EMFILE
+            | libc::ENFILE
+            | libc::ENOBUFS
+            | libc::ENOLCK
+            | libc::ENOMEM
+            | libc::ENOSPC
+            | libc::ETIMEDOUT
+            | libc::EUSERS => return false,
+            libc::ENOTCONN
+            | libc::ECONNABORTED
+            | libc::ECONNREFUSED
+            | libc::ECONNRESET
+            | libc::EHOSTDOWN
+            | libc::EHOSTUNREACH
+            | libc::ENETDOWN
+            | libc::ENETRESET
+            | libc::ENETUNREACH
+            | libc::EPIPE => return false,
+            libc::ENOSYS | libc::ENOTSUP | libc::ENOPROTOOPT | libc::ENOTSOCK => return false,
+            _ => return true,
+        }
+    }
+    use std::io::ErrorKind;
+    !matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+            | ErrorKind::Unsupported
+    )
+}
+
+fn fetch_request_error(error: &reqwest::Error, type_error: bool) -> String {
+    use std::error::Error as _;
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    let mut legacy = None;
+    let mut parse_error = false;
+    let mut connection_lost = false;
+    let mut io_error = None;
+    loop {
+        // A policy refusal carries the marker the harness translates to
+        // `TypeError`; it must survive reqwest's top-level message.
+        if let Some(refused) = source.downcast_ref::<crate::egress::FetchRefused>() {
+            return refused.to_string();
+        }
+        if legacy.is_none() {
+            legacy = source.downcast_ref::<hyper_util::client::legacy::Error>();
+        }
+        if let Some(hyper_error) = source.downcast_ref::<hyper::Error>() {
+            if hyper_error.is_parse() {
+                parse_error = true;
+            } else if !hyper_error.is_user() {
+                connection_lost = true;
+            }
+        }
+        if io_error.is_none() {
+            io_error = source.downcast_ref::<std::io::Error>();
+        }
+        let Some(next) = source.source() else {
+            break;
+        };
+        source = next;
+    }
+    if parse_error {
+        let causes = match legacy {
+            Some(legacy) => error_causes(legacy),
+            None => error
+                .source()
+                .map(error_causes)
+                .unwrap_or_else(|| error.to_string()),
+        };
+        let message = format!(
+            "Server returned invalid HTTP response: The headers sent by the \
+             server are not valid. ({causes})"
+        );
+        return fetch_type_error(message, type_error);
+    }
+    if let Some(io) = io_error {
+        let connecting = legacy.is_some_and(|legacy| legacy.is_connect());
+        if connecting && io_error_is_failed(io) {
+            let mut cause = io.to_string();
+            if let Some(host) = error.url().and_then(|url| url.host_str()) {
+                if let Some(inner) = cause.strip_prefix(&format!("resolve {host}: ")) {
+                    cause = inner.to_string();
+                }
+            }
+            let dns_error = cause.contains("failed to lookup address information")
+                || cause.contains("dns error")
+                || cause.contains("did not resolve")
+                || cause.contains("no addresses");
+            let tls_error = error.url().is_some_and(|url| url.scheme() == "https")
+                && io.raw_os_error().is_none()
+                && !dns_error;
+            if tls_error && !cause.starts_with("TLS handshake failed:") {
+                cause = format!("TLS handshake failed: {cause}");
+            }
+            let message = format!("Network connection failed: {cause}");
+            return fetch_type_error(message, type_error);
+        }
+        return "Network connection lost.".to_string();
+    }
+    if connection_lost {
+        return "Network connection lost.".to_string();
+    }
+    // Report the root cause, not reqwest's generic wrapper. A request body
+    // stream failure (a teed copy's skew error, for instance) surfaces only
+    // as the source of "error sending request for url (...)"; a Worker
+    // streaming a copy must see the reason the copy failed, not an error that
+    // reads like a connection failure.
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    loop {
+        let Some(next) = source.source() else {
+            return format!("fetch: {source}");
+        };
+        source = next;
+    }
+}
+
+#[doc(hidden)]
+#[path = "ops/websocket.rs"]
+pub mod websocket;
+use crate::host_channels::GateRefusal;
+pub(crate) use websocket::WebSocketService;
+pub use websocket::*;
+use websocket::{
+    ws_capture_begin, ws_capture_discard, ws_capture_flush_touched, ws_capture_set_promise,
+    ws_capture_take, ws_close_request_sockets,
+};
+
+/// What an outbound effect must trail before it leaves the process.
+///
+/// The three cases are named rather than nested inside one another because
+/// two of them once shared a representation and lost this distinction:
+/// a reader that starts after another request committed samples the new
+/// position as its own baseline and advances nothing, so a two-state gate read
+/// it as code that owns no cell at all and let its side effect out ungated.
+/// A variant per case makes the distinction one the compiler keeps.
+enum EgressGate {
+    /// No cell event is running. Stateless Worker code owns no cell state, so
+    /// its egress reveals nothing that can still be lost and leaves directly.
+    NoCell,
+    /// This event wrote through the position. The effect waits for that
+    /// write. The last field is the activation epoch the position belongs to.
+    Wrote(String, cello_logic::Channel, u64, Option<u64>),
+    /// A read-only output. It reveals whatever the cell holds, so it carries
+    /// the position it observed above the cell's published baseline, for the
+    /// core to hold it behind the proof of a commit whose handler has not
+    /// taken a ticket yet, and it trails the newest write barrier still open
+    /// on the cell otherwise. Only the core knows which writes are
+    /// outstanding, so this asks rather than guesses. The last field is the
+    /// activation epoch the sample was taken at.
+    ReadOnly(String, cello_logic::Channel, Option<u64>, Option<u64>),
+    /// A facet's storage failed. No proof can cover its write, so the effect
+    /// fails closed. The field is the storage failure.
+    Unpersisted(String),
+    /// An effect of a facet that wrote: the facet's own stream proves the
+    /// write before the root cell's gate verdicts the rest, as workerd's
+    /// facet output gate holds the effect. Fields: the root cell's gate, the
+    /// facet's stream, and the activation epoch.
+    Facet(Box<EgressGate>, String, u64),
+}
+
+impl EgressGate {
+    /// Whether the effect must consult the gate before it leaves. True for a
+    /// read as well as a write: a read whose cell has no barrier is released
+    /// at once, but only the core can say so.
+    fn is_gated(&self) -> bool {
+        !matches!(self, EgressGate::NoCell)
+    }
+
+    /// The cell whose event raised the effect. The host derives this from the
+    /// active event, so JavaScript cannot claim another cell's authority.
+    fn cell_scope(&self) -> Option<&str> {
+        match self {
+            EgressGate::NoCell | EgressGate::Unpersisted(_) => None,
+            EgressGate::Wrote(cell, ..) | EgressGate::ReadOnly(cell, ..) => Some(cell),
+            EgressGate::Facet(root, ..) => root.cell_scope(),
+        }
+    }
+}
+
+/// The cell event the executing JavaScript belongs to.
+///
+/// The continuation's own context first, from CPED: V8 runs a promise
+/// reaction of cell A inside another event's microtask checkpoint, and the
+/// thread-local turn owner then names that other event. An effect raised by
+/// A's reaction would otherwise be gated against the wrong cell's position, or
+/// refused as belonging to the wrong cell. The turn owner remains the answer
+/// for code that installs no continuation token — but a token that no longer
+/// resolves names a retired event. Its work may still resume, adopted by a
+/// live event of its own cell (see `live_ambient_adoption_for`); borrowing
+/// any other ambient would charge a foreign request for work it never did.
+fn event_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    match current_reaction_or_untracked_io_context(scope) {
+        Some(context) => Some(context),
+        // The continuation's event retired. Its work may still resume, but
+        // only adopted by a live event of its own cell (see below).
+        None => adopt_live_ambient(scope),
+    }
+}
+
+/// Fail an op whose calling event already retired. Its token resolved to
+/// nothing, so there is no budget to charge and no gate to trail; borrowing
+/// the ambient entry's would charge a foreign request for work it never did.
+fn retired_event_throw(scope: &mut v8::PinScope) {
+    loader_throw(scope, "the event that issued this operation already ended");
+}
+
+/// The cell scope a retired continuation belonged to, by continuation id.
+///
+/// A continuation that belongs to a cell may resume after its initiating
+/// event returns only when woken by a live event of that same cell (a later
+/// request's turn running the reaction, or the finished fetch's read loop
+/// reaching a facet call). The token alone cannot prove that cell once the
+/// origin retired, so `IoContext::drop` leaves this tombstone behind and
+/// adoption below compares it against the live ambient turn owner. No entry
+/// means no adoption: stateless events record nothing, evicted ids fail
+/// loudly instead of charging whoever happens to run the turn, and the map
+/// is bounded so a busy cell cannot grow it without limit.
+static RETIRED_CELL_SCOPES: LazyLock<Mutex<BTreeMap<u64, String>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// How many retired cell scopes survive for later adoption. Ids are
+/// process-wide monotonic, so evicting the smallest drops the oldest; a
+/// continuation woken past that horizon fails like any other orphan.
+const RETIRED_CELL_SCOPE_CAP: usize = 8192;
+
+/// Record the cell scope a tracked context ran its event under. Called once
+/// from `IoContext::drop`, after which the token no longer resolves and
+/// this is the only record of which cell the continuation belonged to.
+fn record_retired_cell_scope(id: u64, scope: String) {
+    let mut scopes = RETIRED_CELL_SCOPES.lock().unwrap();
+    scopes.insert(id, scope);
+    while scopes.len() > RETIRED_CELL_SCOPE_CAP {
+        scopes.pop_first();
+    }
+}
+
+/// The cell scope a retired continuation belonged to, if it ran a cell event
+/// recently enough to still be recorded.
+fn retired_cell_scope(id: u64) -> Option<String> {
+    RETIRED_CELL_SCOPES.lock().unwrap().get(&id).cloned()
+}
+
+/// Whether a dead continuation's work may resume under this ambient event.
+///
+/// Adoption needs the tombstoned cell to match the ambient event's live
+/// cell (exact scope equality — a facet scope is not its root, and one
+/// cell never adopts another's work). The returned context is the adopting
+/// live event: the caller charges its budget, samples its gate, and
+/// enqueues under its driver, so the work retires and cancels with the
+/// adopter. Everything else keeps the existing loud failure.
+fn live_ambient_adoption_for(dead: u64, ambient: &Arc<IoContext>) -> Option<Arc<IoContext>> {
+    adopt_same_cell(&retired_cell_scope(dead)?, ambient)
+}
+
+/// The live cell an ambient event runs, if it can still take work: its
+/// mailbox is open and it runs a cell event at all. A closed mailbox
+/// means retirement already took the event's last handoff, so nothing
+/// adopted here would ever be polled.
+fn live_ambient_cell(ambient: &Arc<IoContext>) -> Option<String> {
+    if !ambient.accepts_handed_ops() {
+        return None;
+    }
+    current_cell_event(ambient).map(|frame| frame.storage)
+}
+
+/// Whether code that ran for `origin_cell` may act in `driver`'s turn: the
+/// driver is a live event of that same cell. Workerd runs every event of one
+/// instance in one context, so an instance's ended event's work is the
+/// instance's -- and a facet's work is its facet's, never its root's (exact
+/// scope equality). One predicate for all three places that ask: adoption of
+/// a retired continuation's operations, a block's gate acquisition, and a
+/// nested block riding one (`gate_parties`, `op_gate_may_ride`).
+fn rides_live_cell(origin_cell: &str, driver: &Arc<IoContext>) -> bool {
+    live_ambient_cell(driver).as_deref() == Some(origin_cell)
+}
+
+/// Adopt `origin_cell`'s work into a live same-cell ambient event.
+/// Exact scope equality, and only into a live ambient: cross-cell work
+/// and genuinely orphaned continuations keep the loud failure.
+fn adopt_same_cell(origin_cell: &str, ambient: &Arc<IoContext>) -> Option<Arc<IoContext>> {
+    rides_live_cell(origin_cell, ambient).then(|| ambient.clone())
+}
+
+/// Adopt a retired continuation into the live ambient turn, if the turn
+/// owner runs the same cell the continuation belonged to.
+///
+/// Deferred to the op: the wake itself carries no scope, so only the work
+/// the continuation actually does can prove which cell it belongs to (its
+/// tombstoned scope) and which live event may own it (the turn running now).
+/// The turn owner is the `finish_turn` entry first — its checkpoints run the
+/// foreign reactions — then the thread-local turn context for the guarded
+/// turn segments. A genuinely orphaned continuation (no tombstone, no live
+/// same-cell ambient) still resolves to nothing and fails loudly.
+fn adopt_live_ambient(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    let dead = reaction_continuation_id(scope)?;
+    if let Some(ambient) = turn_owner() {
+        if let Some(adopted) = live_ambient_adoption_for(dead, &ambient) {
+            return Some(adopted);
+        }
+    }
+    let ambient = turn_context()?;
+    live_ambient_adoption_for(dead, &ambient)
+}
+
+#[cfg(test)]
+mod live_ambient_adoption_tests {
+    use super::*;
+
+    fn cell_context(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> (u64, Arc<IoContext>) {
+        let context = IoContext::tracked(runtime_state);
+        let id = context
+            .continuation_id()
+            .expect("a tracked context has an id");
+        context.egress.lock().unwrap().push(EgressFrame {
+            storage: scope.to_string(),
+            before: 0,
+            root: None,
+        });
+        (id, context)
+    }
+
+    #[test]
+    fn retired_continuation_adopts_into_live_same_cell_event() {
+        let runtime_state = Arc::new(ActorRuntimeState::default());
+        let (dead, origin) = cell_context(&runtime_state, "cells:v1:test:adopt");
+        drop(origin);
+        assert_eq!(
+            retired_cell_scope(dead).as_deref(),
+            Some("cells:v1:test:adopt")
+        );
+        let (_, ambient) = cell_context(&runtime_state, "cells:v1:test:adopt");
+        assert!(live_ambient_adoption_for(dead, &ambient).is_some());
+    }
+
+    /// The one predicate behind adoption, gate acquisition and nested
+    /// riding refuses another cell's event and no-frame drivers, so a
+    /// forged or orphaned reaction cannot borrow the gate of a cell it
+    /// never ran for.
+    #[test]
+    fn rides_live_cell_refuses_another_cell_and_stateless_drivers() {
+        let runtime_state = Arc::new(ActorRuntimeState::default());
+        let (_, own) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        let (_, other) = cell_context(&runtime_state, "cells:v1:test:cell-b");
+        assert!(rides_live_cell("cells:v1:test:cell-a", &own));
+        assert!(!rides_live_cell("cells:v1:test:cell-b", &own));
+        assert!(!rides_live_cell("cells:v1:test:cell-a", &other));
+        // A facet is its own scope, never its root's.
+        assert!(!rides_live_cell(
+            "cells:v1:test:cell-a",
+            &cell_context(&runtime_state, "cells:v1:test:cell-a:child").1
+        ));
+        // A stateless driver runs no cell, so it rides nothing.
+        let bare = IoContext::tracked(&runtime_state);
+        assert!(!rides_live_cell("cells:v1:test:cell-a", &bare));
+        // A retired driver's closed mailbox refuses as well.
+        let (_, retired) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        let _ = retired.close_handed_ops();
+        assert!(!rides_live_cell("cells:v1:test:cell-a", &retired));
+    }
+
+    #[test]
+    fn adoption_refuses_cross_cell_stateless_closed_and_unknown() {
+        let runtime_state = Arc::new(ActorRuntimeState::default());
+        let (dead, origin) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        drop(origin);
+        // Another cell never adopts another cell's retired work.
+        let (_, other) = cell_context(&runtime_state, "cells:v1:test:cell-b");
+        assert!(live_ambient_adoption_for(dead, &other).is_none());
+        // A stateless ambient has no cell frame to match against.
+        let bare = IoContext::tracked(&runtime_state);
+        assert!(live_ambient_adoption_for(dead, &bare).is_none());
+        // A retired ambient's closed mailbox refuses.
+        let (_, retired) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        let _ = retired.close_handed_ops();
+        assert!(live_ambient_adoption_for(dead, &retired).is_none());
+        // An id with no tombstone fails instead of adopting.
+        let (_, ambient) = cell_context(&runtime_state, "cells:v1:test:cell-a");
+        assert!(live_ambient_adoption_for(u64::MAX, &ambient).is_none());
+    }
+}
+
+/// What one cell event's outbound effects gate against.
+#[derive(Clone)]
+struct EgressFrame {
+    /// The scope whose connection records this event's writes: the cell for an
+    /// ordinary event, and the facet for an event of an embedded facet.
+    storage: String,
+    /// The committed-write position of `storage` when the event started.
+    before: u64,
+    /// The root cell's gate, when `storage` names an embedded facet. Kept
+    /// beside the scope it stores under, so an effect cannot take one without
+    /// the other and charge a facet's egress to the facet.
+    root: Option<storage::RootGate>,
+}
+
+/// The frame of the running event, if a cell event is running at all.
+fn current_cell_event(context: &IoContext) -> Option<EgressFrame> {
+    context.egress.lock().unwrap().last().cloned()
+}
+
+/// Sample what the running handler's outbound effects must trail. Answers for
+/// every active cell event, including a read whose core lookup can settle
+/// immediately. Every sample here happens in the calling turn; the ticket
+/// carries them to the host loop, which must not reach cell storage itself.
+fn egress_gate_request(context: &IoContext, channel: cello_logic::Channel) -> EgressGate {
+    let Some(frame) = current_cell_event(context) else {
+        return EgressGate::NoCell;
+    };
+    let (cell, before) = (frame.storage, frame.before);
+    let sample = match storage::write_position(&cell) {
+        Ok(sample) => sample,
+        Err(error) => return EgressGate::Unpersisted(error.to_string()),
+    };
+    if let Some(root) = frame.root {
+        return facet_egress_gate(&cell, root, channel);
+    }
+    let epoch = storage::activation_epoch(&cell);
+    match sample.filter(|position| *position > before) {
+        Some(position) => EgressGate::Wrote(cell, channel, position, epoch),
+        // A read-only output in a process that configured no output gate has
+        // nothing to trail. Such a process cannot acknowledge a write either
+        // -- `await_egress_gate` fails a write closed for want of the same
+        // channel -- so no committed-but-unproven write exists for a read to
+        // reveal. Answer as
+        // if no cell event were running, which keeps the effect on the direct,
+        // synchronous path it has always taken; a WebSocket frame in
+        // particular must not join a deferred queue whose flush needs a gate
+        // to release it. A write still takes a ticket and still fails closed.
+        None if GATE_TX.get().is_none() => EgressGate::NoCell,
+        None => {
+            let observed = storage::observed_position(&cell, sample);
+            EgressGate::ReadOnly(cell, channel, observed, epoch)
+        }
+    }
+}
+
+/// Sample an effect raised by an event of an embedded facet.
+///
+/// A facet is not a cell: no Worker exports its class under the id
+/// `facet_scope` builds, so a ticket in the facet's name activates a cell
+/// that cannot start. The effect can reveal what the root cell showed the
+/// facet, so it trails the root cell's reader gate with the sample the parent
+/// took for the call; a write of the facet's own is proved on its stream.
+fn facet_egress_gate(
+    facet: &str,
+    root: storage::RootGate,
+    channel: cello_logic::Channel,
+) -> EgressGate {
+    if let Some(error) = storage::sql_critical_error(facet) {
+        return EgressGate::Unpersisted(error);
+    }
+    // A process with no output gate has nothing to trail, and a WebSocket
+    // frame must keep its direct path (see `egress_gate_request`).
+    if GATE_TX.get().is_none() {
+        return EgressGate::NoCell;
+    }
+    let gate = EgressGate::ReadOnly(root.cell, channel, root.observed, Some(root.epoch));
+    // Any effect can reveal a facet write, this event's or an earlier one's,
+    // so every effect waits for the facet's stream, as workerd's facet
+    // output gate holds it.
+    EgressGate::Facet(Box::new(gate), root.stream, root.epoch)
+}
+
+/// Prove a facet's stream through the host loop, which owns the replicator.
+async fn prove_facet(stream: String, epoch: u64) -> std::result::Result<(), GateRefusal> {
+    // No host loop means no replicator, so nothing can prove the write and
+    // nothing can lose it to a later proof either.
+    let Some(sender) = FACET_TX.get() else {
+        return Ok(());
+    };
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let request = FacetReq::Prove {
+        stream,
+        epoch,
+        reply,
+    };
+    sender.send(request).map_err(|_| GateRefusal::Dropped)?;
+    match receive.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(GateRefusal::Unpersisted(format!("{error:#}"))),
+        Err(_) => Err(GateRefusal::Dropped),
+    }
+}
+
+/// Take one ticket on the output gate and wait for the core's verdict.
+///
+/// This is the output gate applied to an in-handler effect rather than to the
+/// response. It cannot deadlock the handler that is awaiting it: the ticket is
+/// served by `dispatch_gate` on the host's own loop and resolved by the
+/// replicator's independent task, neither of which needs the isolate's event
+/// loop to run. A read-only ticket carries `None` and the core releases it at
+/// once when the cell has no barrier open, so an ordinary read pays one actor
+/// hop and no replica write.
+async fn egress_gate_verdict(gate: EgressGate) -> std::result::Result<(), GateRefusal> {
+    let gate = match gate {
+        EgressGate::Facet(root, stream, epoch) => {
+            prove_facet(stream, epoch).await?;
+            *root
+        }
+        gate => gate,
+    };
+    let (cell, channel, position, observed, epoch) = match gate {
+        EgressGate::Facet(..) => unreachable!("a facet gate nests no facet gate"),
+        EgressGate::NoCell => return Ok(()),
+        EgressGate::Unpersisted(error) => return Err(GateRefusal::Unpersisted(error)),
+        EgressGate::Wrote(cell, channel, position, epoch) => {
+            (cell, channel, Some(position), None, epoch)
+        }
+        EgressGate::ReadOnly(cell, channel, observed, epoch) => {
+            (cell, channel, None, observed, epoch)
+        }
+    };
+    crate::host_channels::request_gate(
+        GATE_TX.get(),
+        cell,
+        crate::actor::GateTicket {
+            channel,
+            position,
+            observed,
+            epoch,
+        },
+    )
+    .await
+}
+
+/// Wait for the writes an outbound effect can reveal to be proven durable
+/// before it leaves the process. See `egress_gate_verdict`.
+async fn await_egress_gate(gate: EgressGate) -> std::result::Result<(), String> {
+    egress_gate_verdict(gate)
+        .await
+        .map_err(|refusal| match refusal {
+            GateRefusal::Unproven(_) | GateRefusal::Unpersisted(_) => {
+                format!("refusing to send: {refusal}")
+            }
+            GateRefusal::NoChannel | GateRefusal::Dropped => refusal.to_string(),
+        })
+}
+
+/// Hold an outbound request until the write it follows is durable, then hand
+/// it to the host.
+///
+/// The send moves inside the future deliberately. These channels dispatch as
+/// soon as `send` is called, so gating anywhere after it would let the effect
+/// leave first -- the request would already be on its way while the caller
+/// waited for a durability answer that no longer decides anything.
+async fn gated_channel_send<T>(
+    gate: EgressGate,
+    channel: &'static OnceLock<tokio::sync::mpsc::UnboundedSender<T>>,
+    request: T,
+    missing: &'static str,
+) -> std::result::Result<(), String> {
+    crate::host_channels::send_after_gate(
+        await_egress_gate(gate),
+        || channel.get(),
+        request,
+        missing,
+    )
+    .await
+}
+
+/// One `cello_logic::gate::InputGate` per cell.
+///
+/// The logic decides; this is only the map and the ids. It replaces the
+/// promise chain that used to live in `harness.js`, which serialised blocks
+/// against each other but did nothing about *delivery* — so a second event
+/// could arrive mid-block, and under real concurrency that wedged the cell.
+///
+/// Keyed by cell scope rather than held on the isolate, because a gate
+/// belongs to a cell and cells share isolates.
+static CELL_GATES: OnceLock<Mutex<HashMap<String, CellGate>>> = OnceLock::new();
+static NEXT_GATE_EVENT: AtomicU64 = AtomicU64::new(1);
+// Cell gates are process-wide, so their owner ids must not repeat in another
+// isolate. A per-isolate sequence can make one event appear to own another
+// isolate's gate and keep the wrong event alive.
+static NEXT_IO_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn allocate_io_context_id() -> u64 {
+    NEXT_IO_CONTEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .unwrap_or_else(|_| panic!("the process exhausted its IoContext ids"))
+        + 1
+}
+
+/// One cell's input gate, with the event that holds it and the events queued
+/// to take it, named by the continuation id of their `IoContext`.
+///
+/// The critical section binds this owner to its continuation's operation
+/// driver before acquisition. An ordinary continuation belongs to its origin;
+/// a critical section retains the driver that started it, even when a foreign
+/// checkpoint resumes its callback. The origin claim preserves the separate
+/// resource context. Recording only the ambient turn here lets that event
+/// retire while another driver polls the acquisition, rejecting a live block.
+#[derive(Default)]
+struct CellGate {
+    gate: cello_logic::gate::InputGate,
+    holder: Option<u64>,
+    /// A reaction can belong to an event other than the turn owner. The claim
+    /// keeps that originating event and its resources active until the block
+    /// ends. A same-event block needs no claim because its `InFlight` owns the
+    /// gate itself.
+    origin: Option<CrossEntryGateClaim>,
+    /// Counted, because one event can start several blocks at once.
+    queued: HashMap<u64, u32>,
+}
+
+/// How many holds and queued takes exist across every gate, so the checks
+/// every turn makes can skip the map while no event blocks at all, which is
+/// nearly always.
+static GATE_ENGAGEMENTS: AtomicUsize = AtomicUsize::new(0);
+/// How many cell input gates are currently closed (held). Lets `cell_gate_wait`
+/// skip the process-wide `CELL_GATES` mutex on every request when no cell is
+/// running `blockConcurrencyWhile`.
+static CLOSED_GATES_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn cell_gates() -> &'static Mutex<HashMap<String, CellGate>> {
+    CELL_GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl CellGate {
+    fn take(
+        &mut self,
+        event: cello_logic::gate::EventId,
+        owner: Option<u64>,
+        origin: &mut Option<CrossEntryGateClaim>,
+    ) -> bool {
+        let was_open = self.gate.is_open();
+        let taken = self.gate.acquire(event);
+        if taken && was_open {
+            CLOSED_GATES_COUNT.fetch_add(1, Ordering::Release);
+            self.set_holder(owner, origin.take());
+        }
+        taken
+    }
+
+    fn set_holder(&mut self, owner: Option<u64>, origin: Option<CrossEntryGateClaim>) {
+        if self.holder.is_none() && owner.is_some() {
+            GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.holder = owner;
+        self.origin = origin;
+    }
+
+    fn clear_holder(&mut self) -> Option<CrossEntryGateClaim> {
+        if self.holder.take().is_some() {
+            GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.origin.take()
+    }
+
+    fn release(
+        &mut self,
+        event: cello_logic::gate::EventId,
+    ) -> (bool, Option<CrossEntryGateClaim>) {
+        if !self.gate.release(event) {
+            return (false, None);
+        }
+        CLOSED_GATES_COUNT.fetch_sub(1, Ordering::Release);
+        (true, self.clear_holder())
+    }
+
+    fn abandon(
+        &mut self,
+        event: cello_logic::gate::EventId,
+    ) -> (bool, Option<CrossEntryGateClaim>) {
+        if !self.gate.abandon(event) {
+            return (false, None);
+        }
+        CLOSED_GATES_COUNT.fetch_sub(1, Ordering::Release);
+        (true, self.clear_holder())
+    }
+
+    fn is_unused(&self) -> bool {
+        self.gate.is_open() && self.queued.is_empty()
+    }
+}
+
+/// How the event running under `context` is engaged with the cells' gates:
+/// it holds one, it is queued to take one, or neither.
+///
+/// Every gate is searched, not only the gate of the event's own cell: a
+/// reaction of cell A's event can run inside cell B's checkpoint, and the
+/// block it starts then belongs to A's gate while its ops belong to B's
+/// entry. B's entry is the one that must keep them, and it finds itself
+/// through its own id whichever gate names it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateEngagement {
+    Holds,
+    Queued,
+    None,
+}
+
+fn gate_engagement(cell: Option<&str>, context: &Arc<IoContext>) -> GateEngagement {
+    if GATE_ENGAGEMENTS.load(Ordering::Relaxed) == 0 {
+        return GateEngagement::None;
+    }
+    let Some(id) = context.continuation_id() else {
+        return GateEngagement::None;
+    };
+    fn of(gate: &CellGate, id: u64) -> GateEngagement {
+        if !gate.gate.is_open() && gate.holder == Some(id) {
+            GateEngagement::Holds
+        } else if gate.queued.contains_key(&id) {
+            GateEngagement::Queued
+        } else {
+            GateEngagement::None
+        }
+    }
+    let gates = cell_gates().lock().unwrap();
+    // The event's own cell first: nearly every block is on it, and the walk
+    // below is the price of the cross-cell case alone.
+    if let Some(gate) = cell.and_then(|cell| gates.get(cell)) {
+        let engagement = of(gate, id);
+        if engagement != GateEngagement::None {
+            return engagement;
+        }
+    }
+    let mut engagement = GateEngagement::None;
+    for gate in gates.values() {
+        match of(gate, id) {
+            GateEngagement::Holds => return GateEngagement::Holds,
+            GateEngagement::Queued => engagement = GateEngagement::Queued,
+            GateEngagement::None => {}
+        }
+    }
+    engagement
+}
+
+/// What a waiting event is told when the gate finally opens: nothing, or
+/// the reason the holder failed.
+type GateWake = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<GateWake>>>> = OnceLock::new();
+
+/// Events waiting for a cell's input gate to open, in arrival order.
+///
+/// An earlier implementation deleted this queue because an event the gate
+/// refused stayed on the cell's job channel until a later delivery point
+/// took it, so the channel *was* the queue and a second one could disagree
+/// with it. Drives have no channel, so a refused event needs somewhere to
+/// wait, and workerd keeps the same structure for the same reason
+/// (`io-gate.h`, `kj::List<Waiter, &Waiter::link> waiters`).
+///
+/// In the shell rather than in `cello_logic::gate`, because what waits is a
+/// tokio task and the core is sans-IO. The core still owns the decision —
+/// `is_open` — and this owns only the waking.
+fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<GateWake>>> {
+    GATE_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Drives to wake when `cell`'s current incarnation aborts: a block body
+/// threw or its limit expired, the object reset, and execution terminated.
+/// An event that began before the abort but is suspended in plain JavaScript
+/// — its held sleep resolved by the reset, its continuation discarded with
+/// the terminated isolate — would otherwise wait forever: no op of its own
+/// ever completes, and no later turn runs its microtasks. Failing it here
+/// answers its caller the way workerd answers it, with the value the block
+/// threw, instead of hanging. Registration covers the whole drive, taken
+/// synchronously after the event begins with no await before it, so an
+/// abort cannot land between beginning and registering; an abort that lands
+/// before the begin makes the event fresh, and it never registers for it.
+type CellAbortWake = tokio::sync::oneshot::Sender<crate::engine_api::CellHandlerError>;
+/// Drives registered to be failed when their cell aborts, by cell.
+type CellAbortWaiters = Mutex<HashMap<String, Vec<(u64, CellAbortWake)>>>;
+static CELL_ABORT_WAITERS: OnceLock<CellAbortWaiters> = OnceLock::new();
+static CELL_ABORT_WAITER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn cell_abort_waiters() -> &'static CellAbortWaiters {
+    CELL_ABORT_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Register this drive to fail when `cell` aborts. Returns the registration
+/// id with the receiver; `cell_abort_unwait` removes it when the drive ends
+/// without an abort, so quiet cells do not accumulate dead senders.
+pub(crate) fn cell_abort_wait(
+    cell: &str,
+) -> (
+    u64,
+    tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>,
+) {
+    let id = CELL_ABORT_WAITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (wake, waiter) = tokio::sync::oneshot::channel();
+    cell_abort_waiters()
+        .lock()
+        .unwrap()
+        .entry(cell.to_string())
+        .or_default()
+        .push((id, wake));
+    (id, waiter)
+}
+/// Drop an abort registration whose drive ended first.
+pub(crate) fn cell_abort_unwait(cell: &str, id: u64) {
+    let mut waiters = cell_abort_waiters().lock().unwrap();
+    if let Some(list) = waiters.get_mut(cell) {
+        list.retain(|(other, _)| *other != id);
+        if list.is_empty() {
+            waiters.remove(cell);
+        }
+    }
+}
+/// Fail every registered drive of `cell` with the abort's value. Senders of
+/// drives that already ended fail silently and are dropped with the drain.
+fn signal_cell_abort(cell: &str, handler: &crate::engine_api::CellHandlerError) {
+    let waiters = cell_abort_waiters().lock().unwrap().remove(cell);
+    for (_, wake) in waiters.into_iter().flatten() {
+        let _ = wake.send(handler.clone());
+    }
+}
+
+/// Take a ticket to be woken when `cell`'s gate opens, or `None` if it is
+/// open now.
+///
+/// The gate's lock is held across the check and the enqueue, so a release
+/// that lands between the two cannot leave an event waiting on a gate that
+/// is already open.
+pub fn cell_gate_wait(cell: &str) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+    if CLOSED_GATES_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let gates = cell_gates().lock().unwrap();
+    if gates.get(cell).is_none_or(|gate| gate.gate.is_open()) {
+        return None;
+    }
+    let (wake, waiter) = tokio::sync::oneshot::channel();
+    gate_waiters()
+        .lock()
+        .unwrap()
+        .entry(cell.to_string())
+        .or_default()
+        .push(wake);
+    drop(gates);
+    Some(waiter)
+}
+
+enum CellGateAcquisition {
+    Acquired,
+    Waiting {
+        gate: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        retirement: tokio::sync::watch::Receiver<bool>,
+    },
+    Retired,
+}
+
+/// Acquire `cell` for `event`, or enqueue its next attempt before the gate can
+/// change state.
+///
+/// A failed holder wakes its existing waiters with an error. Separating the
+/// failed acquisition from waiter registration lets that failure land between
+/// the two, so the event can miss the error and run against the reset actor.
+/// The context lock also covers the successful host claim, so event retirement
+/// cannot land between acquiring the process gate and recording its owner.
+fn acquire_cell_gate(
+    context: &IoContext,
+    cell: &str,
+    event: cello_logic::gate::EventId,
+    owner: Option<u64>,
+    origin: &mut Option<CrossEntryGateClaim>,
+) -> CellGateAcquisition {
+    let mut claims = context.input_gates.lock().unwrap();
+    if claims.retired {
+        return CellGateAcquisition::Retired;
+    }
+    let mut gates = cell_gates().lock().unwrap();
+    if gates
+        .entry(cell.to_string())
+        .or_default()
+        .take(event, owner, origin)
+    {
+        let previous = claims.held.insert(event, cell.to_string());
+        assert!(previous.is_none(), "an input-gate event id was reused");
+        return CellGateAcquisition::Acquired;
+    }
+    let (wake, waiter) = tokio::sync::oneshot::channel();
+    gate_waiters()
+        .lock()
+        .unwrap()
+        .entry(cell.to_string())
+        .or_default()
+        .push(wake);
+    let retirement = claims.retirement.subscribe();
+    drop(gates);
+    CellGateAcquisition::Waiting {
+        gate: waiter,
+        retirement,
+    }
+}
+
+/// Wake everything waiting on `cell`'s gate. Each re-checks and re-queues if
+/// another block took the gate first, so waking all of them is correct and
+/// the order they resume in is theirs to lose, not this function's to keep.
+fn wake_gate_waiters(cell: &str, outcome: Result<(), String>) {
+    let waiters = gate_waiters().lock().unwrap().remove(cell);
+    for wake in waiters.into_iter().flatten() {
+        let _ = wake.send(outcome.clone());
+    }
+}
+
+const ABANDONED_INPUT_GATE: &str = "the cell's critical section ended without releasing";
+const RETIRED_INPUT_GATE: &str = "the cell event ended before it could acquire an input gate";
+
+/// Release one completed block and remove the open gate from the process map.
+fn release_cell_gate(cell: &str, event: cello_logic::gate::EventId, outcome: Result<(), String>) {
+    let origin = {
+        let mut gates = cell_gates().lock().unwrap();
+        let Some(gate) = gates.get_mut(cell) else {
+            return;
+        };
+        let (opened, origin) = gate.release(event);
+        // A stale release or a remaining nested hold cannot wake the waiters.
+        // In particular, a stale error must not fail a replacement holder's
+        // queued events.
+        if !opened {
+            return;
+        }
+        if gate.is_unused() {
+            gates.remove(cell);
+        }
+        origin
+    };
+    // Releasing the origin claim can wake its drive and eventually run
+    // `IoContext::drop`, which also locks the gate map. Keep that work outside
+    // the map's lock.
+    drop(origin);
+    wake_gate_waiters(cell, outcome);
+}
+
+/// Retire `context`'s waiters and abandon every input gate that it still owns.
+///
+/// The event id is part of each claim. A concurrent event can already be
+/// running when this one dies, so a cell name alone cannot safely decide
+/// which holder to release. Removing the open map entry also prevents an old
+/// cell incarnation from leaving process-wide state for a later one.
+fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, cello_logic::gate::EventId)> {
+    let claims = context.retire_input_gates();
+    for (cell, event) in &claims {
+        let (abandoned, origin) = {
+            let mut gates = cell_gates().lock().unwrap();
+            let (abandoned, origin) = gates
+                .get_mut(cell)
+                .map_or((false, None), |gate| gate.abandon(*event));
+            if abandoned {
+                gates.remove(cell);
+            }
+            (abandoned, origin)
+        };
+        // See `release_cell_gate`: releasing an origin can re-enter this map
+        // from its eventual context destructor.
+        drop(origin);
+        if abandoned {
+            wake_gate_waiters(cell, Err(ABANDONED_INPUT_GATE.to_string()));
+        }
+    }
+    claims
+}
+
+/// JS promise resolvers awaiting an async op, keyed by the op's id.
+///
+/// **Per isolate, and shared across threads.** Under D1 a request's turns run
+/// on whichever tokio worker picks them up, so a resolver registered on one
+/// thread is resolved from another; a thread-local map loses it, and
+/// `resolve_res` fails to find the resolver and returns silently, leaving the
+/// handler awaiting a promise nothing will ever settle. The `Mutex` is what
+/// makes that safe, not the map's location.
+///
+/// It lives on `ActorRuntimeState` — one per isolate, reached from a scope —
+/// so a resolver is only ever looked up in the heap that owns it. One map for
+/// the whole process would also work, because op ids come from a single
+/// counter (`asyncrt::NEXT_ID`) and an id names exactly one resolver. But that
+/// makes an id-allocation bug into cross-isolate handle confusion, where this
+/// makes it a miss.
+type PromiseMap = HashMap<u64, v8::Global<v8::PromiseResolver>>;
+
+/// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
+/// as [`promises`]: the turn that observes a cancellation need not be on the
+/// thread that recorded it.
+static CANCELLED_REQUESTS: OnceLock<Mutex<HashSet<RequestId>>> = OnceLock::new();
+static CANCELLED_REQUEST_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn cancelled_requests() -> &'static Mutex<HashSet<RequestId>> {
+    CANCELLED_REQUESTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseResolver>) {
+    actor_runtime_state(scope)
+        .promises
+        .lock()
+        .unwrap()
+        .insert(id, r);
+}
+
+/// Host op errors carrying this prefix become a JavaScript `TypeError` whose
+/// message is the suffix. Only the fetch wrapper translates it (#383, #393).
+pub(crate) const FETCH_TYPE_ERROR_MARKER: &str = "CELLO_FETCH_TYPE_ERROR:";
+
+/// Resolve or reject op `id`'s promise with its outcome.
+fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
+    let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
+        Some(g) => g,
+        None => return,
+    };
+    let r = v8::Local::new(tc, g);
+    match res {
+        Ok(asyncrt::OpOut::Str(v)) => {
+            let s = v8::String::new(tc, &v).unwrap();
+            r.resolve(tc, s.into());
+        }
+        Ok(asyncrt::OpOut::Bytes(b)) => match bytes_value(tc, b) {
+            Ok(v) => {
+                r.resolve(tc, v);
+            }
+            Err(refusal) => {
+                // The bytes cannot be presented, so the promise must not
+                // resolve with a value the guest would have to guess at: the
+                // reader gets the `RangeError` V8 would have raised for a
+                // refused allocation. Scheduling it and then rejecting is the
+                // one V8 operation left; nothing runs after it.
+                let exception = host_store_error(tc, &refusal);
+                r.reject(tc, exception);
+            }
+        },
+        Ok(asyncrt::OpOut::HttpResponse(resp)) => {
+            let body_val = if resp.stream_id.is_none() {
+                match bytes_value(tc, resp.body) {
+                    Ok(v) => Some(v),
+                    Err(refusal) => {
+                        let exception = host_store_error(tc, &refusal);
+                        r.reject(tc, exception);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let obj = v8::Object::new(tc);
+            let k_status = v8::String::new(tc, "status").unwrap();
+            let v_status = v8::Integer::new(tc, i32::from(resp.status));
+            obj.create_data_property(tc, k_status.into(), v_status.into());
+            let mut hdr_pairs: Vec<v8::Local<v8::Value>> = Vec::with_capacity(resp.headers.len());
+            for (k, v) in resp.headers {
+                let ks = v8::String::new(tc, &k).unwrap();
+                let vs = v8::String::new(tc, &v).unwrap();
+                let pair = v8::Array::new_with_elements(tc, &[ks.into(), vs.into()]);
+                hdr_pairs.push(pair.into());
+            }
+            let hdrs = v8::Array::new_with_elements(tc, &hdr_pairs);
+            let k_headers = v8::String::new(tc, "headers").unwrap();
+            obj.create_data_property(tc, k_headers.into(), hdrs.into());
+            if let Some(body) = body_val {
+                let k_body = v8::String::new(tc, "bodyBytes").unwrap();
+                obj.create_data_property(tc, k_body.into(), body);
+            }
+            if let Some(stream_id) = resp.stream_id {
+                let k_sid = v8::String::new(tc, "streamId").unwrap();
+                let v_sid = v8::Number::new(tc, stream_id as f64);
+                obj.create_data_property(tc, k_sid.into(), v_sid.into());
+            }
+            if let Some(ws_json) = resp.ws_target_json {
+                if let Some(ws_str) = v8::String::new(tc, &ws_json) {
+                    if let Some(ws_val) = v8::json::parse(tc, ws_str) {
+                        let k_ws = v8::String::new(tc, "wsTarget").unwrap();
+                        obj.create_data_property(tc, k_ws.into(), ws_val);
+                    }
+                }
+            }
+            r.resolve(tc, obj.into());
+        }
+        Ok(asyncrt::OpOut::Dropped) => {
+            // A teardown settled this op: the resolver is already removed
+            // above, so the promise stays pending and no JavaScript runs.
+            // The retiring entry drops it with the isolate.
+        }
+        Err(e) => {
+            let s = v8::String::new(tc, &e).unwrap();
+            let ex = v8::Exception::error(tc, s);
+            r.reject(tc, ex);
+        }
+    }
+}
+
+/// The backing-store budget of the isolate this scope belongs to.
+///
+/// Every isolate `load_config` builds has one, installed in
+/// [`HeapLimitState`]; `None` means this scope is not on a Worker isolate and
+/// there is nothing to charge.
+fn backing_store_budget(
+    scope: &mut v8::PinScope,
+) -> Option<Arc<array_buffer_budget::BackingStoreBudget>> {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .map(|state| state.external.clone())
+}
+
+/// A store for bytes the host already owns, charged to this isolate's
+/// budget.
+///
+/// Answers [`array_buffer_budget::HostStoreRefusal`] when the bytes would take
+/// the isolate past its ceiling, and **schedules no exception**: V8 forbids
+/// running JavaScript operations once an exception is pending, and a caller
+/// may have to abandon a half-built row, batch or argument list. Each caller
+/// either throws at an op boundary, rejects a promise, or propagates the error
+/// before touching V8 again.
+fn host_backing_store<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Result<v8::SharedRef<v8::BackingStore>, array_buffer_budget::HostStoreRefusal> {
+    let Some(budget) = backing_store_budget(scope) else {
+        // No isolate budget to charge: keep today's path rather than fail an
+        // answer V8 expects. `load_config` cannot produce this.
+        return Ok(v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared());
+    };
+    array_buffer_budget::host_store(&budget, bytes).map(|store| store.make_shared())
+}
+
+/// The `RangeError` a refusal becomes at a JavaScript boundary: the same
+/// shape as the one V8 raises for a refused allocation, naming the budget.
+fn host_store_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    refusal: &array_buffer_budget::HostStoreRefusal,
+) -> v8::Local<'s, v8::Value> {
+    let message = v8::String::new(scope, &refusal.to_string()).unwrap();
+    v8::Exception::range_error(scope, message)
+}
+
+/// Schedule the refusal's `RangeError`; the caller must return without
+/// running further JavaScript.
+fn throw_host_store_refusal(
+    scope: &mut v8::PinScope,
+    refusal: &array_buffer_budget::HostStoreRefusal,
+) {
+    let exception = host_store_error(scope, refusal);
+    scope.throw_exception(exception);
+}
+
+/// The same `RangeError`, for a refusal that arrives **after** the statement
+/// it belongs to ran.
+///
+/// A SQLite cursor yields a write statement's first `RETURNING` row only after
+/// the write itself was applied, and closing the cursor keeps that write in
+/// autocommit (and inside an open transaction it stays in that transaction).
+/// A row whose BLOB the budget cannot pay for is therefore refused after the
+/// write exists, and a guest that retries on the plain budget message would
+/// apply it twice. The distinct text says the effects stand; the budget prefix
+/// is unchanged so existing matching keeps working.
+fn throw_host_store_refusal_after_write(
+    scope: &mut v8::PinScope,
+    refusal: &array_buffer_budget::HostStoreRefusal,
+) {
+    let message = v8::String::new(
+        scope,
+        &format!(
+            "{refusal}. The statement had already executed, so its effects \
+             were applied and were not rolled back; only the returned row was \
+             refused — do not retry it"
+        ),
+    )
+    .unwrap();
+    let exception = v8::Exception::range_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// Move `bytes` into a `Uint8Array` without copying, charged to the
+/// isolate's backing-store budget.
+///
+/// A refusal is a value, not a pending exception; see [`host_backing_store`].
+/// Callers that can propagate an error (`Result`) should let it, callers at a
+/// synchronous op boundary use [`bytes_value_or_throw`], and promise paths
+/// reject with [`host_store_error`].
+fn bytes_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
+    let len = bytes.len();
+    let store = host_backing_store(scope, bytes)?;
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    Ok(v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into())
+}
+
+/// [`bytes_value`] for a synchronous op callback: throws the refusal's
+/// `RangeError` and answers `None`, so the caller returns with nothing else
+/// passed to (or set on) the guest.
+fn bytes_value_or_throw<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    match bytes_value(scope, bytes) {
+        Ok(value) => Some(value),
+        Err(refusal) => {
+            throw_host_store_refusal(scope, &refusal);
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn clock_nanos(clock: libc::clockid_t) -> Option<u64> {
+    // SAFETY: `clock_gettime` initializes the complete `timespec` on success,
+    // and the pointer remains valid for the call.
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe { libc::clock_gettime(clock, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: The successful call above initialized `time`.
+    let time = unsafe { time.assume_init() };
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    let nanos = u64::try_from(time.tv_nsec).ok()?;
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+#[cfg(unix)]
+fn platform_thread_cpu_nanos() -> Option<u64> {
+    clock_nanos(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+#[cfg(not(unix))]
+fn platform_thread_cpu_nanos() -> Option<u64> {
+    None
+}
+
+fn thread_cpu_nanos() -> Option<u64> {
+    platform_thread_cpu_nanos()
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct TargetThreadCpuClock(libc::clockid_t);
+
+#[cfg(target_os = "linux")]
+impl TargetThreadCpuClock {
+    fn current() -> Option<Self> {
+        unsafe extern "C" {
+            fn pthread_getcpuclockid(
+                thread: libc::pthread_t,
+                clock_id: *mut libc::clockid_t,
+            ) -> libc::c_int;
+        }
+        let mut clock_id = std::mem::MaybeUninit::<libc::clockid_t>::uninit();
+        // SAFETY: `pthread_self` returns the calling thread, and the output
+        // pointer remains valid for the call.
+        if unsafe { pthread_getcpuclockid(libc::pthread_self(), clock_id.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: The successful call above initialized `clock_id`.
+        Some(Self(unsafe { clock_id.assume_init() }))
+    }
+
+    fn nanos(self) -> Option<u64> {
+        clock_nanos(self.0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct TargetThreadCpuClock(libc::mach_port_t);
+
+#[cfg(target_os = "macos")]
+impl TargetThreadCpuClock {
+    fn current() -> Option<Self> {
+        // SAFETY: Both calls inspect the calling thread and transfer no
+        // ownership. The returned Mach thread port remains valid while this
+        // turn holds the execution thread.
+        Some(Self(unsafe {
+            libc::pthread_mach_thread_np(libc::pthread_self())
+        }))
+    }
+
+    fn nanos(self) -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::thread_basic_info>::uninit();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` has the size described by `count`, and `thread_info`
+        // initializes it completely when the call succeeds.
+        let status = unsafe {
+            libc::thread_info(
+                self.0,
+                u32::try_from(libc::THREAD_BASIC_INFO).expect("thread info flavor is positive"),
+                info.as_mut_ptr().cast::<libc::integer_t>(),
+                &mut count,
+            )
+        };
+        if status != libc::KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: The successful call above initialized `info`.
+        let info = unsafe { info.assume_init() };
+        let user_seconds = u64::try_from(info.user_time.seconds).ok()?;
+        let user_micros = u64::try_from(info.user_time.microseconds).ok()?;
+        let system_seconds = u64::try_from(info.system_time.seconds).ok()?;
+        let system_micros = u64::try_from(info.system_time.microseconds).ok()?;
+        user_seconds
+            .checked_add(system_seconds)?
+            .checked_mul(1_000_000_000)?
+            .checked_add(user_micros.checked_add(system_micros)?.checked_mul(1_000)?)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone, Copy)]
+struct TargetThreadCpuClock;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl TargetThreadCpuClock {
+    fn current() -> Option<Self> {
+        None
+    }
+
+    fn nanos(self) -> Option<u64> {
+        None
+    }
+}
+
+/// Aborts raised by an HTTP or service-binding caller disconnecting while the
+/// target runs in the stateless isolate pool. Durable Object aborts can also
+/// arrive as a reentrant `CellJob::AbortFetch`, so the abort has to be visible
+/// from whichever turn observes it.
+///
+/// The counter keeps the common path to one relaxed atomic load per loop turn:
+/// with nothing pending, the mutex is never taken.
+static PENDING_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+    OnceLock::new();
+static SHUTDOWN_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+    OnceLock::new();
+/// Requests aborted by an explicit caller abort (an aborted
+/// `stub.fetch()` / service call signal, `op_do_call_cancel`), as
+/// opposed to a client disconnect. Workerd delivers an explicit abort to
+/// the target's `request.signal` on every compatibility date; only the
+/// disconnect signal is gated by `enable_request_signal`.
+static EXPLICIT_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+    OnceLock::new();
+static PENDING_ABORT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHUTDOWN_ABORT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static EXPLICIT_ABORT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn pending_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+    PENDING_ABORTS.get_or_init(Default::default)
+}
+
+fn shutdown_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+    SHUTDOWN_ABORTS.get_or_init(Default::default)
+}
+
+// The abort of `request_id` is a shutdown teardown, not a disconnect:
+// whichever driver samples it next must take the shutdown branch. Marked
+// ahead of the purge so a child published by `abort_ops` still tears
+// down at shutdown instead of surviving on the disconnect branch.
+pub(crate) fn mark_shutdown_abort(request_id: RequestId) {
+    if shutdown_aborts().lock().unwrap().insert(request_id) {
+        SHUTDOWN_ABORT_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn explicit_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+    EXPLICIT_ABORTS.get_or_init(Default::default)
+}
+
+/// Record that `request_id` was aborted by its caller, not by a client
+/// disconnect, so `cancel` still fires its signal on old dates.
+pub(crate) fn mark_explicit_abort(request_id: RequestId) {
+    if explicit_aborts().lock().unwrap().insert(request_id) {
+        EXPLICIT_ABORT_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Whether `request_id` was aborted by its caller, without consuming the
+/// mark: an op future peeks this to tell an explicit caller abort (which
+/// keeps its rejection) from a teardown publish (which settles silently).
+pub(crate) fn is_explicit_abort(request_id: RequestId) -> bool {
+    if EXPLICIT_ABORT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    explicit_aborts().lock().unwrap().contains(&request_id)
+}
+
+/// Take a recorded explicit caller abort, if any.
+fn take_explicit_abort(request_id: RequestId) -> bool {
+    if EXPLICIT_ABORT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if explicit_aborts().lock().unwrap().remove(&request_id) {
+        EXPLICIT_ABORT_COUNT.fetch_sub(1, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Mark an in-flight request cancelled from any thread.
+pub fn abort_request(request_id: RequestId) {
+    if pending_aborts().lock().unwrap().insert(request_id) {
+        PENDING_ABORT_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Force a cell event to retire for a lifecycle transition. Unlike a client
+/// disconnect, shutdown cannot preserve `waitUntil` work because the runtime
+/// and its ownership are about to leave this process.
+pub fn abort_request_for_shutdown(request_id: RequestId) {
+    mark_shutdown_abort(request_id);
+    abort_request(request_id);
+}
+
+pub(crate) fn clear_request_cancellation(request_id: RequestId) {
+    let _ = take_pending_abort(request_id);
+    if CANCELLED_REQUEST_COUNT.load(Ordering::Acquire) != 0
+        && cancelled_requests().lock().unwrap().remove(&request_id)
+    {
+        CANCELLED_REQUEST_COUNT.fetch_sub(1, Ordering::Release);
+    }
+    if SHUTDOWN_ABORT_COUNT.load(Ordering::Acquire) != 0
+        && shutdown_aborts().lock().unwrap().remove(&request_id)
+    {
+        SHUTDOWN_ABORT_COUNT.fetch_sub(1, Ordering::Release);
+    }
+    // The mark is consumed by the callee's `cancel()` before its request
+    // ends, so clearing here cannot beat the consumer: an abort observed
+    // takes first, and a request that ends without one simply drops the
+    // stale mark instead of leaking it (a loaded-worker fetch aborted
+    // while loading that then fails to compile is one such path).
+    let _ = take_explicit_abort(request_id);
+}
+
+pub fn take_shutdown_cancellation(request_id: Option<RequestId>) -> bool {
+    if SHUTDOWN_ABORT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    request_id.is_some_and(|request_id| {
+        if shutdown_aborts().lock().unwrap().remove(&request_id) {
+            SHUTDOWN_ABORT_COUNT.fetch_sub(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn take_pending_abort(request_id: RequestId) -> bool {
+    if PENDING_ABORT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if pending_aborts().lock().unwrap().remove(&request_id) {
+        PENDING_ABORT_COUNT.fetch_sub(1, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+pub fn take_request_cancellation(request_id: Option<RequestId>) -> bool {
+    request_id.is_some_and(|request_id| {
+        let cancelled = CANCELLED_REQUEST_COUNT.load(Ordering::Acquire) != 0
+            && if cancelled_requests().lock().unwrap().remove(&request_id) {
+                CANCELLED_REQUEST_COUNT.fetch_sub(1, Ordering::Release);
+                true
+            } else {
+                false
+            };
+        cancelled || take_pending_abort(request_id)
+    })
+}
+
+fn resolved_promise<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::Promise>> {
+    let resolver =
+        v8::PromiseResolver::new(tc).ok_or_else(|| anyhow!("could not create event promise"))?;
+    resolver.resolve(tc, value);
+    Ok(resolver.get_promise(tc))
+}
+
+fn abort_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) -> Result<bool> {
+    let function = event_hook(tc, |hooks| &hooks.abort_incoming_request)?;
+    let request_id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
+    let recv = v8::undefined(tc).into();
+    let result = function
+        .call(tc, recv, &[request_id.into()])
+        .ok_or_else(|| anyhow!("__abortIncomingRequest threw"))?;
+    Ok(result.boolean_value(tc))
+}
+
+/// The rejection reason of a settled-rejected promise, with a little stack.
+fn reject_reason(tc: &mut v8::PinScope, p: v8::Local<v8::Promise>) -> String {
+    let r = p.result(tc);
+    let msg = r.to_rust_string_lossy(tc);
+    let stk = r
+        .to_object(tc)
+        .and_then(|o| {
+            let k = v8::String::new(tc, "stack")?;
+            o.get(tc, k.into())
+        })
+        .map(|s| s.to_rust_string_lossy(tc))
+        .unwrap_or_default();
+    let tail = stk
+        .lines()
+        .skip(1)
+        .take(3)
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" <- ");
+    if tail.is_empty() {
+        msg
+    } else {
+        format!("{msg} [{tail}]")
+    }
+}
+
+/// A rejected Durable Object handler, split into what the caller must rebuild.
+/// Workerd rethrows the handler's own value: an `Error` subclass keeps its
+/// class, a `DOMException` stays one, a non-Error object stays an object, and
+/// a primitive becomes an `Error` with its text.
+fn handler_rejection(
+    tc: &mut v8::PinScope,
+    p: v8::Local<v8::Promise>,
+) -> crate::engine_api::CellHandlerError {
+    rejection_value(tc, p.result(tc))
+}
+
+/// One thrown value as workerd crosses it to a stub caller (#254, #267).
+///
+/// A `blockConcurrencyWhile` failure takes this path too: workerd hands the
+/// caller the value the block threw, with the same shape a handler exception
+/// has, so one reader serves both.
+fn rejection_value(
+    tc: &mut v8::PinScope,
+    r: v8::Local<v8::Value>,
+) -> crate::engine_api::CellHandlerError {
+    use crate::engine_api::{CellHandlerError, CellHandlerKind};
+    // An empty message is a real message: workerd preserves it.
+    fn text_field(
+        tc: &mut v8::PinScope,
+        object: &v8::Local<v8::Object>,
+        key: &str,
+    ) -> Option<String> {
+        let key = v8::String::new(tc, key)?;
+        let value = object.get(tc, key.into())?;
+        if value.is_undefined() {
+            return None;
+        }
+        Some(value.to_rust_string_lossy(tc))
+    }
+    // The harness class, not the live global: a Worker that replaces
+    // `globalThis.DOMException` must not change what class its caller sees.
+    // Workerd treats such an instance as a plain `Error`.
+    let is_dom = internal_value(tc, "__primDOMException")
+        .and_then(|ctor| ctor.to_object(tc))
+        .is_some_and(|ctor| {
+            r.to_object(tc)
+                .and_then(|object| object.instance_of(tc, ctor))
+                .unwrap_or(false)
+        });
+    if is_dom || r.is_native_error() {
+        let default_name = if is_dom { "DOMException" } else { "Error" };
+        let (name, message) = match r.to_object(tc) {
+            Some(object) => (
+                text_field(tc, &object, "name").unwrap_or_else(|| default_name.to_string()),
+                text_field(tc, &object, "message").unwrap_or_default(),
+            ),
+            None => (default_name.to_string(), String::new()),
+        };
+        return CellHandlerError {
+            kind: if is_dom {
+                CellHandlerKind::Dom
+            } else {
+                CellHandlerKind::Error
+            },
+            name,
+            message,
+            value: None,
+        };
+    }
+    if r.is_object() || r.is_function() {
+        // A thrown non-Error object crosses by value. The serializer may
+        // refuse (a function inside it, a Proxy), so it runs under its own
+        // TryCatch and the pending exception is discarded.
+        let bytes = {
+            let try_catch = std::pin::pin!(v8::TryCatch::new(tc));
+            let try_catch = &mut try_catch.init();
+            storage_ops::serialize_storage_value(try_catch, r)
+        };
+        if let Some(bytes) = bytes {
+            let (name, message) = match r.to_object(tc) {
+                Some(object) => (
+                    text_field(tc, &object, "name").unwrap_or_default(),
+                    text_field(tc, &object, "message").unwrap_or_default(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            return CellHandlerError {
+                kind: CellHandlerKind::Object,
+                name,
+                message,
+                value: Some(bytes),
+            };
+        }
+    }
+    // A primitive (or an object no clone can carry) is an `Error` whose
+    // message is the value's text, exactly as workerd wraps it.
+    CellHandlerError {
+        kind: CellHandlerKind::Primitive,
+        name: "Error".to_string(),
+        message: r.to_rust_string_lossy(tc),
+        value: None,
+    }
+}
+
+/// The V8 surface workerd ships that this V8 still gates behind a flag: the
+/// iterator helpers `includes`/`join` and joint iteration (`Iterator.zip` /
+/// `Iterator.zipKeyed`) (#212). They are the shipping implementations (V8
+/// turns them on by default in 15.3/15.4), not experimental shells, and the
+/// rest of the helper family -- `Iterator.from`, `map`, `take`, `drop` --
+/// already ships without a flag. Without these, a bundle written against
+/// workerd sees `undefined` here.
+// V8's native-module cache deduplicates Wasm by wire bytes alone and keeps one
+// script (and source URL) per NativeModule in each isolate. Two bundled modules
+// with identical bytes but different names must get different stack-frame
+// URLs; Cello's own process-wide CompiledWasmCache already deduplicates by
+// bytes + source URL across isolates, so leave V8's cache off.
+const V8_COMPAT_FLAGS: &str =
+    "--js-iterator-includes --js-iterator-join --js-joint-iteration --no-wasm-native-module-cache --max-semi-space-size=4";
+
+pub struct Engine;
+impl Engine {
+    pub fn init() {
+        // V8 is process-global, so the guard belongs to the initializer. A
+        // guard at each caller allowed two callers to each initialize V8 once,
+        // which poisoned the global state when both ran.
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // One wasm memory may not commit more than one isolate's whole
+            // backing-store budget. Wasm memory is backed by the platform page
+            // allocator, never the isolate's ArrayBuffer allocator, so the
+            // per-isolate budget cannot refuse it and nothing charges it. This
+            // flag is therefore the only bound: V8 fails every `grow` past
+            // this page count, including a grow performed by wasm code
+            // (`wasm-objects.cc`, `max_mem32_pages()`). Measured on V8 152: a
+            // memory with `initial: 1` grows to exactly 8192 pages and fails at
+            // 8193, while a declared `maximum` of 16384 pages still
+            // constructs, so this bounds growth, not the declared maximum. It
+            // is a per-memory bound, not an isolate one: nothing bounds the
+            // number of memories; `docs/reference/limits.md` states that
+            // residual.
+            //
+            // Read without `expect`: `Engine::init` also runs in a test
+            // process that never validated the environment, and a bad value
+            // there must not panic before the first isolate exists.
+            let heap_limit = crate::env_vars::positive::<usize>("CELLO_V8_HEAP_LIMIT_MB")
+                .ok()
+                .flatten()
+                .map_or(DEFAULT_V8_HEAP_LIMIT_BYTES, |megabytes| {
+                    megabytes.saturating_mul(1024 * 1024)
+                });
+            let external_limit = crate::env_vars::positive::<usize>("CELLO_V8_EXTERNAL_LIMIT_MB")
+                .ok()
+                .flatten()
+                .map_or_else(
+                    || heap_limit.saturating_mul(array_buffer_budget::EXTERNAL_LIMIT_HEAP_MULTIPLE),
+                    |megabytes| megabytes.saturating_mul(1024 * 1024),
+                );
+            // `kV8MaxWasmMemory32Pages` is 65536 on 64-bit V8; a larger value
+            // would only mean "unbounded".
+            let wasm_limit_pages = (external_limit / 65536).clamp(1, 65536);
+            v8::V8::set_flags_from_string(&format!(
+                "{V8_COMPAT_FLAGS} --wasm-max-mem-pages={wasm_limit_pages}"
+            ));
+            // No `v8::icu::set_common_data_78` call: the rusty_v8 152 prebuilt
+            // statically links the complete ICU data (full locale tables and
+            // regex property-of-strings, e.g. /\p{RGI_Emoji}/v — verified
+            // empirically), so overriding it with an embedded icudtl.dat only
+            // duplicated 10.8 MB in the binary. The required coverage is
+            // explicit, so a future v8 bump that reduces the builtin data
+            // fails rather than silently narrowing it; the fix would be to
+            // re-embed rusty_v8's `third_party/icu/common/icudtl.dat`,
+            // 16-byte-aligned.
+            // Size V8's background thread pool from cgroup-aware parallelism
+            // rather than raw host CPU count (`0` spawns up to 8 threads on
+            // large hosts even inside a 1-2 vCPU container).
+            let v8_threads = crate::memory::effective_parallelism().clamp(1, 4) as u32;
+            let platform = v8::new_default_platform(v8_threads, false).make_shared();
+            v8::V8::initialize_platform(platform);
+            v8::V8::initialize();
+        });
+    }
+}
+
+/// The resource name the entry module compiles under. It is also the name the
+/// entry module is projected under in `/bundle`, so a stack frame and a bundle
+/// path name the same file.
+const ENTRY_MODULE_NAME: &str = "worker.js";
+
+/// One queue's push consumer after the owning script has been resolved.
+#[derive(Clone)]
+pub struct QueueConsumerRegistration {
+    pub script: String,
+    pub config: crate::protocol::QueueConsumerConfig,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerOrigin {
+    Deployment,
+    Dynamic,
+}
+
+type ResourceLimits = crate::WorkerInvocationLimits;
+
+/// The per-invocation CPU limit for a deployment isolate that sets none, in
+/// milliseconds: workerd's default (30 s). Deployment isolates previously ran
+/// with no limit at all, so a synchronous infinite loop wedged the shared
+/// isolate; the watchdog and the exact per-turn accounting already cover any
+/// isolate whose config carries a limit.
+pub const DEFAULT_CPU_LIMIT_MS: u32 = 30_000;
+
+/// The least CPU a Worker's module load (compile plus top-level evaluation)
+/// gets, whatever its per-request `cpu_ms`: Cloudflare limits global scope
+/// separately, at one second.
+const STARTUP_CPU_FLOOR_MS: u32 = 1_000;
+/// workerd's ceiling for wrangler `limits.cpu_ms` (5 minutes). A deployment
+/// asking for more is refused at build time; the loader reads only what the
+/// build accepted.
+pub const MAX_CPU_LIMIT_MS: u32 = 300_000;
+
+/// The deployment's CPU limit in milliseconds: wrangler `limits.cpu_ms` from
+/// the manifest's raw metadata when it carries a usable one, else
+/// [`DEFAULT_CPU_LIMIT_MS`]. Lenient on purpose: `cello deploy` validates the
+/// shape up front, so anything unexpected here is an old manifest (which
+/// predates `limits`) or a hand-written one, and both run with the default
+/// rather than refusing to load. A `limits.cpu_ms` that is present but
+/// unusable is warned about once per load, naming the script and the rejected
+/// value, so a hand-written manifest does not silently under-enforce.
+pub(crate) fn deployment_cpu_limit_ms(raw_metadata: &serde_json::Value, script_name: &str) -> u32 {
+    let cpu_ms = raw_metadata
+        .get("limits")
+        .and_then(|limits| limits.get("cpu_ms"));
+    let usable = cpu_ms
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|cpu_ms| {
+            (1..=u64::from(MAX_CPU_LIMIT_MS))
+                .contains(&cpu_ms)
+                .then_some(cpu_ms as u32)
+        });
+    match (cpu_ms, usable) {
+        (_, Some(limit)) => limit,
+        (None, None) => DEFAULT_CPU_LIMIT_MS,
+        (Some(rejected), None) => {
+            tracing::warn!(
+                script = script_name,
+                rejected = %rejected,
+                default_ms = DEFAULT_CPU_LIMIT_MS,
+                "deployment carries an unusable limits.cpu_ms; running with the default CPU limit"
+            );
+            DEFAULT_CPU_LIMIT_MS
+        }
+    }
+}
+
+/// The deployment's subrequest cap: wrangler `limits.subrequests` from the
+/// manifest's raw metadata when it carries a usable positive integer. Lenient
+/// on load for the same reason as `cpu_ms`; `cello deploy` validates shape.
+pub(crate) fn deployment_subrequests(
+    raw_metadata: &serde_json::Value,
+    script_name: &str,
+) -> Option<u32> {
+    let raw = raw_metadata
+        .get("limits")
+        .and_then(|limits| limits.get("subrequests"));
+    let usable = raw.as_ref().and_then(|value| {
+        value
+            .as_u64()
+            .filter(|value| (1..=u64::from(u32::MAX)).contains(value))
+            .map(|value| value as u32)
+    });
+    if usable.is_some() {
+        return usable;
+    }
+    if let Some(rejected) = raw {
+        tracing::warn!(
+            script = script_name,
+            rejected = %rejected,
+            "deployment carries an unusable limits.subrequests; serving without a subrequest cap"
+        );
+    }
+    None
+}
+
+#[cfg(test)]
+mod deployment_cpu_limit_tests {
+    use super::{deployment_cpu_limit_ms, DEFAULT_CPU_LIMIT_MS};
+    use serde_json::json;
+
+    #[test]
+    fn absent_limits_take_the_default() {
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({}), "s"),
+            DEFAULT_CPU_LIMIT_MS
+        );
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({"limits": {}}), "s"),
+            DEFAULT_CPU_LIMIT_MS
+        );
+    }
+
+    #[test]
+    fn usable_cpu_ms_wins_up_to_the_ceiling() {
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({"limits": {"cpu_ms": 1000}}), "s"),
+            1000
+        );
+        assert_eq!(
+            deployment_cpu_limit_ms(&json!({"limits": {"cpu_ms": 300000}}), "s"),
+            300000
+        );
+    }
+
+    #[test]
+    fn unusable_cpu_ms_falls_back_to_the_default() {
+        for raw in [
+            json!({"limits": {"cpu_ms": 0}}),
+            json!({"limits": {"cpu_ms": 300001}}),
+            json!({"limits": {"cpu_ms": "1000"}}),
+            json!({"limits": {"cpu_ms": 1.5}}),
+        ] {
+            assert_eq!(deployment_cpu_limit_ms(&raw, "s"), DEFAULT_CPU_LIMIT_MS);
+        }
+    }
+}
+
+fn effective_resource_limits(
+    configured: Option<ResourceLimits>,
+    invocation: Option<ResourceLimits>,
+) -> Option<ResourceLimits> {
+    let lower = |configured: Option<u32>, invocation: Option<u32>| match (configured, invocation) {
+        (Some(configured), Some(invocation)) => Some(configured.min(invocation)),
+        (configured, invocation) => configured.or(invocation),
+    };
+    let limits = ResourceLimits {
+        cpu_ms: lower(
+            configured.and_then(|limits| limits.cpu_ms),
+            invocation.and_then(|limits| limits.cpu_ms),
+        ),
+        sub_requests: lower(
+            configured.and_then(|limits| limits.sub_requests),
+            invocation.and_then(|limits| limits.sub_requests),
+        ),
+    };
+    (limits.cpu_ms.is_some() || limits.sub_requests.is_some()).then_some(limits)
+}
+
+struct CpuTurnStart {
+    thread_nanos: Option<u64>,
+    wall: Instant,
+}
+
+#[derive(Clone)]
+struct LoaderEnvRoute {
+    script: String,
+    entrypoint: Option<String>,
+    props: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct LoaderEnv {
+    bytes: Vec<u8>,
+    routes: Vec<LoaderEnvRoute>,
+}
+
+/// A worker module's source in the shared config: text and ES module bodies
+/// are `Arc<str>` so every isolate built from one config shares the same
+/// allocation instead of copying it into its module registry; wasm is already
+/// shared `Bytes`.
+pub(super) enum StoredModuleSource {
+    Text(Arc<str>),
+    EsModule(Arc<str>),
+    Data(bytes::Bytes),
+    Json(Arc<str>),
+    CommonJs(Arc<str>),
+    Wasm(bytes::Bytes),
+}
+
+pub struct WorkerConfig {
+    src: Arc<str>,
+    /// The canonical module name for `src`. Dynamic Workers preserve the
+    /// caller's `mainModule` path so relative imports use its directory.
+    main_module_name: String,
+    pub script_name: String,
+    /// The construction path that grants Dynamic Worker load semantics.
+    /// A script name is caller-controlled, so it cannot prove this origin.
+    origin: WorkerOrigin,
+    do_classes: Vec<String>,
+    bindings: Vec<(String, String)>,
+    /// `r2_buckets`: (environment name, bucket name). The bucket name is
+    /// the key space the binding owns inside the fleet bucket; see [[r2]].
+    r2_bindings: Vec<(String, String)>,
+    /// `d1_databases`: (environment name, stable database identity). The
+    /// identity addresses the cell that holds the database; see [[d1]].
+    d1_bindings: Vec<(String, String)>,
+    /// `kv_namespaces`: (environment name, namespace identity). The identity is
+    /// the config's `id` verbatim, and it addresses the namespace's cells; see
+    /// [[kv]].
+    kv_bindings: Vec<(String, String)>,
+    /// `artifacts`: (environment name, Artifacts namespace).
+    artifacts_bindings: Vec<(String, String)>,
+    queue_bindings: Vec<QueueBinding>,
+    pub(crate) queue_consumers: Vec<QueueConsumerRegistration>,
+    /// This script declared a consumer in its own manifest. The deployment-
+    /// wide catalog later replaces `queue_consumers` in every isolate, so the
+    /// catalog cannot answer whether this particular default export can omit
+    /// `fetch` and provide only `queue`.
+    declares_queue_consumer: bool,
+    workflow_bindings: Vec<WorkflowBinding>,
+    /// `ai`: (environment name, service binding name).
+    ai_binding: Option<(String, String)>,
+    /// `send_email`: delivery service and local address allow-lists.
+    send_email_bindings: Vec<SendEmailBinding>,
+    version_metadata: Option<VersionMetadataBinding>,
+    /// `oidc_tokens`: target audience and signing algorithm per binding.
+    oidc_tokens: Vec<OidcTokenBinding>,
+    /// `federated_credentials`: provider configuration per binding.
+    federated_credentials: Vec<FederatedCredentialBinding>,
+    /// Deployment version id stamped into OIDC tokens.
+    version: String,
+    vars: Vec<(String, String)>,
+    node: String,
+    /// The worker's non-main modules, so the main module can import siblings.
+    modules: Vec<(String, StoredModuleSource)>,
+    compat: Compat,
+    /// `[[services]]`: (binding name, target script, optional entrypoint).
+    /// The target runs in this process; see [[service-bindings]].
+    services: Vec<(String, String, Option<String>)>,
+    asset_binding: Option<String>,
+    /// `env` names of the Worker Loader bindings, if this Worker can spawn
+    /// dynamic isolates. A config can declare more than one loader, and each
+    /// binding gets a cache of its own, so a name loaded through one loader
+    /// is a different Worker from the same name loaded through another.
+    loader_bindings: Vec<String>,
+    /// Ambient outbound authority. Loaded workers may be denied.
+    egress: EgressPolicy,
+    /// Structured-clone values and host-minted service routes that a loaded
+    /// worker receives. Loader-only; empty for a normal worker.
+    loader_env: Option<LoaderEnv>,
+    /// Per-invocation limits supplied with a dynamically loaded Worker.
+    /// Deployment Workers leave this empty.
+    resource_limits: Option<ResourceLimits>,
+    /// Whether a Dynamic Worker can receive a tail report sender on a fetch.
+    tail_reporting: bool,
+    /// `triggers.crons` from the deployment. Empty for a loaded worker and for
+    /// any script without cron triggers.
+    pub crons: Vec<String>,
+    /// `containers` from the deployment: the classes whose `ctx.container`
+    /// exists. Empty for a loaded worker.
+    pub containers: Vec<crate::container::ContainerSpec>,
+    /// The application generation this configuration belongs to. Every
+    /// isolate built from it carries the value as a slot, so its host calls
+    /// resolve against the deployment graph it was built with.
+    pub generation: crate::generation::GenerationId,
+    /// The deployment cache scope key: the fleet's bucket identity plus
+    /// the serving deployment's identity, rendered by the host at build.
+    /// Present only for tenant deployment scripts, whose isolates share
+    /// one cache scope in deployment mode; the runtime pool, dynamic
+    /// workers, and test isolates keep `None` and stay script-scoped in
+    /// every mode.
+    cache_scope: Option<String>,
+    /// The external (`node:*`/`cloudflare:*`) imports of `src`.
+    ///
+    /// The scan walks the whole bundle, which an esbuild artifact makes
+    /// megabytes, and its answer depends only on `src` — a field nothing
+    /// mutates after construction. It used to run inside `load_config`,
+    /// so a deployment paid it again on every cell wake and on every
+    /// stateless pool thread. One `Arc<WorkerConfig>` backs all of those
+    /// isolates, so scanning here pays it once instead.
+    main_imports: modules::ExternalImports,
+    /// The same scan for each `ModuleSource::EsModule` sibling, in the order
+    /// `es_module_sources` yields them. Read through
+    /// [`WorkerConfig::es_modules`], which hands a module and its scan out
+    /// together so no caller can pair a module with another module's scan.
+    module_imports: Vec<modules::ExternalImports>,
+    /// The shared `/bundle` projection of this config's modules, built on
+    /// first use. One `Arc<WorkerConfig>` backs every isolate of a
+    /// deployment generation, so one tree serves them all; a worker that
+    /// never reads its own bundle never pays to build it.
+    bundle_tree: OnceLock<Arc<BundleTree>>,
+}
+
+/// The `ModuleSource::EsModule` siblings of a worker, as (name, source).
+///
+/// The single definition of that order: `WorkerConfig::new` scans in it and
+/// `WorkerConfig::es_modules` zips against it, so the two cannot disagree.
+fn es_module_sources(
+    modules: &[(String, StoredModuleSource)],
+) -> impl Iterator<Item = (&str, &Arc<str>)> {
+    modules.iter().filter_map(|(name, source)| match source {
+        StoredModuleSource::EsModule(source) => Some((name.as_str(), source)),
+        _ => None,
+    })
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TailLog {
+    timestamp: i64,
+    level: String,
+    message: Vec<String>,
+}
+
+const TAIL_LOG_LIMIT_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct TailLogCapture {
+    records: Vec<TailLog>,
+    /// The serialized record bytes, including separators but excluding the
+    /// two array delimiters. The records and this measure share one lock, so
+    /// no caller can retain a record without charging it to the same budget.
+    serialized_bytes: usize,
+    /// A record that crosses the limit ends capture for this invocation.
+    /// Continuing after that record would expose later context that Workerd
+    /// omits, even when a smaller record could fit in the remaining budget.
+    full: bool,
+}
+
+#[derive(Default)]
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_bytes(value: &impl serde::Serialize) -> usize {
+    let mut counter = JsonByteCounter::default();
+    serde_json::to_writer(&mut counter, value).expect("TailLog serialization is infallible");
+    counter.0
+}
+
+impl WorkerConfig {
+    pub fn new(options: WorkerConfigOptions) -> Self {
+        let WorkerConfigOptions {
+            src,
+            script_name,
+            do_classes,
+            bindings,
+            r2_bindings,
+            d1_bindings,
+            kv_bindings,
+            artifacts_bindings,
+            queue_bindings,
+            queue_consumers,
+            workflow_bindings,
+            ai_binding,
+            send_email_bindings,
+            version_metadata,
+            oidc_tokens,
+            federated_credentials,
+            version,
+            invocation_limits,
+            vars,
+            node,
+            modules,
+            compat,
+        } = options;
+        let src: Arc<str> = Arc::from(src);
+        let modules: Vec<(String, StoredModuleSource)> = modules
+            .into_iter()
+            .map(|(name, source)| {
+                let stored = match source {
+                    ModuleSource::Text(source) => StoredModuleSource::Text(Arc::from(source)),
+                    ModuleSource::EsModule(source) => {
+                        StoredModuleSource::EsModule(Arc::from(source))
+                    }
+                    ModuleSource::Data(bytes) => StoredModuleSource::Data(bytes),
+                    ModuleSource::Json(source) => StoredModuleSource::Json(Arc::from(source)),
+                    ModuleSource::CommonJs(source) => {
+                        StoredModuleSource::CommonJs(Arc::from(source))
+                    }
+                    ModuleSource::Wasm(bytes) => StoredModuleSource::Wasm(bytes),
+                };
+                (name, stored)
+            })
+            .collect();
+        let main_imports = modules::scan_external_imports(&src);
+        let module_imports = es_module_sources(&modules)
+            .map(|(_name, source)| modules::scan_external_imports(source))
+            .collect();
+        let declares_queue_consumer = !queue_consumers.is_empty();
+        let queue_consumers = queue_consumers
+            .into_iter()
+            .map(|config| QueueConsumerRegistration {
+                script: script_name.clone(),
+                config,
+            })
+            .collect();
+        Self {
+            src,
+            main_module_name: ENTRY_MODULE_NAME.to_string(),
+            script_name,
+            origin: WorkerOrigin::Deployment,
+            do_classes,
+            bindings,
+            r2_bindings,
+            d1_bindings,
+            kv_bindings,
+            artifacts_bindings,
+            queue_bindings,
+            queue_consumers,
+            declares_queue_consumer,
+            workflow_bindings,
+            ai_binding,
+            send_email_bindings,
+            version_metadata,
+            oidc_tokens,
+            federated_credentials,
+            version,
+            vars,
+            node,
+            modules,
+            compat,
+            services: Vec::new(),
+            asset_binding: None,
+            loader_bindings: Vec::new(),
+            egress: EgressPolicy::Allow,
+            loader_env: None,
+            resource_limits: invocation_limits,
+            tail_reporting: false,
+            crons: Vec::new(),
+            containers: Vec::new(),
+            generation: 0,
+            cache_scope: None,
+            main_imports,
+            module_imports,
+            bundle_tree: OnceLock::new(),
+        }
+    }
+
+    pub fn with_containers(mut self, containers: Vec<crate::container::ContainerSpec>) -> Self {
+        self.containers = containers;
+        self
+    }
+
+    /// Whether cells of `class` supervise a container.
+    pub fn container_class(&self, class: &str) -> bool {
+        self.containers.iter().any(|spec| spec.class_name == class)
+    }
+
+    /// Stamp this Worker with the application generation it serves.
+    pub fn with_generation(mut self, generation: crate::generation::GenerationId) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    /// The shared `/bundle` projection of this config's modules, built on
+    /// first use and then shared by every isolate of the generation. One
+    /// `Arc<WorkerConfig>` backs all of those isolates, so projecting here
+    /// pays the walk and the text-module copies once per generation instead
+    /// of once per isolate. Read-only: every `BundleNode::File` is
+    /// immutable, so sharing needs no lock beyond the `OnceLock`.
+    fn bundle_tree(&self) -> Arc<BundleTree> {
+        self.bundle_tree
+            .get_or_init(|| Arc::new(BundleTree::project(self)))
+            .clone()
+    }
+
+    /// Stamp this Worker with its deployment's cache scope key. Only
+    /// `Generation::build` calls this, and only for tenant deployment
+    /// scripts — the runtime pool, dynamic workers, and test isolates
+    /// keep `None` and stay script-scoped in every mode.
+    pub fn with_cache_scope(mut self, cache_scope: String) -> Self {
+        self.cache_scope = Some(cache_scope);
+        self
+    }
+
+    pub fn with_queue_consumers(mut self, consumers: Vec<QueueConsumerRegistration>) -> Self {
+        self.queue_consumers = consumers;
+        self
+    }
+
+    /// Grant the relaxed load contract used only by a Worker Loader isolate.
+    fn into_dynamic_worker(mut self) -> Self {
+        self.origin = WorkerOrigin::Dynamic;
+        self
+    }
+
+    fn with_main_module_name(mut self, name: String) -> Self {
+        self.main_module_name = name;
+        self
+    }
+
+    fn with_tail_reporting(mut self, enabled: bool) -> Self {
+        self.tail_reporting = enabled;
+        self
+    }
+    /// The shared main module source, so a module registry definition keeps
+    /// the config's single `Arc<str>` allocation.
+    pub(super) fn main_source(&self) -> Arc<str> {
+        Arc::clone(&self.src)
+    }
+
+    /// Every `StoredModuleSource::EsModule` sibling with its name, its shared
+    /// source and its scanned external imports.
+    fn es_modules(&self) -> impl Iterator<Item = (&str, &Arc<str>, &modules::ExternalImports)> {
+        // `zip` would truncate silently if the two ever disagreed, and a
+        // truncated scan means a sibling links against a stub missing its
+        // names. Both are filled from `es_module_sources` in `new`, so a
+        // disagreement is a bug in a future mutator, not a reachable state.
+        debug_assert_eq!(
+            es_module_sources(&self.modules).count(),
+            self.module_imports.len(),
+            "an ES sibling lost its scanned imports",
+        );
+        es_module_sources(&self.modules)
+            .zip(&self.module_imports)
+            .map(|((name, source), imports)| (name, source, imports))
+    }
+
+    /// Give this Worker the deployment's cron trigger expressions.
+    pub fn with_crons(mut self, crons: Vec<String>) -> Self {
+        self.crons = crons;
+        self
+    }
+
+    /// Grant this Worker a Worker Loader binding at each `env` name.
+    pub fn with_loaders(mut self, bindings: Vec<String>) -> Self {
+        self.loader_bindings = bindings;
+        self
+    }
+
+    /// Set this Worker's ambient outbound authority (loaded workers only).
+    fn with_egress(mut self, egress: EgressPolicy) -> Self {
+        self.egress = egress;
+        self
+    }
+
+    /// Install the limits that every invocation of this Dynamic Worker owns.
+    fn with_resource_limits(mut self, limits: Option<ResourceLimits>) -> Self {
+        self.resource_limits = limits;
+        self
+    }
+
+    /// Install the deployment CPU limit: wrangler `limits.cpu_ms` resolved by
+    /// [`deployment_cpu_limit_ms`], so every event on the isolate — fetch,
+    /// alarm, queue, RPC, waitUntil — runs under the workerd default unless
+    /// the deployment overrides it. Deployments declare no subrequest cap,
+    /// so only the CPU half is set.
+    pub(crate) fn with_cpu_limit(mut self, cpu_ms: u32) -> Self {
+        let sub_requests = self.resource_limits.and_then(|limits| limits.sub_requests);
+        self.resource_limits = Some(ResourceLimits {
+            cpu_ms: Some(cpu_ms),
+            sub_requests,
+        });
+        self
+    }
+
+    /// Merge the caller's structured-clone `env` onto a loaded worker's env.
+    fn with_loader_env(mut self, env: Option<LoaderEnv>) -> Self {
+        self.loader_env = env;
+        self
+    }
+
+    /// Declare the service bindings this Worker may call.
+    pub fn with_services(mut self, services: Vec<(String, String, Option<String>)>) -> Self {
+        self.services = services;
+        self
+    }
+
+    pub fn with_asset_binding(mut self, binding: Option<String>) -> Self {
+        self.asset_binding = binding;
+        self
+    }
+}
+
+/// The storage authority installed when a cell enters an isolate.
+///
+/// The path and epoch form one value because opening either one without the
+/// other would let later asynchronous work use the wrong ownership epoch.
+#[doc(hidden)]
+pub struct CellStorage<'a> {
+    pub path: &'a str,
+    pub epoch: u64,
+    /// The runtime activation opening this cell. The next start after a stop
+    /// reuses the cell's epoch, so this is what tells a socket dialed by a
+    /// discarded runtime from one its replacement never dialed (issue #370).
+    pub activation: u64,
+    /// Fleet ownership supplies persistent writer epochs. Standalone ownership
+    /// resets on restart and never publishes discovery objects.
+    pub replicated_wake: bool,
+    /// The activation's paged VFS, when its restore paged. The file at `path`
+    /// is then sparse; opening it without this VFS reads holes as data.
+    pub vfs: Option<&'a str>,
+}
+
+pub struct Worker {
+    inner: Option<WorkerIsolate>,
+}
+
+pub struct WorkerIsolate {
+    /// Shared rather than owned: under D1 an isolate belongs to no thread,
+    /// and a worker enters it by taking its `v8::Locker`.
+    ///
+    /// Every `lock()` below blocks until the current holder releases. That is
+    /// only safe because the pool takes an async permit for this isolate
+    /// first, so the lock is uncontended by construction; a `lock()` reached
+    /// without that permit would be a blocking call on a tokio worker.
+    isolate: v8::SharedIsolate,
+    runtime_state: Arc<ActorRuntimeState>,
+    /// The one realm this isolate has: its context, and the entry `fetch`
+    /// that lives in it.
+    ///
+    /// It was a `HashMap` keyed by cell, on the premise that a cell needs a
+    /// realm of its own. It does not, and nothing ever put a second one in.
+    /// The harness already keys instances by scope (`__cell.instances`), and
+    /// Durable Objects **share** a context per script rather than getting one
+    /// each — a context per cell would also duplicate the compiled module per
+    /// cell, which is most of what sharing an isolate saves.
+    realm: Realm,
+    original_heap_limit: usize,
+    compat: Compat,
+    /// Identity used to reclaim every dynamic Worker this isolate created.
+    /// Named Worker Loader identity lives in this isolate's JavaScript heap,
+    /// so no child can remain charged to the registry after its owner is gone.
+    loader_owner: LoaderOwner,
+    /// The storage of the cells this isolate hosts.
+    ///
+    /// It lives here, and not in a thread-local, because a driven cell's
+    /// turns run on whatever tokio worker holds the isolate. See
+    /// `storage::Cells`.
+    cells: storage::Cells,
+    /// Rate-limits post-cell-release GC notifications so batch evictions in a
+    /// shared isolate reclaim heap pages without stalling every single drop.
+    last_release_gc: Option<Instant>,
+}
+
+/// An isolate's context and the entry `fetch` that lives in it.
+///
+/// `fetch` is here rather than beside the isolate because a function is a
+/// value in the realm that created it.
+struct Realm {
+    context: v8::Global<v8::Context>,
+    fetch: v8::Global<v8::Function>,
+}
+
+impl WorkerIsolate {
+    fn cpu_watchdog(
+        &self,
+        remaining: Option<Duration>,
+        declared_ms: Option<u32>,
+    ) -> Option<CpuWatchdog> {
+        CpuWatchdog::start(
+            remaining,
+            declared_ms,
+            self.isolate.thread_safe_handle(),
+            self.runtime_state.clone(),
+        )
+    }
+
+    fn initial_cpu_budget(&self) -> Option<Duration> {
+        self.runtime_state
+            .resource_limits
+            .and_then(|limits| limits.cpu_ms)
+            .map(|milliseconds| Duration::from_millis(u64::from(milliseconds)))
+    }
+
+    /// Take the isolate for one turn, and make the cells it hosts reachable
+    /// while it is held.
+    ///
+    /// The two belong together. The lock is what makes this thread the only
+    /// one that can touch the isolate, and a cell's SQLite handles are part
+    /// of what it may touch — so a locker taken without installing them
+    /// would let a turn reach no storage at all, or another isolate's.
+    /// Pairing them here is why no call site has to remember.
+    fn lock(&self) -> (v8::Locker<'_>, storage::Installed) {
+        (self.isolate.lock(), self.cells.install())
+    }
+
+    /// Lift condemnation from an isolate whose memory has drained.
+    ///
+    /// `near_heap_limit` latches a flag that nothing used to clear, so a cell
+    /// that reached its limit once stayed condemned until the process
+    /// restarted. The flag is re-read here, between turns rather than inside
+    /// one, because a handler must not see the isolate recover halfway
+    /// through.
+    ///
+    /// Two guards condemn an isolate: the V8 heap limit (`near_heap_limit`)
+    /// and its backing-store budget (an allocator refusal). Both are measured
+    /// here, and both must be under [`HEAP_RECOVERY_SHARE`] before the isolate
+    /// serves again.
+    ///
+    /// A guard still over the line buys one `low_memory_notification` and a
+    /// second reading. V8 stops collecting once the heap is past the limit,
+    /// and backing stores a guest dropped are only releasable once the
+    /// collector finds them — without the forced collection the reading that
+    /// decides recovery is a reading of garbage. `HEAP_GC_NUDGE_INTERVAL`
+    /// bounds the cost.
+    ///
+    /// The budget side has two rules the heap side does not. A refused host
+    /// store (a response body, a WebSocket message, a `/tmp` read, a D1 blob)
+    /// reaches the guest as a `RangeError` and latches the flag, and so does a
+    /// plain allocation larger than the whole budget, which no collection can
+    /// make room for. The allocator's other null returns do not latch — V8
+    /// collects and retries them, and a retry that succeeds never fails the
+    /// guest. What also condemns an isolate here is the bytes it still holds:
+    /// a turn that begins with retained use over [`HEAP_RECOVERY_SHARE`] of
+    /// the budget latches the flag (after the rate-limited collection below,
+    /// so a store dropped in the previous turn is not counted against it).
+    ///
+    /// Buffers V8 backs with the platform page allocator are outside all of
+    /// this: a resizable `ArrayBuffer`, a growable `SharedArrayBuffer` and
+    /// `WebAssembly.Memory` are neither charged nor refused by the budget, so
+    /// they can take an isolate past it without condemning it. A wasm memory
+    /// is bounded per memory by `--wasm-max-mem-pages`; every one of these
+    /// paths is named in `docs/reference/limits.md`.
+    ///
+    /// Removing the callback with the original limit puts back the limit
+    /// `near_heap_limit` raised; re-adding it re-arms the guard.
+    fn recover_heap(&self, locker: &mut v8::Locker<'_>) {
+        let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
+            return;
+        };
+        // A budget at or over its recovery share condemns the isolate even
+        // when no allocation was refused: an allocator refusal is answered by
+        // a collection and a retry, so only the bytes still retained after a
+        // collection are evidence that the isolate is full. Collect once
+        // (rate limited) before deciding, because a store the guest dropped
+        // is only returned to the budget by the collector.
+        if !state.condemned() && state.external.used_share() >= HEAP_RECOVERY_SHARE {
+            if state.due_for_gc_nudge() {
+                locker.low_memory_notification();
+            }
+            if state.external.used_share() >= HEAP_RECOVERY_SHARE {
+                state.external.latch_exceeded();
+            }
+        }
+        if !state.condemned() {
+            return;
+        }
+        if state.over_recovery_share(locker) {
+            if !state.due_for_gc_nudge() {
+                return;
+            }
+            locker.low_memory_notification();
+            if state.over_recovery_share(locker) {
+                return;
+            }
+        }
+        state.excessively_exceeded.store(false, Ordering::Relaxed);
+        state.external.clear_exceeded();
+        let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
+        locker.remove_near_heap_limit_callback(near_heap_limit, state.limit);
+        locker.add_near_heap_limit_callback(near_heap_limit, data);
+        tracing::info!(
+            event = "isolate_heap_recovered",
+            limit_bytes = state.limit,
+            external_bytes = state.external.used(),
+            external_limit_bytes = state.external.cap(),
+            "isolate memory fell back under its limits, so it serves again"
+        );
+    }
+
+    /// Localise the realm for one turn.
+    ///
+    /// **Taking the scope is the point.** Reaching a realm means touching
+    /// `Global` handles, which on a shared isolate is only legal while its
+    /// `Locker` is held — and there is no scope to pass until the isolate is
+    /// locked. So the requirement is structural rather than a comment asking
+    /// callers to remember it. It was a comment, and the one call site that
+    /// forgot cloned two `Global`s a line too early; the panic happened
+    /// inside a spawned request task, where tokio swallowed it and it
+    /// surfaced only as a poisoned mutex on every later request.
+    fn realm<'s>(&self, hs: &mut v8::PinScope<'s, '_, ()>) -> Entered<'s> {
+        Entered {
+            context: v8::Local::new(hs, &self.realm.context),
+            fetch: v8::Local::new(hs, &self.realm.fetch),
+        }
+    }
+}
+
+/// One realm, entered. Valid only for the scope that produced it, which is
+/// what ties it to the isolate being locked.
+struct Entered<'s> {
+    context: v8::Local<'s, v8::Context>,
+    fetch: v8::Local<'s, v8::Function>,
+}
+
+impl std::ops::Deref for Worker {
+    type Target = WorkerIsolate;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().expect("Worker isolate unavailable")
+    }
+}
+
+impl std::ops::DerefMut for Worker {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner.as_mut().expect("Worker isolate unavailable")
+    }
+}
+
+const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Share of the heap limit past which an isolate takes on no more retained
+/// state. It sits below the near-limit callback on purpose: this refuses one
+/// hibernatable socket while the isolate still works, where the callback
+/// fires once it no longer does.
+const HEAP_ADMISSION_SHARE: f64 = 0.9;
+
+/// Share of a limit under which a condemned isolate is condemned no more.
+/// On the heap it sits under `HEAP_ADMISSION_SHARE` by enough that recovery
+/// does not immediately re-admit into a heap that is about to fail again; on
+/// the backing-store budget it is also the share that condemns an isolate no
+/// allocation refusal marked, once a collection confirms the bytes are held.
+const HEAP_RECOVERY_SHARE: f64 = 0.75;
+
+/// The shortest gap between two collections forced by `recover_heap`. A full
+/// collection of a 128 MB heap costs tens of milliseconds and a loaded cell
+/// begins many turns each second, so an unbounded nudge would spend more of a
+/// condemned isolate on collecting than on serving.
+const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
+
+struct HeapLimitState {
+    excessively_exceeded: AtomicBool,
+    /// Backing-store memory this isolate's ArrayBuffer allocator handed out
+    /// plus the host's own stores, and the ceiling both enforce. A refused
+    /// host store, an allocation larger than the whole cap, and a turn that
+    /// begins over the recovery share latch `exceeded`; the heap-limit
+    /// callback latches `excessively_exceeded`.
+    external: Arc<array_buffer_budget::BackingStoreBudget>,
+    /// The limit V8 gave this isolate, before any emergency extension.
+    /// Recovery measures against this one because `near_heap_limit` raises
+    /// the current one.
+    limit: usize,
+    last_gc_nudge: Mutex<Option<Instant>>,
+}
+
+impl HeapLimitState {
+    /// Whether either memory guard has condemned this isolate: a heap-limit
+    /// hit, a refused guest-facing reservation, or retained use over the
+    /// recovery share.
+    fn condemned(&self) -> bool {
+        self.excessively_exceeded.load(Ordering::Relaxed) || self.external.exceeded()
+    }
+
+    /// Whether either guard still reads over its recovery share: the heap
+    /// past [`HEAP_RECOVERY_SHARE`] of its limit, or the backing stores past
+    /// that share of their budget.
+    fn over_recovery_share(&self, isolate: &mut v8::Isolate) -> bool {
+        heap_share(isolate, self.limit) >= HEAP_RECOVERY_SHARE
+            || self.external.used_share() >= HEAP_RECOVERY_SHARE
+    }
+
+    /// Whether a condemned isolate can pay for another forced collection.
+    ///
+    /// Rate-limited rather than once for each condemnation: the load can
+    /// still be live at the first reading and gone by the second, so a
+    /// one-shot nudge would leave the cell condemned exactly as before.
+    fn due_for_gc_nudge(&self) -> bool {
+        let Ok(mut last) = self.last_gc_nudge.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < HEAP_GC_NUDGE_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+fn admission_refusal_forced(_state: &HeapLimitState) -> bool {
+    false
+}
+
+type SerializedPut = (String, Vec<u8>);
+type PendingPuts = HashMap<String, Vec<SerializedPut>>;
+
+/// One Fetcher route transferred from a Worker Loader parent into its child.
+/// The generation and the complete target travel together, so a loaded Worker
+/// cannot accidentally resolve the route against a later deployment.
+#[derive(Clone, Debug, PartialEq)]
+struct OutboundBroker {
+    generation: crate::generation::GenerationId,
+    script: String,
+    entrypoint: Option<crate::WorkerFetchEntrypoint>,
+}
+
+/// Ambient outbound authority for an isolate. Normal workers keep `Allow`; a
+/// Worker Loader can deny egress or route it through a transferred Fetcher.
+#[derive(Clone, Default, PartialEq)]
+enum EgressPolicy {
+    #[default]
+    Allow,
+    Deny,
+    Broker(OutboundBroker),
+}
+
+/// One host-checked Durable Object stub scope recorded during a lift, with
+/// the absolute path where its placeholder sits in the envelope tree.
+struct DoLiftEntry {
+    path: Vec<String>,
+    class: String,
+    value: String,
+    name: Option<String>,
+}
+
+#[derive(Default)]
+struct ActorRuntimeState {
+    promises: std::sync::Mutex<PromiseMap>,
+    termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    pending_puts: std::sync::Mutex<PendingPuts>,
+    /// In-progress stub lifts: token -> host-checked table. The check and
+    /// the table both live here, so tenant JS can neither append entries
+    /// (H1) nor split the check from the record (H2); the envelope tag is
+    /// written host-side at finish (H3). Synchronous only: begin/record/
+    /// finish share one JS thread with no await between them.
+    do_lift_tables: Mutex<HashMap<u64, Vec<DoLiftEntry>>>,
+    do_lift_next: AtomicU64,
+    io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// WebSocket captures that received a frame in the current isolate turn.
+    /// Weak references record every continuation context without extending
+    /// an event's lifetime merely to flush its output.
+    ws_capture_touched: Mutex<Vec<Weak<IoContext>>>,
+    egress: EgressPolicy,
+    resource_limits: Option<ResourceLimits>,
+    tail_reporting: bool,
+    /// Cell scopes this isolate may address through received stubs. A
+    /// stub that arrives over RPC or comes back from storage names a
+    /// cell the script never declared; revive records it here so dispatch
+    /// honors the transfer, and nothing else can add to the set. See
+    /// [`binding_policy`]. Each live revived stub holds one reference;
+    /// the grant drops when the last stub for the scope is released.
+    /// Deployment-declared edges (the queue DLQ forward) pin scopes that
+    /// are not tied to a live stub object and are therefore never
+    /// released. One lock for both, so no lock ordering can deadlock.
+    do_grants: Mutex<binding_policy::GrantSet>,
+    script_name: String,
+    /// The deployment cache scope key from the worker config, if this
+    /// isolate belongs to a tenant deployment script. Host-held: the
+    /// cache ops read it from here, never from script input.
+    cache_scope: Option<String>,
+    event_hooks: OnceLock<EventHooks>,
+    /// See [`internals`].
+    internals: OnceLock<v8::Global<v8::Object>>,
+}
+
+/// The harness functions the host calls on the boundary of every cell event.
+///
+/// `harness.js` installs `__beginEvent`, `__endEvent`, `__advanceIoTime`, and
+/// `__abortIncomingRequest` on the internals object once per isolate and
+/// never replaces them. Reading each one back by name per event costs a fresh
+/// `v8::String` plus a lookup for a result that cannot change; holding the
+/// functions removes the string and the lookup together.
+///
+/// The four are resolved together on purpose. A partial resolution would
+/// leave one hook still reached by name, so `install_harness` builds all four
+/// or the isolate fails to load, and no caller has to remember which of them
+/// is cached.
+///
+/// A `v8::Global` is only valid in the isolate that created it, which is why
+/// this hangs off `ActorRuntimeState` — an isolate slot — and not off a
+/// process-wide `static`. `ModuleRegistry` documents the same constraint.
+struct EventHooks {
+    begin_event: v8::Global<v8::Function>,
+    end_event: v8::Global<v8::Function>,
+    advance_io_time: v8::Global<v8::Function>,
+    abort_incoming_request: v8::Global<v8::Function>,
+    read_response: v8::Global<v8::Function>,
+    make_incoming_request: v8::Global<v8::Function>,
+    make_request: v8::Global<v8::Function>,
+    dispatch_to: v8::Global<v8::Function>,
+    dispatch_default_fetch: v8::Global<v8::Function>,
+    cell_release: v8::Global<v8::Function>,
+}
+
+/// One cached hook, opened into `scope`.
+///
+/// `pick` names the hook rather than a getter per hook, so the four call
+/// sites stay one line each.
+fn event_hook<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pick: fn(&EventHooks) -> &v8::Global<v8::Function>,
+) -> Result<v8::Local<'s, v8::Function>> {
+    let state = actor_runtime_state(scope);
+    let hooks = state
+        .event_hooks
+        .get()
+        .ok_or_else(|| anyhow!("event hooks are not installed"))?;
+    Ok(v8::Local::new(scope, pick(hooks)))
+}
+
+/// Advance the isolate clock at an I/O boundary before JavaScript resumes.
+///
+/// The cached hook is installed before user code loads, so a script cannot
+/// replace the function that owns this invariant. Each caller is a complete
+/// JavaScript turn caused by external input or by a completed native op.
+/// The return value is the sample that an alarm turn must use for its due
+/// comparison, so the host and JavaScript observe one event time.
+fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
+    let timestamp_ms = unix_now_ms();
+    let hook = event_hook(scope, |hooks| &hooks.advance_io_time)
+        .expect("the isolate clock hook is installed");
+    let timestamp = v8::Number::new(scope, timestamp_ms as f64);
+    let recv = v8::undefined(scope).into();
+    hook.call(scope, recv, &[timestamp.into()])
+        .expect("the isolate clock hook cannot throw");
+    timestamp_ms
+}
+
+impl ActorRuntimeState {
+    fn io_context(&self, id: u64) -> Option<Arc<IoContext>> {
+        let mut contexts = self.io_contexts.lock().unwrap();
+        let context = contexts.get(&id)?.upgrade();
+        if context.is_none() {
+            contexts.remove(&id);
+        }
+        context
+    }
+}
+
+struct ExecutionTermination {
+    error: String,
+    actor_scope: Option<String>,
+    context_id: Option<u64>,
+    /// The value a `blockConcurrencyWhile` body threw (#267), when the
+    /// termination is a critical section failing. workerd breaks the whole
+    /// event *and* hands the stub caller the value the block threw, so the
+    /// failure must cross as that value rather than the host's marker text.
+    handler: Option<crate::engine_api::CellHandlerError>,
+}
+
+fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), String> {
+    entry.context.finish_cpu_turn()
+}
+
+/// A backstop for JavaScript that never returns to the host's exact CPU
+/// sample. Exact accounting rejects finite turns in `finish_cpu_turn`; this
+/// scheduler exists because an infinite loop has no later boundary at which
+/// that sample can run. One process-wide thread watches all isolates. A thread
+/// per turn consumed a PID under cgroup `pids.max` and paid an OS thread spawn
+/// and join for every JavaScript continuation.
+struct CpuWatchdog {
+    id: u64,
+}
+
+struct CpuWatch {
+    limit: Duration,
+    declared_ms: u32,
+    /// Set for the module-load watch: its overrun is a startup failure,
+    /// reported apart from a request's CPU limit as workerd does.
+    startup: bool,
+    target_clock: Option<TargetThreadCpuClock>,
+    target_started: Option<u64>,
+    next_check: Instant,
+    isolate: v8::IsolateHandle,
+    runtime_state: Arc<ActorRuntimeState>,
+}
+
+#[derive(Default)]
+struct CpuWatchdogState {
+    next_id: u64,
+    watches: HashMap<u64, CpuWatch>,
+    /// Earliest deadline the watchdog thread is currently sleeping until, or
+    /// `None` if it is parked waiting for any watch. `watch()` only notifies
+    /// the condvar when a new watch expires strictly earlier than this instant,
+    /// and `Drop` never wakes the condvar — eliminating 2-4 cross-thread
+    /// futex wakes per JS turn under load.
+    earliest_wake: Option<Instant>,
+}
+
+struct CpuWatchdogService {
+    shared: Arc<(Mutex<CpuWatchdogState>, std::sync::Condvar)>,
+}
+
+static CPU_WATCHDOG_SERVICE: OnceLock<CpuWatchdogService> = OnceLock::new();
+
+fn cpu_watchdog_remaining(
+    limit: Duration,
+    started_nanos: Option<u64>,
+    current_nanos: Option<u64>,
+) -> Option<Duration> {
+    let elapsed = started_nanos
+        .zip(current_nanos)
+        .map(|(started, current)| current.saturating_sub(started))?;
+    let limit_nanos = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+    (elapsed < limit_nanos).then(|| Duration::from_nanos(limit_nanos - elapsed))
+}
+
+impl CpuWatchdog {
+    fn start(
+        limit: Option<Duration>,
+        declared_ms: Option<u32>,
+        isolate: v8::IsolateHandle,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> Option<Self> {
+        Self::watch(limit?, declared_ms?, false, isolate, runtime_state)
+    }
+
+    /// Watches module compilation and top-level evaluation. Cloudflare bounds
+    /// startup apart from the per-invocation `cpu_ms` (a global scope gets at
+    /// least [`STARTUP_CPU_FLOOR_MS`]), so a deployment with a small request
+    /// budget can still load a bundle whose startup costs more than one
+    /// request may.
+    fn start_startup(
+        cpu_ms: u32,
+        isolate: v8::IsolateHandle,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> Option<Self> {
+        let budget_ms = cpu_ms.max(STARTUP_CPU_FLOOR_MS);
+        Self::watch(
+            Duration::from_millis(u64::from(budget_ms)),
+            budget_ms,
+            true,
+            isolate,
+            runtime_state,
+        )
+    }
+
+    fn watch(
+        limit: Duration,
+        declared_ms: u32,
+        startup: bool,
+        isolate: v8::IsolateHandle,
+        runtime_state: Arc<ActorRuntimeState>,
+    ) -> Option<Self> {
+        let service = cpu_watchdog_service();
+        let target_clock = TargetThreadCpuClock::current();
+        let watch = CpuWatch {
+            limit,
+            declared_ms,
+            startup,
+            target_clock,
+            target_started: target_clock.and_then(TargetThreadCpuClock::nanos),
+            next_check: Instant::now() + limit,
+            isolate,
+            runtime_state,
+        };
+        let (state, wake) = &*service.shared;
+        let mut state = state.lock().unwrap();
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let next_check = watch.next_check;
+        state.watches.insert(id, watch);
+        let should_wake = state
+            .earliest_wake
+            .is_none_or(|earliest| next_check < earliest);
+        if should_wake {
+            state.earliest_wake = Some(next_check);
+        }
+        drop(state);
+        if should_wake {
+            wake.notify_one();
+        }
+        Some(Self { id })
+    }
+}
+
+impl Drop for CpuWatchdog {
+    fn drop(&mut self) {
+        let (state, _wake) = &*cpu_watchdog_service().shared;
+        state.lock().unwrap().watches.remove(&self.id);
+    }
+}
+
+fn cpu_watchdog_service() -> &'static CpuWatchdogService {
+    CPU_WATCHDOG_SERVICE.get_or_init(|| {
+        let shared = Arc::new((
+            Mutex::new(CpuWatchdogState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let scheduler = shared.clone();
+        std::thread::Builder::new()
+            .name("cello-cpu-watchdog".to_string())
+            .spawn(move || run_cpu_watchdog_service(&scheduler))
+            .expect("spawn the process CPU watchdog");
+        CpuWatchdogService { shared }
+    })
+}
+
+fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Condvar)>) -> ! {
+    let (state, wake) = &**shared;
+    let mut state = state.lock().unwrap();
+    loop {
+        let Some(next_check) = state.watches.values().map(|watch| watch.next_check).min() else {
+            state.earliest_wake = None;
+            state = wake.wait(state).unwrap();
+            continue;
+        };
+        let now = Instant::now();
+        if now < next_check {
+            state.earliest_wake = Some(next_check);
+            let (next_state, _) = wake.wait_timeout(state, next_check - now).unwrap();
+            state = next_state;
+            continue;
+        }
+        state.earliest_wake = None;
+
+        let due = state
+            .watches
+            .iter()
+            .filter_map(|(id, watch)| (watch.next_check <= now).then_some(*id))
+            .collect::<Vec<_>>();
+        for id in due {
+            let Some(watch) = state.watches.get_mut(&id) else {
+                continue;
+            };
+            if let Some(remaining) = cpu_watchdog_remaining(
+                watch.limit,
+                watch.target_started,
+                watch.target_clock.and_then(TargetThreadCpuClock::nanos),
+            ) {
+                watch.next_check = Instant::now() + remaining;
+                continue;
+            }
+            let watch = state.watches.remove(&id).unwrap();
+            let mut termination = watch
+                .runtime_state
+                .termination
+                .lock()
+                .expect("termination lock poisoned");
+            if termination.is_none() {
+                *termination = Some(ExecutionTermination {
+                    error: if watch.startup {
+                        format!(
+                            "Worker startup exceeded CPU time limit of {} ms",
+                            watch.declared_ms
+                        )
+                    } else {
+                        format!("Worker exceeded CPU limit of {} ms", watch.declared_ms)
+                    },
+                    actor_scope: None,
+                    context_id: None,
+                    handler: None,
+                });
+                drop(termination);
+                watch.isolate.terminate_execution();
+            }
+        }
+    }
+}
+
+fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Option<CpuWatchdog> {
+    let runtime_state = actor_runtime_state(scope);
+    let declared_ms = context
+        .cpu_limit_nanos
+        .and_then(|limit| u32::try_from(limit / 1_000_000).ok());
+    CpuWatchdog::start(
+        context.remaining_cpu_budget(),
+        declared_ms,
+        scope.thread_safe_handle(),
+        runtime_state,
+    )
+}
+
+fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) {
+    finish_retired_input_gate_context(scope, context);
+}
+
+fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoContext) {
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    let context_id = context.continuation_id().unwrap_or_default();
+    retire_input_gate_js_context(scope, context_id);
+}
+
+fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
+    let Ok(function) = internal_function(scope, "__retireInputGateContext") else {
+        return;
+    };
+    let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
+    let recv = v8::undefined(scope).into();
+    let _ = function.call(scope, recv, &[context_id.into()]);
+}
+
+/// The fetch handler of a loaded Worker that exports none: workerd's text,
+/// thrown when a request reaches it, as on Cloudflare.
+const NO_FETCH_HANDLER: &str =
+    "() => { throw new Error('Handler does not export a fetch() function.'); }";
+
+/// Evaluate a host-written JS expression, with `__cello` bound, to a function.
+fn compile_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    src: &str,
+) -> Result<v8::Local<'s, v8::Function>> {
+    let value = run_internal_snippet(scope, &format!("return {src};"))
+        .ok_or_else(|| anyhow!("compile shim: {src}"))?;
+    value
+        .try_into()
+        .map_err(|_| anyhow!("shim is not a function: {src}"))
+}
+
+/// Whether `register_entrypoints` put `name` in the `__cell.<registry>`
+/// object (e.g. `entrypoints`, `doExports`).
+fn cell_registry_has(scope: &mut v8::PinScope, registry: &str, name: &str) -> Result<bool> {
+    let cell = cell_state(scope)?;
+    let registry_key = v8::String::new(scope, registry).unwrap();
+    let registry_obj = cell
+        .get(scope, registry_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell.{registry} registry"))?;
+    let name_key = v8::String::new(scope, name).unwrap();
+    Ok(registry_obj
+        .has_own_property(scope, name_key.into())
+        .unwrap_or(false))
+}
+
+fn take_execution_termination_in_context(
+    scope: &mut v8::PinScope,
+    context: Option<&IoContext>,
+) -> Option<anyhow::Error> {
+    let state = scope.get_slot::<Arc<ActorRuntimeState>>().cloned();
+    let termination = state
+        .as_ref()
+        .and_then(|state| state.termination.lock().ok()?.take());
+    let is_terminating = scope.is_execution_terminating();
+    if termination.is_some() || is_terminating {
+        scope.cancel_terminate_execution();
+    }
+    if let Some(termination) = termination {
+        if termination.actor_scope.is_some() {
+            if let Some(context_id) = termination.context_id {
+                if let Some(context) = state
+                    .as_ref()
+                    .and_then(|state| state.io_context(context_id))
+                {
+                    finish_terminated_actor_event(scope, &context);
+                }
+            } else if let Some(context) = context {
+                finish_terminated_actor_event(scope, context);
+            } else {
+                // Ambient is the entry being unwound: the failing begin still
+                // holds its CurrentGuard at the begin-family call sites. The
+                // exceptions are the threw paths of turn_begin and
+                // turn_begin_cell, where the failed entry is already gone, and
+                // the worker-load module evaluation, which has no begin; in
+                // each, termination unwinds everything regardless. Resolving
+                // the running reaction instead would attribute teardown to
+                // whatever continuation ran last — or to nothing, when that
+                // entry already retired.
+                finish_terminated_actor_event(scope, &current_context());
+            }
+        }
+        return Some(match termination.handler {
+            // A critical section failed: the caller of the aborted event gets
+            // the value the block threw, not the host's marker (#267).
+            Some(handler) => anyhow::Error::new(crate::engine_api::CellAbort(handler)),
+            None => anyhow!(termination.error),
+        });
+    }
+    is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
+}
+
+fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
+    take_execution_termination_in_context(scope, None)
+}
+
+extern "C" fn near_heap_limit(
+    data: *mut std::ffi::c_void,
+    current_heap_limit: usize,
+    _initial_heap_limit: usize,
+) -> usize {
+    // SAFETY: `data` points into the Arc stored in the isolate slot. Worker::drop
+    // removes this callback before the isolate (and its slots) are destroyed.
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // V8 fatally aborts the process if a near-limit callback does not extend
+    // the limit. This reserve lets JS observe condemnation and unwind.
+    //
+    // The extension must also cover one allocation as large as the limit
+    // itself: flattening a 128 MiB cons string asks V8 for a single 128 MiB
+    // block, and V8 re-invokes this callback across last-resort GC rounds
+    // only unreliably (under parallel load it often stops after one round
+    // and aborts the process). Doubling the original limit makes the first
+    // invocation sufficient on its own; `recover_heap` and `Drop` still
+    // restore the original limit, so nothing else changes.
+    current_heap_limit
+        .saturating_add(V8_HEAP_EMERGENCY_BYTES)
+        .max(state.limit.saturating_mul(2))
+}
+
+/// Live heap use, as a share of `limit`.
+fn heap_share(isolate: &mut v8::Isolate, limit: usize) -> f64 {
+    if limit == 0 {
+        return 0.0;
+    }
+    isolate.get_heap_statistics().used_heap_size() as f64 / limit as f64
+}
+
+fn v8_heap_limit_bytes() -> usize {
+    crate::env_vars::positive::<usize>("CELLO_V8_HEAP_LIMIT_MB")
+        .expect("validated CELLO_V8_HEAP_LIMIT_MB")
+        .map(|megabytes| {
+            megabytes
+                .checked_mul(1024 * 1024)
+                .expect("validated CELLO_V8_HEAP_LIMIT_MB range")
+        })
+        .unwrap_or(DEFAULT_V8_HEAP_LIMIT_BYTES)
+}
+
+impl Drop for WorkerIsolate {
+    fn drop(&mut self) {
+        // Detach children while their IDs are still attributable to this
+        // parent, but do not drop their V8 isolates while this one is entered.
+        // In-flight child calls hold their own receiver clones and finish
+        // normally; this removes only the registry's ownership reference.
+        let loaded_children = take_loader_owner(&self.loader_owner);
+        let limit = self.original_heap_limit;
+        {
+            let (mut locker, _cells) = self.lock();
+            locker.remove_near_heap_limit_callback(near_heap_limit, limit);
+        }
+        drop(loaded_children);
+    }
+}
+
+/// One in-flight request inside a shared isolate.
+///
+/// Owned by the request's own tokio task, which is why every field is
+/// `Send`: the task suspends between turns and can resume on any worker,
+/// then re-enters the isolate it is affiliated with.
+/// Where a finished handler's result goes, and in what shape.
+///
+/// A fetch answers an `HttpResponse` and an entrypoint RPC answers bytes.
+/// Everything between — the turn loop, the op region, cancellation, the
+/// budget — is identical, so the difference lives here rather than in two
+/// copies of `drive`.
+pub enum Answer {
+    Fetch(tokio::sync::oneshot::Sender<Result<HttpResponse>>),
+    Rpc(tokio::sync::oneshot::Sender<Result<Vec<u8>>>),
+    Queue(tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>),
+    /// A DO method call, which answers a value rather than a response.
+    CellRpc(tokio::sync::oneshot::Sender<Result<RpcOutcome>>),
+    /// A `webSocketMessage`, which answers the frames the output gate held
+    /// and the write they are gated on.
+    WsMessage(tokio::sync::oneshot::Sender<Result<WsDispatch>>),
+    /// An event whose result is that it finished: `webSocketOpen`,
+    /// `webSocketClose`. It answers the position its writes reached, so the
+    /// shell can open the barrier they need.
+    Ack(tokio::sync::oneshot::Sender<Result<Option<u64>>>),
+    /// An alarm, which answers whatever alarm the handler left armed.
+    Alarm(tokio::sync::oneshot::Sender<Result<(cello_logic::wake::AlarmSnapshot, Option<u64>)>>),
+}
+
+/// The invocation data that becomes one Tail Worker event after all referenced
+/// work finishes. The response sender stays independent, so tail delivery
+/// cannot delay or replace the Dynamic Worker response.
+struct TailReportState {
+    reply: tokio::sync::oneshot::Sender<String>,
+    script_name: String,
+    event_timestamp: i64,
+    url: String,
+    method: String,
+    headers: serde_json::Map<String, serde_json::Value>,
+    response_status: Option<u16>,
+    failure: Option<TailException>,
+}
+
+/// A failure and the instant it occurred. Tail delivery can wait for
+/// `waitUntil` work, so sampling the clock when the report finishes would
+/// move the exception forward by the duration of that work.
+#[derive(serde::Serialize)]
+struct TailException {
+    timestamp: i64,
+    name: &'static str,
+    message: String,
+}
+
+impl TailException {
+    fn new(message: String) -> Self {
+        Self {
+            timestamp: crate::telemetry::now_unix_us() / 1_000,
+            name: "Error",
+            message,
+        }
+    }
+}
+
+fn tail_request_headers(
+    headers: &[(String, String)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut normalized = serde_json::Map::new();
+    for (name, value) in headers {
+        match normalized.entry(name.to_ascii_lowercase()) {
+            serde_json::map::Entry::Vacant(entry) => {
+                entry.insert(serde_json::Value::String(value.clone()));
+            }
+            serde_json::map::Entry::Occupied(mut entry) => {
+                let serde_json::Value::String(joined) = entry.get_mut() else {
+                    unreachable!("tail request headers contain only strings");
+                };
+                joined.push_str(", ");
+                joined.push_str(value);
+            }
+        }
+    }
+    normalized
+}
+
+impl TailReportState {
+    fn record_failure(&mut self, message: String) {
+        self.failure = Some(TailException::new(message));
+    }
+
+    fn finish(self, context: &IoContext) {
+        let outcome = if self.failure.is_some() {
+            "exception"
+        } else {
+            "ok"
+        };
+        let exceptions: Vec<_> = self.failure.into_iter().collect();
+        let event = serde_json::json!([{
+            "scriptName": self.script_name,
+            "event": {
+                "request": {
+                    "cf": {},
+                    "headers": self.headers,
+                    "method": self.method,
+                    "url": self.url,
+                },
+                "response": self.response_status.map(|status| serde_json::json!({
+                    "status": status,
+                })),
+            },
+            "eventTimestamp": self.event_timestamp,
+            "logs": context.take_tail_logs(),
+            "exceptions": exceptions,
+            "outcome": outcome,
+        }]);
+        let _ = self.reply.send(event.to_string());
+    }
+}
+
+impl Answer {
+    /// Send an error, whichever shape the caller is waiting for.
+    fn fail(self, error: anyhow::Error) {
+        let _ = self.fail_with_arm_gates(error, Vec::new());
+    }
+
+    fn fail_with_arm_gates(
+        self,
+        error: anyhow::Error,
+        gates: Vec<ArmGateRx>,
+    ) -> Option<GatedReplyRx> {
+        match self {
+            Answer::Fetch(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::Rpc(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::Queue(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::CellRpc(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::WsMessage(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::Ack(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::Alarm(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+        }
+    }
+}
+
+async fn await_arm_gates(gates: Vec<ArmGateRx>) -> Result<(), String> {
+    let mut first_failure = None;
+    for gate in gates {
+        let failure = match gate.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("wake-entry gate task dropped".into()),
+        };
+        if first_failure.is_none() {
+            first_failure = failure;
+        }
+    }
+    match first_failure {
+        Some(failure) => Err(failure),
+        None => Ok(()),
+    }
+}
+
+fn send_answer_after_arm_gates<T: Send + 'static>(
+    mut reply: tokio::sync::oneshot::Sender<Result<T>>,
+    value: Result<T>,
+    gates: Vec<ArmGateRx>,
+) -> Option<GatedReplyRx> {
+    if gates.is_empty() {
+        drop(reply.send(value));
+        return None;
+    }
+    let (completed, completion) = tokio::sync::oneshot::channel();
+    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+    asyncrt::spawn(async move {
+        enum GateWait {
+            Completed(Result<(), String>),
+            CallerClosed,
+            Cancelled,
+            DriverDropped,
+        }
+        let gate_wait = {
+            let mut waiting = Box::pin(await_arm_gates(gates));
+            let result = asyncrt::select_biased! {
+                "a completed gate aggregate wins a tie with caller cancellation";
+                result = &mut waiting => GateWait::Completed(result),
+                cancellation = async {
+                    asyncrt::select_biased! {
+                        "a closed caller wins a tie with an explicit cancellation signal";
+                        _ = reply.closed() => GateWait::CallerClosed,
+                        cancelled = &mut cancelled => match cancelled {
+                            Ok(()) => GateWait::Cancelled,
+                            Err(_) => GateWait::DriverDropped,
+                        },
+                    }
+                } => cancellation,
+            };
+            // On either cancellation path this drops every unobserved gate
+            // receiver before the completion becomes visible to the driver.
+            drop(waiting);
+            result
+        };
+        let value = match gate_wait {
+            GateWait::Completed(gate_result) => match (value, gate_result) {
+                (value, Ok(())) => value,
+                (Ok(_), Err(error)) => Err(anyhow!("wake-entry gate: {error}")),
+                (Err(primary), Err(error)) => {
+                    tracing::error!(
+                        event = "wake_entry_gate_failed_after_handler_error",
+                        handler_error = %primary,
+                        gate_error = %error,
+                    );
+                    Err(primary.context(format!("wake-entry gate also failed: {error}")))
+                }
+            },
+            GateWait::CallerClosed => {
+                let failure = value
+                    .as_ref()
+                    .err()
+                    .map(|error| crate::telemetry::cap_error(format!("{error:#}")));
+                drop(value);
+                let _ = completed.send(GatedReplyCompletion::CallerClosed { failure });
+                return;
+            }
+            // The driver observed a request cancellation after the handler
+            // fixed its reply. Do not enter JavaScript again: the handler is
+            // already over. A successful answer becomes a disconnect error,
+            // while an existing handler error remains the primary failure.
+            GateWait::Cancelled => match value {
+                Ok(_) => Err(anyhow!("The client has disconnected")),
+                Err(primary) => Err(primary),
+            },
+            // Dropping the driver drops both halves of its completion handle.
+            // Release every detached resource, but do not let an abandoned
+            // driver manufacture a reply that nothing owns any longer.
+            GateWait::DriverDropped => {
+                drop(value);
+                return;
+            }
+        };
+        let failure = value
+            .as_ref()
+            .err()
+            .map(|error| crate::telemetry::cap_error(format!("{error:#}")));
+        let completion = match reply.send(value) {
+            Ok(()) => GatedReplyCompletion::Sent { failure },
+            Err(value) => {
+                drop(value);
+                GatedReplyCompletion::CallerClosed { failure }
+            }
+        };
+        let _ = completed.send(completion);
+    })
+    .detach();
+    Some(GatedReplyRx {
+        completion,
+        cancel: Some(cancel),
+    })
+}
+
+pub(crate) enum GatedReplyCompletion {
+    /// The final reply value is now visible to the receiver.
+    Sent { failure: Option<String> },
+    /// The receiver disappeared, so no reply remains to deliver.
+    CallerClosed { failure: Option<String> },
+}
+
+pub(crate) struct GatedReplyRx {
+    completion: tokio::sync::oneshot::Receiver<GatedReplyCompletion>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl GatedReplyRx {
+    /// Stop waiting on event gates after a request cancellation. The detached
+    /// task owns the reply value and gate receivers, so it performs their
+    /// ordered cleanup and reports completion back to the driver.
+    pub(crate) fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+impl std::future::Future for GatedReplyRx {
+    type Output = Result<GatedReplyCompletion, tokio::sync::oneshot::error::RecvError>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().completion).poll(context)
+    }
+}
+
+pub struct InFlight {
+    /// The handler's promise. A `Global` because it outlives the turn that
+    /// created it: Locals never cross a turn, exactly as workerd's
+    /// `Worker::Lock` never does.
+    promise: v8::Global<v8::Promise>,
+    context: Arc<IoContext>,
+    /// The cell this event belongs to, and `None` for stateless work.
+    ///
+    /// It is what the storage-shaped parts of settling — the durability
+    /// position, a fatal SQL error — are read against.
+    scope: Option<String>,
+    /// The cell's committed-write position before the handler ran.
+    ///
+    /// The answer carries a write position only if the handler advanced it,
+    /// so the output gate sees a write this event made and ignores cello's
+    /// own activation writes (the actor name, alarm bookkeeping).
+    writes_before: Option<u64>,
+    request_id: Option<RequestId>,
+    active_request_id: Option<RequestId>,
+    reply: Option<Answer>,
+    gated_reply: Option<GatedReplyRx>,
+    /// `waitUntil` work still running after the response was sent. The
+    /// request stays in flight until it settles, as the single-request loop
+    /// keeps driving it.
+    background: Option<v8::Global<v8::Promise>>,
+    /// Response body pumps this entry is still streaming (upstream #275).
+    /// Response work, not `waitUntil`: each pump keeps the entry — and the
+    /// ops its body needs — alive until it settles, and the background
+    /// budget neither charges nor seals it. `settle` retires a promise here
+    /// once it is no longer pending.
+    response_streams: Vec<v8::Global<v8::Promise>>,
+    /// A successfully completed Durable Object event keeps every referenced
+    /// native operation alive. Workerd does not require `waitUntil` for this
+    /// I/O, so dropping these operations loses detached timers and subrequests.
+    completed_cell_event: bool,
+    /// Ops this request is waiting on, so a completion can be attributed to
+    /// the request whose context must be current while its continuation runs.
+    ops: std::collections::HashSet<u64>,
+    /// The subset of `ops` whose resource owns this event's `IoContext`.
+    /// These operations continue after the handler and `waitUntil` settle.
+    io_context_ops: std::collections::HashSet<u64>,
+    /// The subset of `ops` that can run while referenced work is live but
+    /// cannot keep this event alive by themselves.
+    unrefed_ops: std::collections::HashSet<u64>,
+    /// The subset of `ops` adopted from a retired same-cell origin (see
+    /// `adopt`). The background-expiry backstop arms only while this is
+    /// non-empty: with no adopted work outstanding there is nothing hung to
+    /// wake for, so the drive parks instead of hot-looping a settled stream
+    /// or retiring a detached timer the budget must not reach.
+    adopted_ops: std::collections::HashSet<u64>,
+    /// The alarm bookkeeping this entry still owes, if it is one.
+    alarm: Option<AlarmClaim>,
+    started: tokio::time::Instant,
+    /// When the post-response background phase began, once the handler has
+    /// settled (upstream #275). Stamped on first observation so the budget
+    /// bounds leftover work even when no wake ever fires again.
+    background_since: Option<tokio::time::Instant>,
+    /// The propagation context for this entry. A rejected foreign context
+    /// stays here with `sampled` clear, so continuations can forward it
+    /// without treating it as permission to record spans or logs.
+    trace: Option<crate::telemetry::TraceContext>,
+    /// Why the event failed, captured for the span's `error` so a query sees
+    /// the reason, not only that it failed. This also records an output-gate
+    /// failure after a successful handler.
+    failure: Option<String>,
+    /// The HTTP status the handler's response carried, when it answered a
+    /// fetch. A 5xx response without an exception still marks the span an
+    /// error (denoland/celld#285); without this the span only knew failures
+    /// that threw.
+    response_status: Option<u16>,
+    /// The report owed to the loader isolate after this invocation retires.
+    tail_report: Option<TailReportState>,
+    /// The isolate this entry's ops belong to, so `abandon` can drop their
+    /// resolvers without a scope to reach the isolate through.
+    runtime_state: Arc<ActorRuntimeState>,
+}
+
+impl InFlight {
+    /// Read the handler's settled value in the shape this entry answers, end
+    /// the event, and reply.
+    ///
+    /// Every shape ends the event exactly once, whether it produced a value
+    /// or an error — ending it is what yields the `waitUntil` work the entry
+    /// keeps driving afterwards, and a shape that skipped it on the error
+    /// path would leave the context open.
+    fn answer_settled<'s>(
+        &mut self,
+        tc: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) {
+        let Some(reply) = self.reply.take() else {
+            return;
+        };
+        // A cell whose SQL failed fatally cannot answer whatever the handler
+        // returned: the storage the handler read may not be what the cell
+        // has.
+        if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
+            let _ = end_event_context(tc);
+            self.context.seal_wait_until();
+            if self.trace.is_some_and(|trace| trace.sampled) {
+                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
+            }
+            self.gated_reply =
+                reply.fail_with_arm_gates(anyhow!(error), self.context.take_arm_gates());
+            return;
+        }
+        self.completed_cell_event = self.scope.is_some();
+        let (background, gated_reply) = match reply {
+            Answer::Fetch(reply) => {
+                // A value the decoder refuses is a failure in the turn like a
+                // throw is, so it carries the same positions.
+                let read = self.gate_positions().and_then(|positions| {
+                    let (write_position, observed_position) = positions;
+                    read_response(tc, value)
+                        .map(|mut response| {
+                            response.write_position = write_position;
+                            response.observed_position = observed_position;
+                            response
+                        })
+                        .and_then(|response| {
+                            // A 101 names its socket from script; verify the
+                            // responder may present it before the host attaches
+                            // a client to it.
+                            if let Some(HttpResponseWebSocket::Cell(target)) =
+                                response.websocket.as_ref()
+                            {
+                                websocket::verify_response_target(self.scope.as_deref(), target)
+                                    .map_err(|error| anyhow!(error))?;
+                            }
+                            Ok(response)
+                        })
+                        .map_err(|error| fail_in_turn_error(error, positions))
+                });
+                if let Some(report) = &mut self.tail_report {
+                    match &read {
+                        Ok(response) => report.response_status = Some(response.status),
+                        Err(error) => report.record_failure(format!("{error:#}")),
+                    }
+                }
+                // The span learns the response status even when nothing threw:
+                // a handler that returns a 5xx without an exception still
+                // marks its span an error (denoland/celld#285).
+                if let Ok(response) = &read {
+                    self.response_status = Some(response.status);
+                }
+                send_and_end(tc, &self.context, reply, read)
+            }
+            Answer::Rpc(reply) => {
+                let read =
+                    view_bytes(value).ok_or_else(|| anyhow!("entrypoint RPC answered non-bytes"));
+                send_and_end(tc, &self.context, reply, read)
+            }
+            Answer::Queue(reply) => {
+                let read = read_queue_result(tc, value);
+                if let Ok(result) = &read {
+                    if result.outcome == QueueOutcome::Exception
+                        && self.trace.is_some_and(|trace| trace.sampled)
+                    {
+                        self.failure = Some(crate::telemetry::cap_error(
+                            result
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "queue handler rejected".to_string()),
+                        ));
+                    }
+                }
+                send_and_end(tc, &self.context, reply, read)
+            }
+            Answer::CellRpc(reply) => {
+                let outcome = self
+                    .gate_positions()
+                    .map(|(write_position, observed_position)| RpcOutcome {
+                        data: rpc_data_ret(tc, value),
+                        write_position,
+                        observed_position,
+                    });
+                send_and_end(tc, &self.context, reply, outcome)
+            }
+            Answer::WsMessage(reply) => {
+                // Taken before the sample, because the capture reserved each
+                // frame's place in its socket's queue when the script sent it.
+                // A failed sample authorizes no output, so its frames are
+                // discarded as a rejected handler's are. Left on the context,
+                // the reservation holds every later frame on the socket until
+                // the context drops, and then closes the socket with 1011.
+                let frames = ws_capture_take();
+                let dispatch = match self.gate_positions() {
+                    Ok((write_position, observed_position)) => Ok(WsDispatch {
+                        frames,
+                        write_position,
+                        observed_position,
+                    }),
+                    Err(error) => {
+                        frames.discard();
+                        Err(error)
+                    }
+                };
+                send_and_end(tc, &self.context, reply, dispatch)
+            }
+            Answer::Ack(reply) => send_and_end(tc, &self.context, reply, self.write_delta()),
+            Answer::Alarm(reply) => {
+                // The handler ran and returned, so close the claim as a
+                // success. This is the only path that does: every other
+                // `settle_alarm` call site records a failure, and without
+                // this one a *successful* alarm was recorded as one to
+                // retry — which re-armed it forever, kept the cell busy,
+                // and meant an eviction waiting for the cell to go quiet
+                // never got its turn.
+                self.settle_alarm(true, false);
+                // Read what stands *after* that cleanup, and take the delta
+                // last so it covers the cleanup's own commit — which is the
+                // write the core must prove durable before it settles the
+                // alarm.
+                let alarm = self
+                    .scope
+                    .as_deref()
+                    .map(|cell| observe_alarm(cell, storage::get_alarm(cell)))
+                    .unwrap_or_else(|| cello_logic::wake::AlarmSnapshot::without_wake(None));
+                send_and_end(
+                    tc,
+                    &self.context,
+                    reply,
+                    self.write_delta().map(|write| (alarm, write)),
+                )
+            }
+        };
+        // A late `waitUntil` claim built by an earlier settle survives the
+        // answer: a disconnect harvests the event frame mid-handler, so the
+        // fresh harvest is empty, and overwriting the claim here would
+        // retire the entry and drop the background work it still drives
+        // (late waitUntil registered before the handler's final await).
+        // The fresh harvest wins when it names work, as before.
+        if background.is_some() {
+            self.background = background;
+        }
+        self.gated_reply = gated_reply;
+    }
+
+    /// The write position to gate this answer on: `None` unless the handler
+    /// advanced the cell's committed writes past where they were.
+    fn write_delta(&self) -> Result<Option<u64>> {
+        self.gate_positions().map(|(write, _)| write)
+    }
+
+    /// The positions this answer's ticket carries: the write position when
+    /// the handler advanced the cell's committed writes past where they were,
+    /// and the position the answer observed above the cell's published
+    /// baseline. One sample serves both, so they cannot disagree about what
+    /// the cell holds.
+    fn gate_positions(&self) -> Result<(Option<u64>, Option<u64>)> {
+        match self.scope.as_deref() {
+            Some(scope) => gate_positions(scope, self.writes_before),
+            None => Ok((None, None)),
+        }
+    }
+
+    /// Fail whichever shape is waiting, without knowing which.
+    ///
+    /// This must not touch cell storage: a budget overrun and a stuck
+    /// handler are found on the driving task, between turns, where the
+    /// storage thread-local is null — settling the alarm claim here
+    /// panicked the node (denoland/celld#170). The claim stays put, and
+    /// the drive loop's `owes_alarm` turn records it as not counting
+    /// against the retry limit, because a failure here is not the
+    /// handler's. A handler that threw is recorded by `settle`, which
+    /// knows that it did, before it reaches this.
+    ///
+    /// For the same reason the error leaves here without the position the
+    /// handler's commits reached: `fail_in_turn` is the half that can sample
+    /// it. A write a handler made before it ran out of budget is therefore
+    /// still an unproven commit with no barrier of its own.
+    fn fail(&mut self, error: anyhow::Error) {
+        if let Some(report) = &mut self.tail_report {
+            report.record_failure(format!("{error:#}"));
+        }
+        if let Some(reply) = self.reply.take() {
+            if matches!(&reply, Answer::WsMessage(_)) {
+                // A failed message has no successful dispatch whose barrier
+                // can authorize its output. Discard the still-active capture
+                // here so rejection, cancellation, and turn failures cannot
+                // leave frames for the turn-end flush to publish.
+                ws_capture_discard(&self.context);
+            }
+            if self.trace.is_some_and(|trace| trace.sampled) {
+                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
+            }
+            self.gated_reply = reply.fail_with_arm_gates(error, self.context.take_arm_gates());
+        }
+    }
+
+    /// Fail the event from inside its isolate turn, where the cell's storage
+    /// is at hand. The error carries the positions the turn sampled, so the
+    /// shell gates it as it gates a success. A commit a handler made before it
+    /// threw is as unproven as one it answered with, and without a ticket it
+    /// opened no barrier, so a read-only request that followed revealed it
+    /// while a crash could still lose it. A handler that only read carries the
+    /// observed position for the same reason: the message it throws with can
+    /// quote what it read, and the error answer reveals that state as a
+    /// response body does. An alarm that rejected settled its claim before
+    /// this, so the delta covers its retry record too; one that failed any
+    /// other way still owes that record, and `turn_finish_alarm` samples again
+    /// after writing it.
+    fn fail_in_turn(&mut self, error: anyhow::Error) {
+        let error = match self.gate_positions() {
+            Ok(positions) => fail_in_turn_error(error, positions),
+            Err(sample) => sample,
+        };
+        self.fail(error);
+    }
+
+    /// Fail the event of a client that has hung up. The write half of
+    /// `fail_in_turn` applies — a commit the handler made still needs its
+    /// barrier — but the read-only half does not: there is no client left to
+    /// tell, so no message carries what the handler read, and a read-only
+    /// ticket would only hold the request's pin, and a shutdown, for a
+    /// durability round trip that proves nothing.
+    fn fail_cancelled(&mut self, error: anyhow::Error) {
+        let error = match self.write_delta() {
+            Ok(write_position) => fail_in_turn_error(error, (write_position, None)),
+            Err(sample) => sample,
+        };
+        self.fail(error);
+    }
+
+    /// Record how a claimed alarm ended. Runs once; later calls do nothing.
+    fn settle_alarm(&mut self, ok: bool, counts_against_limit: bool) {
+        let (Some(scope), Some(claim)) = (self.scope.as_deref(), self.alarm.take()) else {
+            return;
+        };
+        if ok {
+            storage::finish_alarm_handler(scope, true, claim.now_ms);
+        } else {
+            storage::finish_alarm_handler_with_retry_policy(
+                scope,
+                false,
+                claim.now_ms,
+                counts_against_limit,
+            );
+        }
+    }
+
+    /// Whether a claimed alarm's outcome is still unrecorded. True only
+    /// where the event ended without ever entering the isolate again.
+    pub fn owes_alarm(&self) -> bool {
+        self.alarm.is_some()
+    }
+
+    /// Done when the response is sent and no referenced work remains.
+    pub fn finished(&self) -> bool {
+        self.retired()
+            && !self.has_refed_ops()
+            && !crate::ws_registry::ws_context_has_terminal_unhandled(&self.context)
+    }
+
+    /// Whether an operation can keep this event alive.
+    pub(crate) fn has_refed_ops(&self) -> bool {
+        self.ops != self.unrefed_ops
+    }
+
+    /// Borrow the reply gate and operation mailbox together. The wake loop
+    /// must listen to both while the detached gate owns the response, and a
+    /// split borrow avoids cloning the context on every operation pass.
+    pub(crate) fn gated_reply_and_io_context(
+        &mut self,
+    ) -> (Option<&mut GatedReplyRx>, &Arc<IoContext>) {
+        (self.gated_reply.as_mut(), &self.context)
+    }
+
+    /// Ask the detached gate owner to release every event gate and finish the
+    /// reply edge. The driver waits for its completion before it retires the
+    /// event, so response resources cannot outlive that cleanup.
+    pub(crate) fn cancel_gated_reply(&mut self) {
+        if let Some(gated_reply) = &mut self.gated_reply {
+            gated_reply.cancel();
+        }
+    }
+
+    /// Retire a gate waiter after it sent the reply or observed caller-close.
+    ///
+    /// This method also closes request sockets when the completion makes the
+    /// entry retire. `finish_turn` cannot do that earlier because the reply
+    /// value can still own response resources while the gate is pending.
+    pub(crate) fn finish_gated_reply(
+        &mut self,
+        completion: Result<GatedReplyCompletion, tokio::sync::oneshot::error::RecvError>,
+    ) {
+        self.gated_reply = None;
+        if self.trace.is_some_and(|trace| trace.sampled) {
+            match completion {
+                Ok(GatedReplyCompletion::Sent {
+                    failure: Some(failure),
+                })
+                | Ok(GatedReplyCompletion::CallerClosed {
+                    failure: Some(failure),
+                }) => self.failure = Some(failure),
+                Ok(GatedReplyCompletion::Sent { failure: None }) => {}
+                Ok(GatedReplyCompletion::CallerClosed { failure: None }) => {
+                    if self.failure.is_none() {
+                        self.failure = Some("The client has disconnected".to_string());
+                    }
+                }
+                Err(_) => {
+                    if self.failure.is_none() {
+                        self.failure = Some("wake-entry reply gate task dropped".to_string());
+                    }
+                }
+            }
+        }
+        if self.retired() {
+            self.context.close_sockets();
+        }
+    }
+
+    /// The request has answered and its `waitUntil` work has settled.
+    ///
+    /// An isolate-polled WebSocket can still own an op after this point, and
+    /// that op must not defer retirement. Retiring closes the sockets the
+    /// request opened, and the pump of an outbound socket ends only with a
+    /// close, so a retirement that waited for the pump waited for itself and
+    /// the request never left the drive loop. The op keeps the entry's ops
+    /// alive instead, through `keeps_native_ops`, which is what a socket the
+    /// response took over needs: that socket left the request's set at the
+    /// handoff, so retiring does not close it, and its pump runs until the
+    /// client closes it.
+    fn retired(&self) -> bool {
+        self.reply.is_none()
+            && self.gated_reply.is_none()
+            && self.background.is_none()
+            // A response body that is still streaming is the response: the
+            // entry keeps its event, ops and context until the pump settles
+            // (upstream #275).
+            && !self.has_response_stream()
+            // A block that holds the gate is still this event's work:
+            // retiring would close the sockets its callback may still read.
+            && !self.holds_gate()
+            // A reaction from this event can run its block during another
+            // event's turn. Retain this event until that block releases its
+            // claim, or retirement closes resources the callback still uses.
+            && self.context.retire_without_cross_entry_gate()
+    }
+
+    /// Why the event failed, when a sampled trace captured it.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// The HTTP status the handler's response carried, if it answered a fetch.
+    pub fn response_status(&self) -> Option<u16> {
+        self.response_status
+    }
+
+    pub(crate) fn finish_tail_report(&mut self) {
+        if let Some(report) = self.tail_report.take() {
+            report.finish(&self.context);
+        }
+    }
+
+    /// How long this handler may still run, or `None` once it has answered.
+    ///
+    /// The budget bounds the *response*, not the request: `waitUntil` work
+    /// continues after the client has been served and is not charged for the
+    /// time the handler already spent.
+    pub fn remaining(&self, budget: Duration) -> Option<Duration> {
+        self.reply
+            .is_some()
+            .then(|| budget.saturating_sub(self.started.elapsed()))
+    }
+
+    /// Give up on a handler that will not settle.
+    pub fn time_out(&mut self, budget: Duration) {
+        self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
+    }
+
+    /// When this entry's background budget ends, if the phase has started.
+    /// The drive races its wait against this deadline so expiry is checked
+    /// on time even while no operation completes to wake it: without the
+    /// race an entry parked on a hung adopted op re-checks expiry only on
+    /// the next wake, which may be minutes after the budget ran out.
+    pub fn background_deadline(&self, budget: Duration) -> Option<tokio::time::Instant> {
+        self.background_since.map(|since| since + budget)
+    }
+
+    /// Whether post-response work has outlived its budget (upstream #275).
+    /// Stamps the background phase on first observation, so the budget
+    /// bounds leftover work even when no wake ever fires again. The caller
+    /// checks this only once the handler has settled, so the stamp is the
+    /// background phase's start, not the event's.
+    pub fn background_expired(&mut self, budget: Duration) -> bool {
+        let since = *self
+            .background_since
+            .get_or_insert_with(crate::asyncrt::mono_now);
+        // Publish the absolute end of the phase to the context, so a fetch
+        // body read issued from `waitUntil` work binds its source to it
+        // (#141). The first observation anchors it; later passes do not
+        // slide it forward, and `set_background_deadline_ms` keeps the first
+        // value anyway.
+        //
+        // Only an outstanding `waitUntil` claim makes this background work.
+        // A completed cell event keeps its pending I/O without `waitUntil`,
+        // as workerd does, and this budget must not start bounding it just
+        // because the entry has no response stream either.
+        if self.background.is_some() && self.context.background_deadline_ms().is_none() {
+            let deadline_ms = crate::asyncrt::mono_ms()
+                .saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+            self.context.set_background_deadline_ms(deadline_ms);
+        }
+        since.elapsed() >= budget
+    }
+
+    /// End background work that outlived its budget (upstream #275): seal
+    /// off further `waitUntil` and drop the background claim, without
+    /// failing the already-answered request. The driver's abort pass then
+    /// drops the pending operations and the entry finishes, releasing the
+    /// isolate — unless the event still holds the cell's input gate or runs
+    /// another event's critical section, which keep it alive by design.
+    ///
+    /// Also clears the background clock, so a gate-holding event that lives
+    /// past its budget warns at most once per budget window instead of on
+    /// every poll while it keeps its native ops.
+    ///
+    /// This runs while a response body streams too (upstream #275): it ends
+    /// only the `waitUntil` claim and seals further `waitUntil`, and leaves
+    /// `response_streams` intact, so the body keeps the ops it is made of
+    /// (`keeps_native_ops_after_disconnect` sees the stream and skips the
+    /// abort pass). Timers the `waitUntil` work already started keep running
+    /// until the body settles, then end one budget window later.
+    pub fn expire_background(&mut self) {
+        self.background = None;
+        self.background_since = None;
+        self.completed_cell_event = false;
+        self.context.seal_wait_until();
+        // Adopted work belongs to this entry's background: a continuation the
+        // entry woke keeps the entry alive through its refed op, so expiry
+        // must end it — otherwise the adopter idles until the callee settles
+        // on its own. Publishing aborts the callee's driver directly; the
+        // adopted op then settles (or was already dropped) and the entry
+        // retires. Own ops are untouched: handler-phase work survives expiry.
+        // In-flight subrequests recorded as plain children end here too: an
+        // answered entry's budget is over, and a callee no caller awaits
+        // must observe the abort (its signal, when compat enables it) rather
+        // than run detached. Disconnects never reach this path, so the
+        // disconnect branch still keeps its callees.
+        let adopted = self.context.take_adopted_child_cancels();
+        publish_child_aborts(adopted);
+        let children = self.context.take_child_cancels();
+        publish_child_aborts(children);
+    }
+
+    /// Nothing this request awaits can move it, so it will never settle on
+    /// its own. Reachable when a handler awaits a promise only some *other*
+    /// request could resolve — which the pump concealed, because it settled
+    /// every entry on every turn whoever the turn belonged to.
+    pub fn stuck(&mut self) {
+        self.fail(anyhow!("handler is waiting on nothing"));
+        self.background = None;
+        self.context.seal_wait_until();
+    }
+
+    /// Whether a nested `WorkerEntrypoint` call is still pending. When no
+    /// native operation can resume JavaScript, the call itself must reject;
+    /// failing the enclosing event would prevent its caller from catching the
+    /// Workerd cancellation.
+    pub(crate) fn has_pending_events(&self) -> bool {
+        self.context.has_pending_events()
+    }
+
+    /// Has the client been answered? `waitUntil` work can still be running.
+    pub fn answered(&self) -> bool {
+        self.reply.is_none() && self.gated_reply.is_none()
+    }
+
+    /// Is `waitUntil` work still outstanding? The driver keeps polling for
+    /// its settlement even when no native op of its own remains: that work
+    /// can settle through another event (a shared promise resolved
+    /// elsewhere, a hibernatable wake), and concluding "waiting on nothing"
+    /// while it is pending abandons it (denoland/celld#300) or never
+    /// retires its entry (denoland/celld#289).
+    pub(crate) fn has_background(&self) -> bool {
+        self.background.is_some()
+    }
+
+    /// Whether this entry still drives work adopted from a retired same-cell
+    /// origin. The background-expiry backstop arms only while this holds:
+    /// an entry parked on hung adopted work re-checks expiry only on a wake
+    /// that may never come, while an entry with no adopted work outstanding
+    /// parks properly — no hot-looped timer, no retired detached timer.
+    pub(crate) fn has_adopted_ops(&self) -> bool {
+        !self.adopted_ops.is_empty()
+    }
+
+    /// Whether a native operation can still resume JavaScript for this event.
+    ///
+    /// A detached reply gate is host work. It cannot keep handler operations
+    /// alive after the handler ends. A successfully completed Durable Object
+    /// event keeps its pending I/O without `waitUntil`, as Workerd does. An
+    /// operation that owns the event's `IoContext` and a block that holds or
+    /// is queued to take a cell's input gate can also continue. The block
+    /// belongs to the object, not to the client: it runs to completion as
+    /// workerd's critical section does, and its `finally` opens the gate.
+    /// Dropping its ops with the reply dropped the timer or subrequest it
+    /// awaited, and the gate stayed shut for every later event (#733).
+    pub(crate) fn keeps_native_ops(&self) -> bool {
+        self.reply.is_some()
+            || self.completed_cell_event
+            || !self.io_context_ops.is_empty()
+            || self.keeps_native_ops_after_disconnect()
+    }
+
+    /// Whether work that survives a normal client disconnect still needs
+    /// this event's native operations.
+    ///
+    /// An origin claim covers operations started before a cross-entry block.
+    /// Its callback can already hold their promises even though another
+    /// event owns the block's turn and therefore owns the gate engagement.
+    fn keeps_native_ops_after_disconnect(&self) -> bool {
+        self.background.is_some()
+            || self.has_response_stream()
+            || self.engages_gate()
+            || self.context.has_cross_entry_gate_claim()
+    }
+
+    /// Whether a response body pump is still streaming (upstream #275).
+    ///
+    /// Response work, not `waitUntil` work: the driver keeps polling for
+    /// these ops wherever it keeps polling for the `waitUntil` aggregate, but
+    /// the post-response background budget leaves them alone.
+    pub(crate) fn has_response_stream(&self) -> bool {
+        !self.response_streams.is_empty()
+    }
+
+    /// Complete the resource-retirement edge that a claim release woke.
+    pub(crate) fn finish_cross_entry_gates(&self) {
+        if self.retired() {
+            self.context.close_sockets();
+        }
+    }
+
+    /// Whether this event holds a cell's input gate now, or is queued to
+    /// take one.
+    fn engages_gate(&self) -> bool {
+        gate_engagement(self.scope.as_deref(), &self.context) != GateEngagement::None
+    }
+
+    /// Whether this event holds a cell's input gate now. A queued block has
+    /// not started, so only a held one keeps the event's sockets: a stale
+    /// queue count from a future that was never adopted must not keep the
+    /// event from retiring.
+    fn holds_gate(&self) -> bool {
+        gate_engagement(self.scope.as_deref(), &self.context) == GateEngagement::Holds
+    }
+
+    /// Whether a client can still disconnect from this request. A request
+    /// with no id is internal and has no client to hang up.
+    pub fn cancellable(&self) -> bool {
+        self.reply.is_some() && self.request_id.is_some()
+    }
+
+    pub fn request_id(&self) -> Option<RequestId> {
+        self.request_id
+    }
+
+    /// Reject handed-over ops a finished event can no longer drive.
+    ///
+    /// The driver's last mailbox take found work after the event finished
+    /// with nothing keeping its native ops alive (answered, no `waitUntil`,
+    /// no gate — a plain request). Nobody will ever poll those futures, so
+    /// the refed ones' promises reject here with the same message as the
+    /// refused-handoff path instead of being dropped silently and purged
+    /// unresolved, which left whoever awaits them pending forever with
+    /// nothing logged (denoland/celld#207). Unrefed ops are the caller's
+    /// problem instead: see `drop_handed_ops`.
+    pub(crate) fn reject_handed_ops(&mut self, tc: &mut v8::PinScope, ids: &[u64], message: &str) {
+        for id in ids {
+            self.ops.remove(id);
+            self.io_context_ops.remove(id);
+            self.unrefed_ops.remove(id);
+            resolve_res(tc, *id, Err(message.to_string()));
+        }
+    }
+
+    /// Drop handed-over ops that die with their subscribing event.
+    ///
+    /// The unrefed half of a trailing take: nobody will ever poll these
+    /// futures, but their awaiters re-subscribe in a later event (a
+    /// retained exec read re-armed under a retired owner's captured
+    /// slot), so rejecting them would settle that record fatally and
+    /// break the chain. Their resolvers are purged instead — the
+    /// pre-#309 behavior — and the next event's refresh heals them.
+    pub(crate) fn drop_handed_ops(&mut self, ids: &[u64]) {
+        let mut promises = self.runtime_state.promises.lock().unwrap();
+        for id in ids {
+            self.ops.remove(id);
+            self.io_context_ops.remove(id);
+            self.unrefed_ops.remove(id);
+            promises.remove(id);
+        }
+    }
+
+    /// The request is over and its remaining ops are being dropped. Purge
+    /// their resolvers.
+    ///
+    /// An op that never completes would otherwise leave its
+    /// `Global<PromiseResolver>` in the isolate's map for as long as the
+    /// isolate lives. A request that drives itself has to purge them on its
+    /// own way out.
+    pub fn abandon(&mut self) {
+        self.context.seal_wait_until();
+        self.io_context_ops.clear();
+        self.unrefed_ops.clear();
+        self.adopted_ops.clear();
+        // Nothing will drive a live pump once this entry is gone, so its
+        // promise must not stay rooted in the isolate (upstream #275).
+        self.response_streams.clear();
+        self.context.set_active_response_streams(0);
+        // An op a foreign turn handed this event after its driver's last pass
+        // never reached `ops`, so the drain below cannot reach its resolver.
+        // Closing the mailbox both yields those ops and refuses every later
+        // hand-off, which is what bounds this to one place instead of a race
+        // the driver would have to keep re-checking on its way out.
+        let handed = self.context.close_handed_ops();
+        if self.ops.is_empty() && handed.is_empty() {
+            return;
+        }
+        let mut promises = self.runtime_state.promises.lock().unwrap();
+        for id in self.ops.drain() {
+            promises.remove(&id);
+        }
+        for (id, _, _) in handed {
+            promises.remove(&id);
+        }
+    }
+
+    /// The context whose mailbox carries the ops other turns enqueued for
+    /// this event.
+    ///
+    /// Borrowed, not cloned. The driver reads this once per pass of a loop
+    /// that turns for every operation the event completes, and it holds the
+    /// entry alive for longer than it holds this.
+    pub(crate) fn io_context(&self) -> &Arc<IoContext> {
+        &self.context
+    }
+
+    /// Give an op to the event whose continuation enqueued it.
+    ///
+    /// The owner's driver polls it, so the owner's retirement decides when it
+    /// is cancelled and this event's retirement cannot take it away. Reports
+    /// whether the owner's mailbox accepted the handoff; a refused handoff
+    /// hands the op back so the caller can adopt it into a live same-cell
+    /// ambient (the owner's mailbox may have closed between the adoption
+    /// sample and this push) or refuse it loudly. Either way nobody polls
+    /// a refused future: a refed promise rejects instead of hanging
+    /// whoever awaits it (silently dropping the resolver wedged the waiter
+    /// with nothing logged, denoland/celld#207, and a timer the harness
+    /// fires early on rejection still settles its dependents,
+    /// denoland/celld#309), while an unrefed one is dropped — its awaiters
+    /// re-subscribe in a later event, and rejecting it would settle that
+    /// record fatally (see `adopt`).
+    fn hand_op(
+        &mut self,
+        owner: u64,
+        id: u64,
+        future: asyncrt::OpFuture,
+        lifetime: asyncrt::OpLifetime,
+    ) -> Result<(), (asyncrt::OpFuture, asyncrt::OpLifetime)> {
+        // One branch for both refusals — an owner that is already gone, and
+        // one whose mailbox closed while this turn ran. Either way nobody
+        // polls the future.
+        let Some(context) = self.runtime_state.io_context(owner) else {
+            return Err((future, lifetime));
+        };
+        context.hand_op(id, future, lifetime)
+    }
+
+    /// Refuse an op no live driver will ever poll: reject its resolver, or
+    /// drop it when it is unrefed. An unrefed op dies with its subscribing
+    /// event by design: the stable promise re-subscribes in a later event
+    /// (a retained exec read re-armed by the streams pull-again microtask,
+    /// which runs under the captured slot of the event that started the
+    /// pull, so its op names a retired owner), and the next event's refresh
+    /// heals it. Rejecting it here would settle that record fatally
+    /// and break the chain, so its resolver is dropped instead — the
+    /// pre-#309 behavior, which only refed ops outgrew: their awaiters
+    /// cannot recover, and silently dropping them wedged the waiter
+    /// with nothing logged (denoland/celld#207).
+    fn refuse_handed_op(&mut self, tc: &mut v8::PinScope, id: u64, lifetime: asyncrt::OpLifetime) {
+        if lifetime == asyncrt::OpLifetime::Unrefed {
+            self.runtime_state.promises.lock().unwrap().remove(&id);
+            return;
+        }
+        resolve_res(
+            tc,
+            id,
+            Err("the event that issued this operation already ended".to_string()),
+        );
+    }
+
+    pub(crate) fn abandon_input_gates(&self) -> bool {
+        !abandon_context_input_gates(&self.context).is_empty()
+    }
+
+    /// Take the ops another turn enqueued for this event, and record them as
+    /// this event's own so that `deliver` and `abandon` treat them alike.
+    pub(crate) fn take_handed_ops(&mut self) -> Vec<Op> {
+        // The common answer is "none", and reaching it without the queue's
+        // lock is why the count exists.
+        if !self.context.has_handed_ops() {
+            return Vec::new();
+        }
+        self.record_handed_ops(self.context.take_handed_ops())
+    }
+
+    /// Take the mailbox once more before retiring, closing it so a handoff
+    /// racing this take is refused at the source instead of landing after
+    /// it: nobody will ever poll what comes back, and `abandon` would purge
+    /// it unresolved. The caller rejects the refed half and drops the
+    /// unrefed half, like `reject_handed_ops` and `drop_handed_ops`.
+    pub(crate) fn take_handed_ops_closed(&mut self) -> Vec<Op> {
+        self.record_handed_ops(self.context.close_handed_ops())
+    }
+
+    /// The driver's exit take: close the mailbox if it is still empty, else
+    /// take its work — under one hold of the mailbox lock (see
+    /// `IoContext::close_handed_ops_or_take`). `None` closes the exit: the
+    /// queue was empty and is now closed, so nothing more can arrive.
+    /// `Some` keeps driving the taken work through the ordinary path.
+    pub(crate) fn close_handed_ops_or_take(&mut self) -> Option<Vec<Op>> {
+        match self.context.close_handed_ops_or_take() {
+            HandedExit::Closed => None,
+            HandedExit::Took(handed) => Some(self.record_handed_ops(handed)),
+        }
+    }
+
+    /// Record taken handoffs as this event's own ops so that `deliver`
+    /// and `abandon` treat them alike.
+    fn record_handed_ops(&mut self, handed: Vec<HandedOp>) -> Vec<Op> {
+        let mut ops = Vec::with_capacity(handed.len());
+        for (id, future, lifetime) in handed {
+            self.ops.insert(id);
+            if lifetime == asyncrt::OpLifetime::IoContext {
+                self.io_context_ops.insert(id);
+            }
+            if lifetime == asyncrt::OpLifetime::Unrefed {
+                self.unrefed_ops.insert(id);
+            }
+            ops.push((id, future));
+        }
+        ops
+    }
+
+    fn retire_background_for_shutdown(&mut self) {
+        self.background = None;
+        // Shutdown ends an open response body too (upstream #275): nothing
+        // will run its pump to completion, so it must not keep the driver —
+        // and the draining isolate — waiting for a client that is about to
+        // be cut off.
+        self.response_streams.clear();
+        self.context.set_active_response_streams(0);
+        self.context.seal_wait_until();
+        self.context.close_sockets();
+    }
+}
+
+/// The CPED slot carries three riders in one immutable record: the
+/// harness's async-context frame (`__als_get`/`__als_set` — ALS and
+/// request-context confinement), telemetry's trace context, and the native
+/// `IoContext` token. Each write builds a fresh three-element array preserving
+/// the other riders, so V8's per-reaction snapshots restore them atomically.
+/// Telemetry once took the whole slot and exposed this collision.
+///
+/// When all three riders are absent, the slot stays undefined and V8 can use
+/// its empty-state fast path. Every event installs the native token even
+/// when telemetry is off, so a shared promise's continuation attributes to
+/// its own entry when it runs during another entry's checkpoint.
+///
+/// This reads one rider and leaves the other two unmaterialized. Reading a
+/// single rider is what every caller wants, so the layout rule lives here
+/// once and each accessor names its own index. Returning all three instead
+/// made a caller that wanted one rider pay three `get_index` calls, and a
+/// caller that wanted two pay six across two reads of the slot. Op
+/// attribution wants only the token and runs for every operation a
+/// JavaScript call enqueues, so that difference sits on a hot path.
+fn cped_rider<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32) -> v8::Local<'s, v8::Value> {
+    let data = scope.get_continuation_preserved_embedder_data();
+    let record = match v8::Local::<v8::Array>::try_from(data) {
+        // Length 2 is the former layout. Its snapshots can still be live
+        // while an isolate upgrades across this code boundary, and they
+        // carry no token, so the token rider reads undefined from them.
+        Ok(record) if record.length() == 3 || record.length() == 2 => record,
+        // Any non-record value is a bare frame from before this scheme, or
+        // the empty slot. Only the frame rider can read anything from it,
+        // and that path returns without asking V8 for anything further.
+        _ => {
+            return if index == 0 {
+                data
+            } else {
+                v8::undefined(scope).into()
+            };
+        }
+    };
+    if index >= record.length() {
+        return v8::undefined(scope).into();
+    }
+    let undefined = v8::undefined(scope).into();
+    record.get_index(scope, index).unwrap_or(undefined)
+}
+
+fn cped_frame<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    cped_rider(scope, 0)
+}
+
+fn cped_trace<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    cped_rider(scope, 1)
+}
+
+fn cped_io_context<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    cped_rider(scope, 2)
+}
+
+fn set_cped(
+    scope: &mut v8::PinScope,
+    frame: v8::Local<v8::Value>,
+    trace: v8::Local<v8::Value>,
+    io_context: v8::Local<v8::Value>,
+) {
+    if frame.is_undefined() && trace.is_undefined() && io_context.is_undefined() {
+        let undefined = v8::undefined(scope).into();
+        scope.set_continuation_preserved_embedder_data(undefined);
+        return;
+    }
+    let record = v8::Array::new(scope, 3);
+    record.set_index(scope, 0, frame);
+    record.set_index(scope, 1, trace);
+    record.set_index(scope, 2, io_context);
+    scope.set_continuation_preserved_embedder_data(record.into());
+}
+
+/// Install a trace context into the isolate's CPED slot for one turn.
+///
+/// V8 snapshots continuation-preserved embedder data when a promise
+/// reaction is registered and restores it while the reaction runs. That
+/// is the exactness `console.log` correlation needs: a continuation
+/// belonging to a *different* entry that runs during this turn's
+/// microtask checkpoint carries its own context, not this turn's. The
+/// layout is 16 trace-id bytes, 8 span-id bytes, and one sampling byte
+/// in one ArrayBuffer. Sampled contexts pay the existing cost, and only a
+/// rejected foreign context adds this cost to an unsampled request.
+///
+/// Returns the previous slot value *only when a trace was installed*; the
+/// caller restores it before releasing the isolate. An untraced turn does not
+/// install the trace rider. A cell event separately installs its `IoContext`
+/// token, so V8 can attribute a continuation that runs during another event's
+/// checkpoint.
+fn install_trace<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    trace: Option<&crate::telemetry::TraceContext>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let context = trace?;
+    let previous = scope.get_continuation_preserved_embedder_data();
+    // A host-owned store, not `v8::ArrayBuffer::new`: that call aborts the
+    // process when the isolate's allocator refuses, and a 25-byte trace
+    // rider is host bookkeeping rather than guest data, so it is not charged
+    // to the guest's budget. One such buffer exists per in-flight traced
+    // turn and becomes garbage with the turn.
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(vec![0_u8; 25]).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let data = buffer.get_backing_store().data()?;
+    let bytes = data.as_ptr() as *mut u8;
+    // SAFETY: a freshly created 25-byte buffer, written before any JS
+    // can see it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(context.trace_id.as_ptr(), bytes, 16);
+        std::ptr::copy_nonoverlapping(context.span_id.as_ptr(), bytes.add(16), 8);
+        bytes.add(24).write(u8::from(context.sampled));
+    }
+    let frame = cped_frame(scope);
+    let io_context = cped_io_context(scope);
+    set_cped(scope, frame, buffer.into(), io_context);
+    Some(previous)
+}
+
+fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    if let Some(previous) = previous {
+        scope.set_continuation_preserved_embedder_data(previous);
+    }
+}
+
+/// Install the current event's native context in CPED. V8 restores this
+/// token for each reaction, including a reaction that runs during another
+/// event's microtask checkpoint.
+fn install_io_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    context: &IoContext,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let (id, _) = context.continuation.as_ref()?;
+    let previous = scope.get_continuation_preserved_embedder_data();
+    let frame = cped_frame(scope);
+    let trace = cped_trace(scope);
+    let token: v8::Local<v8::Value> = v8::BigInt::new_from_u64(scope, *id).into();
+    set_cped(scope, frame, trace, token);
+    Some(previous)
+}
+
+fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    if let Some(previous) = previous {
+        scope.set_continuation_preserved_embedder_data(previous);
+    }
+}
+
+fn current_reaction_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    let id = reaction_continuation_id(scope)?;
+    actor_runtime_state(scope).io_context(id)
+}
+
+/// The `IoContext` id of the code running at this exact point, read from CPED.
+///
+/// It is the running turn's id, or the id of a continuation V8 restored — the
+/// resource identity of the code, even when a critical section has a separate
+/// driver for its native operations.
+fn reaction_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
+    continuation_context_id(scope, 0)
+}
+
+/// A plain token names both the resource context and the operation driver.
+/// A critical section carries [origin, driver] instead: its driver owns the
+/// gate and must also poll its operations, while storage and resource access
+/// must still resolve to the origin. Keeping both in the same CPED rider
+/// preserves this relationship across foreign microtask checkpoints and ALS
+/// frame changes without charging ordinary continuations for another rider.
+fn continuation_context_id(scope: &mut v8::PinScope, index: u32) -> Option<u64> {
+    let token = cped_io_context(scope);
+    let token = if let Ok(pair) = v8::Local::<v8::Array>::try_from(token) {
+        pair.get_index(scope, index)?
+    } else {
+        token
+    };
+    let token = v8::Local::<v8::BigInt>::try_from(token).ok()?;
+    let (id, lossless) = token.u64_value();
+    lossless.then_some(id)
+}
+
+fn operation_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
+    continuation_context_id(scope, 1)
+}
+
+/// Enter a critical section with its gate owner and operation driver bound
+/// together. Only the callback's continuations inherit the pair; restoring
+/// the previous slot leaves the caller's subsequent work with its own event.
+fn op_with_input_gate_context(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(callback) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+        return;
+    };
+    let previous = scope.get_continuation_preserved_embedder_data();
+    let token = cped_io_context(scope);
+    // A nested block inherits its driver's identity, even if a third event
+    // runs the checkpoint. A new block uses the entry driving this turn.
+    if !token.is_array() {
+        if let Some(origin) = reaction_continuation_id(scope) {
+            let driver = current_context().continuation_id().unwrap_or(origin);
+            let origin = v8::BigInt::new_from_u64(scope, origin);
+            let driver = v8::BigInt::new_from_u64(scope, driver);
+            let pair = v8::Array::new_with_elements(scope, &[origin.into(), driver.into()]);
+            let frame = cped_frame(scope);
+            let trace = cped_trace(scope);
+            set_cped(scope, frame, trace, pair.into());
+        }
+    }
+    let receiver = v8::undefined(scope).into();
+    let result = callback.call(scope, receiver, &[]);
+    scope.set_continuation_preserved_embedder_data(previous);
+    if let Some(result) = result {
+        rv.set(result);
+    }
+}
+
+/// Resolve the exact tracked reaction, or use the active context when this
+/// isolate does not track reactions at all.
+///
+/// Every event installs a token. A token that no longer resolves names
+/// a retired event and must not borrow another event's ambient context.
+/// Code running outside any entry installs no token, so its current turn
+/// remains the only context that can own a synchronous operation such as
+/// `process.exit`.
+fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    if cped_io_context(scope).is_undefined() {
+        return Some(current_context());
+    }
+    current_reaction_io_context(scope)
+}
+
+/// `__traceparent()` — the W3C traceparent of the span the running handler
+/// executes in, backing `cloudflare:workers`' `getCurrentTraceparent`
+/// (denoland/celld#313). A handler that can read its own span can return the
+/// trace id to the caller or record it with the data it writes; without this
+/// the only recourse was inventing ids cello never exports, which joins the
+/// downstream span to a trace the collector never sees and breaks the trace
+/// at the outbound call. `undefined` when telemetry is off or the entry is
+/// not sampled: there is no exported span to name.
+fn op_traceparent(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = current_trace_context(scope).filter(|context| context.sampled) else {
+        return;
+    };
+    let Some(value) = v8::String::new(scope, &crate::telemetry::traceparent(&context)) else {
+        return;
+    };
+    rv.set(value.into());
+}
+
+/// The trace context current at this exact point of JS execution, read
+/// from CPED — the running turn's, or the running continuation's if V8
+/// restored one. `None` when telemetry is off or execution is outside an
+/// entry. An unsampled foreign context remains present with its flag clear.
+pub(crate) fn current_trace_context(
+    scope: &mut v8::PinScope,
+) -> Option<crate::telemetry::TraceContext> {
+    if !crate::telemetry::active() {
+        return None;
+    }
+    let data = cped_trace(scope);
+    let buffer = v8::Local::<v8::ArrayBuffer>::try_from(data).ok()?;
+    if buffer.byte_length() != 25 {
+        return None;
+    }
+    let data = buffer.get_backing_store().data()?;
+    let bytes = data.as_ptr() as *const u8;
+    let mut trace_id = [0u8; 16];
+    let mut span_id = [0u8; 8];
+    // SAFETY: length checked; the buffer is alive for this scope.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes, trace_id.as_mut_ptr(), 16);
+        std::ptr::copy_nonoverlapping(bytes.add(16), span_id.as_mut_ptr(), 8);
+    }
+    let sampled = unsafe { bytes.add(24).read() != 0 };
+    Some(crate::telemetry::TraceContext {
+        trace_id,
+        span_id,
+        sampled,
+    })
+}
+
+/// The isolate, entered for one turn. Everything a request does to a shared
+/// isolate goes through one of these, and none of them may be held across an
+/// await: the caller takes the pool's async permit first, runs a turn, and
+/// leaves.
+/// An isolate's heap as V8 accounts for it, for `/state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapBytes {
+    /// Physical memory committed to the heap.
+    pub physical: u64,
+    /// External memory the isolate tracks: array buffer stores and the like.
+    pub external: u64,
+}
+
+impl Worker {
+    /// The heap V8 reports for this isolate. Takes the isolate lock, so the
+    /// caller must hold the pool's permit for this worker, exactly as a turn
+    /// does; `None` once the isolate has been freed.
+    pub fn heap_bytes(&self) -> Option<HeapBytes> {
+        let inner = self.inner.as_ref()?;
+        let (mut locker, _cells) = inner.lock();
+        let statistics = locker.get_heap_statistics();
+        Some(HeapBytes {
+            physical: statistics.total_physical_size() as u64,
+            external: statistics.external_memory() as u64,
+        })
+    }
+
+    /// Whether either memory guard has condemned this isolate, for a test
+    /// that has to see the state machine rather than its side effects. This is
+    /// what the production ops read (`condemned()`), not just the heap flag.
+    #[cfg(test)]
+    pub(crate) fn condemned_for_test(&self) -> Option<bool> {
+        let inner = self.inner.as_ref()?;
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<Arc<HeapLimitState>>()
+            .map(|state| state.condemned())
+    }
+
+    /// Whether the backing-store budget latched its own condemnation. A test
+    /// that reads this proves the latch exists: with the latch removed, a
+    /// small isolate refused a reservation is below the recovery share and
+    /// nothing else would set it.
+    #[cfg(test)]
+    pub(crate) fn external_exceeded_for_test(&self) -> Option<bool> {
+        let inner = self.inner.as_ref()?;
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<Arc<HeapLimitState>>()
+            .map(|state| state.external.exceeded())
+    }
+
+    /// Lower the isolate's backing-store ceiling. Only for a test: the
+    /// production ceiling comes from `CELLO_V8_EXTERNAL_LIMIT_MB`, which a
+    /// test process cannot set per isolate.
+    #[cfg(test)]
+    pub(crate) fn set_external_limit_for_test(&self, bytes: usize) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let (locker, _cells) = inner.lock();
+        if let Some(state) = locker.get_slot::<Arc<HeapLimitState>>() {
+            state.external.set_cap(bytes);
+        }
+    }
+
+    /// The backing-store budget as `(charged bytes, ceiling)`, for a test that
+    /// measures the allocator rather than the guest.
+    #[cfg(test)]
+    pub(crate) fn backing_store_budget_for_test(&self) -> Option<(usize, usize)> {
+        let inner = self.inner.as_ref()?;
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<Arc<HeapLimitState>>()
+            .map(|state| (state.external.used(), state.external.cap()))
+    }
+
+    /// Run a request's first turn.
+    ///
+    /// Returns what is now in flight — `None` when nothing is, the reply
+    /// already carrying the error — and the ops the handler enqueued, which
+    /// the caller awaits with no isolate held.
+    pub fn turn_begin(
+        &mut self,
+        job: crate::WorkerJob,
+        trace: Option<crate::telemetry::TraceContext>,
+    ) -> (Option<InFlight>, Vec<Op>) {
+        let Some(inner) = self.inner.as_mut() else {
+            return (None, Vec::new());
+        };
+        let (mut locker, _cells) = inner.lock();
+        inner.recover_heap(&mut locker);
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        advance_io_time(tc);
+        let previous = install_trace(tc, trace.as_ref());
+        let invocation_limits = match &job {
+            crate::WorkerJob::Fetch {
+                invocation_limits, ..
+            }
+            | crate::WorkerJob::Rpc {
+                invocation_limits, ..
+            } => *invocation_limits,
+            crate::WorkerJob::Queue { .. } => None,
+        };
+        let initial_limits =
+            effective_resource_limits(inner.runtime_state.resource_limits, invocation_limits);
+        let declared_ms = initial_limits.and_then(|limits| limits.cpu_ms);
+        let cpu_watchdog = inner.cpu_watchdog(
+            declared_ms.map(|milliseconds| Duration::from_millis(u64::from(milliseconds))),
+            declared_ms,
+        );
+        let begun = begin(tc, realm.fetch, job);
+        let out = match begun {
+            Begun::Running(mut entry) => {
+                entry.trace = trace;
+                // The first turn installs its token like every later turn, so
+                // a continuation registered while settling — the
+                // streaming-response bridge pump of a handler that settled
+                // before it ever suspended — carries this entry's id when it
+                // runs during another entry's checkpoint.
+                let previous_io_context = install_io_context(tc, &entry.context);
+                // A handler that returned an already-resolved promise is
+                // finished before it ever suspends, and must not wait for an
+                // op it will never start.
+                let ops = finish_turn(tc, &mut entry, false);
+                restore_io_context(tc, previous_io_context);
+                (Some(*entry), ops)
+            }
+            Begun::Threw(failure) => {
+                let BegunFailure {
+                    answer,
+                    cpu_error,
+                    tail_report,
+                } = *failure;
+                let error = take_execution_termination(tc)
+                    .or_else(|| cpu_error.map(anyhow::Error::msg))
+                    .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
+                if let Some((mut report, context)) = tail_report {
+                    report.record_failure(format!("{error:#}"));
+                    report.finish(&context);
+                }
+                answer.fail(error);
+                (None, Vec::new())
+            }
+            Begun::Nothing => (None, Vec::new()),
+        };
+        drop(cpu_watchdog);
+        restore_trace(tc, previous);
+        out
+    }
+
+    /// Enter the isolate solely to end a request whose client has hung up.
+    ///
+    /// A suspended request notices the disconnect without any isolate — the
+    /// flag is host state — so this is reached only when it has actually
+    /// fired, rather than on a timer as the blocking run loop did.
+    pub fn turn_cancel(&mut self, entry: &mut InFlight) -> Vec<Op> {
+        self.cancel_turn(entry, false)
+    }
+
+    /// The runtime is stopping: end the event as a client hang-up does, but
+    /// keep nothing running for it, a critical section included. The block
+    /// would not reach its end before the process exits, so its gate is
+    /// abandoned and the events queued behind it are refused now rather
+    /// than left waiting through the shutdown.
+    pub fn turn_cancel_for_shutdown(&mut self, entry: &mut InFlight) -> Vec<Op> {
+        self.cancel_turn(entry, true)
+    }
+
+    /// Take the mailbox once more before retiring, settling what a
+    /// finished event that keeps no native work can no longer drive.
+    ///
+    /// The caller has already established that the event keeps nothing
+    /// alive (answered, no `waitUntil`, no gate — a plain request), so
+    /// nobody will ever poll whatever this take finds. Refed promises
+    /// reject here with the refused-handoff message instead of dropping
+    /// silently and purging unresolved, which left whoever awaits them
+    /// pending forever with nothing logged (denoland/celld#207). Unrefed
+    /// ones are dropped instead: their awaiters re-subscribe in a later
+    /// event, and rejecting them would settle that record fatally. The
+    /// dropped futures cancel their native work. Reports whether anything
+    /// was taken. Takes no `finish_turn`: nothing new can have been
+    /// adopted, and the entry is already finished.
+    ///
+    /// The take closes the mailbox: a handoff racing it is refused at the
+    /// source (rejecting refed, dropping unrefed, as `hand_op` does)
+    /// instead of landing after the take, where `abandon` would purge it
+    /// unresolved and wedge whoever awaits it.
+    pub fn turn_reject_trailing_handed_ops(&mut self, entry: &mut InFlight) -> bool {
+        let trailing = entry.take_handed_ops_closed();
+        if trailing.is_empty() {
+            return false;
+        }
+        self.turn_reject_handed_ops(entry, trailing);
+        true
+    }
+
+    pub(crate) fn turn_reject_handed_ops(&mut self, entry: &mut InFlight, trailing: Vec<Op>) {
+        if trailing.is_empty() {
+            return;
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        debug_assert!(
+            !entry.keeps_native_ops(),
+            "trailing rejects are only for events that keep no native work"
+        );
+        let mut reject = Vec::new();
+        let mut drop_ids = Vec::new();
+        for (id, _) in &trailing {
+            if entry.unrefed_ops.contains(id) {
+                drop_ids.push(*id);
+            } else {
+                reject.push(*id);
+            }
+        }
+        if !reject.is_empty() {
+            entry.reject_handed_ops(
+                tc,
+                &reject,
+                "the event that issued this operation already ended",
+            );
+        }
+        if !drop_ids.is_empty() {
+            entry.drop_handed_ops(&drop_ids);
+        }
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+    }
+
+    fn cancel_turn(&mut self, entry: &mut InFlight, shutdown: bool) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        advance_io_time(tc);
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        entry.context.begin_cpu_turn();
+        let cpu_watchdog = inner.cpu_watchdog(
+            entry.context.remaining_cpu_budget(),
+            entry.context.cpu_limit_ms(),
+        );
+        let request_signal = inner.compat.request_signal;
+        cancel(tc, entry, shutdown, request_signal);
+        let ops = finish_turn(tc, entry, false);
+        drop(cpu_watchdog);
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+        ops
+    }
+
+    /// Retire input-gate work for an event that cannot run JavaScript again.
+    ///
+    /// The host claims are taken before the isolate lock because the caller
+    /// already owns this slot. A newly woken event can queue for the slot, but
+    /// it cannot enter the isolate until the stale actor state is removed.
+    pub(crate) fn turn_retire_input_gates(&mut self, entry: &InFlight) {
+        entry.context.force_retire_cross_entry_gates();
+        let _ = abandon_context_input_gates(&entry.context);
+        self.turn_retire_input_gate_context(entry);
+    }
+
+    pub(crate) fn turn_retire_input_gate_context(&mut self, entry: &InFlight) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let context_id = entry.context.continuation_id().unwrap_or_default();
+        retire_input_gate_js_context(cs, context_id);
+    }
+
+    /// Run a later turn: resolve one of this request's ops, drain the
+    /// microtasks that follow, and answer if the handler settled.
+    pub fn turn_deliver(
+        &mut self,
+        entry: &mut InFlight,
+        op: u64,
+        res: Result<asyncrt::OpOut, String>,
+    ) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        advance_io_time(tc);
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        entry.context.begin_cpu_turn();
+        let cpu_watchdog = inner.cpu_watchdog(
+            entry.context.remaining_cpu_budget(),
+            entry.context.cpu_limit_ms(),
+        );
+        deliver(tc, entry, op, res);
+        let request_signal = inner.compat.request_signal;
+        cancelled(tc, entry, request_signal);
+        let ops = finish_turn(tc, entry, false);
+        drop(cpu_watchdog);
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+        ops
+    }
+}
+
+/// Close a turn, whatever the turn did.
+///
+/// Every step earns its place and the order is the whole point:
+///
+/// 1. **settle** — the handler's promise may have resolved, so marshal the
+///    response and answer. Marshalling can start a JS-to-host body pump and
+///    register it as an open response body, which holds the event until the
+///    body settles (not as `waitUntil`: the post-response budget must not
+///    seal a stream).
+/// 2. **checkpoint** — that pump's native ops exist only once the microtasks
+///    which create them run.
+/// 3. **release the facet gate** — the second facet flush can now cover every
+///    write exposed by the checkpoint, or reject the held response.
+/// 4. **settle again** — the checkpoint may itself have settled the promise,
+///    or the `waitUntil` aggregate.
+/// 5. **flush captured frames** — a `webSocketMessage` handler that has not
+///    answered is suspended, so the frames it has sent so far leave now
+///    rather than at the end of the handler.
+/// 6. **adopt** — only now is the set of ops this request waits on complete.
+/// 7. **close** — close the sockets the request opened, once it has retired.
+///    A socket the response took over left that set at the handoff.
+///
+/// Draining before step 2 is the bug that made a streaming handler answer
+/// with nothing outstanding and conclude it was waiting on nothing.
+/// The checkpoint before adoption is what makes response-body pumps visible.
+///
+/// An accepted Worker socket starts its next `__ws_next` before the fetch
+/// response retires. The driver used to drop that receive future with the
+/// handler's other ops once the handler answered, so later frames hung. An op
+/// that owns the `IoContext` therefore keeps the entry's ops alive after the
+/// answer, through `keeps_native_ops`. The lifetime travels in the spawn
+/// record rather than in a separate op-id tag: a tag can outlive a failed
+/// turn, and the spawn and its classification drain together. Such an op
+/// does not defer retirement: see `retired`.
+fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight, arm_watchdog: bool) -> Vec<Op> {
+    // Name the turn owner while its tail runs: the checkpoints below run
+    // foreign reactions whose ops the adoption check attributes here.
+    let _turn_owner = TurnOwnerGuard::enter(entry.context.clone());
+    if let Err(error) = finish_cpu_turn(tc, entry) {
+        let error = take_execution_termination_in_context(tc, Some(&entry.context))
+            .unwrap_or_else(|| anyhow!(error));
+        entry.fail_in_turn(error);
+        entry.background = None;
+        entry.abandon();
+        ws_capture_flush_touched(tc, &entry.runtime_state);
+        return Vec::new();
+    }
+    entry.context.begin_cpu_turn();
+    {
+        let _cpu_watchdog = arm_watchdog
+            .then(|| cpu_watchdog_for_context(tc, &entry.context))
+            .flatten();
+        settle(tc, entry);
+        tc.perform_microtask_checkpoint();
+        // V8 schedules FinalizationRegistry cleanup as a foreground task,
+        // not a microtask. Without driving that queue, collected loader
+        // lifetimes never release their host registry entries. Run one task
+        // per turn under the same CPU watchdog, so cleanup cannot monopolize
+        // the isolate by continually scheduling more foreground work.
+        if v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false) {
+            tc.perform_microtask_checkpoint();
+        }
+    }
+    if let Err(error) = finish_cpu_turn(tc, entry) {
+        let error = take_execution_termination_in_context(tc, Some(&entry.context))
+            .unwrap_or_else(|| anyhow!(error));
+        entry.fail_in_turn(error);
+        entry.background = None;
+        entry.abandon();
+        ws_capture_flush_touched(tc, &entry.runtime_state);
+        return Vec::new();
+    }
+    // `abort()` and `process.exit()` terminate execution without settling
+    // the handler's promise, so an entry that only watched the promise would
+    // wait on it forever and then report that it was waiting on nothing.
+    // The blocking loop broke out of its loop here; an entry fails here.
+    if let Some(error) = take_execution_termination_in_context(tc, Some(&entry.context)) {
+        entry.fail_in_turn(error);
+        entry.background = None;
+        entry.abandon();
+        ws_capture_flush_touched(tc, &entry.runtime_state);
+        return Vec::new();
+    }
+    settle(tc, entry);
+    // 5. **release what suspended WebSocket handlers have sent** — after the
+    //    settles above, so a handler that answered in this turn keeps the
+    //    whole-batch path its answer carries. The set comes from each capture
+    //    write rather than the turn owner, because the checkpoint can run a
+    //    continuation from another event.
+    ws_capture_flush_touched(tc, &entry.runtime_state);
+    let ops = adopt(tc, entry);
+    // 7. **close the request's sockets** — see above.
+    if entry.retired() {
+        entry.context.close_sockets();
+    }
+    ops
+}
+
+/// An op the JS enqueued, and the id whose promise it resolves.
+pub type Op = (u64, asyncrt::OpFuture);
+
+/// Take the ops this turn enqueued that belong to this event, and hand every
+/// other event its own.
+///
+/// Drained after `settle`, not before: ending an event runs JS, and anything
+/// that starts there belongs to this request too. The pump drained first and
+/// so could attribute those to whichever entry it settled next.
+///
+/// A turn is not proof of ownership. V8 runs a *foreign* continuation during
+/// this turn's microtask checkpoint — a cell event resumed by the promise this
+/// event just settled — and an op that continuation enqueues arrives here
+/// exactly like this event's own. Adopting it made the wrong driver poll it,
+/// and retiring then cancelled it together with the resolver, so the event
+/// really waiting never settled and every later event queued behind it. The op
+/// layer names the enqueueing continuation,
+/// so an op with a foreign name goes to that event's driver instead. Critical
+/// sections carry an explicit driver alongside their resource context; the
+/// op wrapper uses that driver so gate retirement and op cancellation agree.
+fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
+    let spawns = asyncrt::drain_spawns();
+    let mine = entry.context.continuation_id();
+    let mut ops = Vec::with_capacity(spawns.len());
+    for (id, future, lifetime, owner) in spawns {
+        if let Some(owner) = owner.filter(|owner| Some(*owner) != mine) {
+            // A driver-attributed op whose owner will never poll again
+            // adopts into this live same-cell event instead of parking for
+            // a departed driver: a dead owner leaves only its tombstone
+            // behind, while an exiting owner still resolves but takes no
+            // more handoffs (its mailbox is closed). The origin cell comes
+            // from the live frame while the context resolves, else from
+            // the tombstone; a live polling owner keeps the handoff, and
+            // anything unadoptable is refused loudly at the source.
+            let owner_context = entry.runtime_state.io_context(owner);
+            let unpollable = owner_context
+                .as_ref()
+                .is_none_or(|context| !context.accepts_handed_ops());
+            let origin_cell = match &owner_context {
+                Some(context) => current_cell_event(context).map(|frame| frame.storage),
+                None => retired_cell_scope(owner),
+            };
+            let adopted = unpollable
+                && origin_cell
+                    .as_deref()
+                    .is_some_and(|cell| adopt_same_cell(cell, &entry.context).is_some());
+            if !adopted {
+                // The mailbox can close between the sample above and the
+                // push below (the owner driver retires on another thread
+                // with no lock held across the two steps). A refused
+                // handoff re-runs the same-cell check against the already
+                // resolved origin cell: a live same-cell ambient takes the
+                // op locally, anything else keeps the loud refusal. The
+                // window stays bounded — either way the op settles loudly.
+                match entry.hand_op(owner, id, future, lifetime) {
+                    Ok(()) => continue,
+                    Err((future, lifetime)) => {
+                        if origin_cell
+                            .as_deref()
+                            .is_some_and(|cell| adopt_same_cell(cell, &entry.context).is_some())
+                        {
+                            // Adopted through the TOCTOU re-check: the owner
+                            // retired between the sample and the push, so this
+                            // live same-cell event drives the op — and the
+                            // backstop with it (see `adopted_ops`).
+                            entry.ops.insert(id);
+                            entry.adopted_ops.insert(id);
+                            if lifetime == asyncrt::OpLifetime::IoContext {
+                                entry.io_context_ops.insert(id);
+                            }
+                            if lifetime == asyncrt::OpLifetime::Unrefed {
+                                entry.unrefed_ops.insert(id);
+                            }
+                            ops.push((id, future));
+                        } else {
+                            entry.refuse_handed_op(tc, id, lifetime);
+                        }
+                        continue;
+                    }
+                }
+            }
+            // Adopted from a retired same-cell origin: this event drives the
+            // op, so the backstop must cover it (see `adopted_ops`).
+            entry.adopted_ops.insert(id);
+        }
+        entry.ops.insert(id);
+        if lifetime == asyncrt::OpLifetime::IoContext {
+            entry.io_context_ops.insert(id);
+        }
+        if lifetime == asyncrt::OpLifetime::Unrefed {
+            entry.unrefed_ops.insert(id);
+        }
+        ops.push((id, future));
+    }
+    ops
+}
+/// What starting a request produced.
+enum Begun {
+    /// In flight. Its ops must be adopted and its promise driven.
+    Running(Box<InFlight>),
+    /// The handler threw before it could suspend, so nothing is in flight.
+    /// The exception belongs to the caller's `TryCatch` — an unnameable type
+    /// no signature here can take — so the caller reads it and answers.
+    Threw(Box<BegunFailure>),
+    /// Nothing started: the job was not a fetch, or the reply already
+    /// carries the error.
+    Nothing,
+}
+
+struct BegunFailure {
+    answer: Answer,
+    cpu_error: Option<String>,
+    tail_report: Option<(TailReportState, Arc<IoContext>)>,
+}
+
+/// Start a request: build it, call the Worker's `fetch`, and hand back what
+/// is now in flight.
+///
+/// The half of a turn that runs *before* anything can suspend.
+fn begin<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    fetch: v8::Local<'s, v8::Function>,
+    job: crate::WorkerJob,
+) -> Begun {
+    let job = match job {
+        crate::WorkerJob::Rpc {
+            request_id,
+            entrypoint,
+            operation,
+            props,
+            invocation_limits,
+            reply,
+        } => {
+            return begin_entrypoint_rpc(
+                tc,
+                request_id,
+                &entrypoint,
+                operation,
+                props,
+                invocation_limits,
+                reply,
+            );
+        }
+        crate::WorkerJob::Queue { batch, reply, .. } => {
+            return begin_queue(tc, batch, reply);
+        }
+        job => job,
+    };
+    let crate::WorkerJob::Fetch {
+        entrypoint,
+        invocation_limits,
+        url,
+        method,
+        body,
+        headers,
+        request_id,
+        tail_report,
+        reply,
+        ..
+    } = job
+    else {
+        return Begun::Nothing;
+    };
+    let runtime_state = actor_runtime_state(tc);
+    let tail_reporting = tail_report.is_some();
+    debug_assert!(
+        !tail_reporting || runtime_state.tail_reporting,
+        "a tail report reached a Worker that was loaded without tails",
+    );
+    // The report sender is the invocation-level authority. The isolate-level
+    // option also applies to RPC and cell events, but those events have no
+    // report to consume retained logs, so enabling capture for them only
+    // holds records until their IoContext retires.
+    let context = IoContext::tracked_with_options(
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+        tail_reporting,
+        &runtime_state,
+    );
+    if let Some(stream_id) = body.stream_id() {
+        context.own_body_stream(stream_id);
+    }
+    let guard = CurrentGuard::enter(context.clone());
+    // The first turn installs its token like every later turn, so a
+    // continuation registered here carries this entry's id when it runs
+    // during another entry's checkpoint.
+    let previous_io_context = install_io_context(tc, &context);
+    context.begin_cpu_turn();
+    let target = match entrypoint {
+        Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
+        None => FetchTarget::Default(fetch),
+    };
+    let started = start_fetch(tc, target, &url, &method, body, &headers, request_id);
+    let mut tail_report = tail_report.map(|reply| TailReportState {
+        reply,
+        script_name: runtime_state.script_name.clone(),
+        event_timestamp: unix_now_ms(),
+        url,
+        method,
+        headers: tail_request_headers(&headers),
+        response_status: None,
+        failure: None,
+    });
+    let promise = match started {
+        Ok(Started::Running(ret, active)) => match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok((promise, active)),
+            Err(_) => resolved_promise(tc, ret).map(|promise| (promise, active)),
+        },
+        Ok(Started::Threw) => {
+            let cpu_error = context.finish_cpu_turn().err();
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            return Begun::Threw(Box::new(BegunFailure {
+                answer: Answer::Fetch(reply),
+                cpu_error,
+                tail_report: tail_report.take().map(|report| (report, context)),
+            }));
+        }
+        Err(error) => Err(error),
+    };
+    match promise {
+        Ok((promise, active_request_id)) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                runtime_state,
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: None,
+                writes_before: None,
+                request_id,
+                active_request_id,
+                reply: Some(Answer::Fetch(reply)),
+                gated_reply: None,
+                background: None,
+                response_streams: Vec::new(),
+                completed_cell_event: false,
+                ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashSet::new(),
+                unrefed_ops: std::collections::HashSet::new(),
+                adopted_ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: crate::asyncrt::mono_now(),
+                background_since: None,
+                trace: None,
+                failure: None,
+                response_status: None,
+                tail_report,
+            };
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let error = take_execution_termination(tc)
+                .or(cpu_error)
+                .unwrap_or(error);
+            if let Some(mut report) = tail_report.take() {
+                report.record_failure(format!("{error:#}"));
+                report.finish(&context);
+            }
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
+/// Start an entrypoint RPC's first turn.
+///
+/// The same shape as a fetch and deliberately so: call the handler, keep the
+/// promise, and let `drive` pump it with no isolate held across the awaits.
+/// The old dispatcher blocked until the promise settled, which is why RPC
+/// needed a thread of its own and why `WorkerPool` outlived the fetch path.
+fn begin_entrypoint_rpc(
+    tc: &mut v8::PinScope,
+    request_id: Option<RequestId>,
+    entrypoint: &str,
+    operation: crate::WorkerRpcOperation,
+    props: Vec<u8>,
+    invocation_limits: Option<ResourceLimits>,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
+) -> Begun {
+    let runtime_state = actor_runtime_state(tc);
+    let context = IoContext::tracked_with_options(
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+        false,
+        &runtime_state,
+    );
+    let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
+    context.begin_cpu_turn();
+    let started = (|| {
+        let f = internal_function(tc, "__dispatchEntrypointRpc")?;
+        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let (path, args) = match operation {
+            crate::WorkerRpcOperation::Get { path } => (path, v8::null(tc).into()),
+            // A refused argument store stops the dispatch here: the reply
+            // carries the refusal to the caller, and no incomplete argument
+            // list reaches JavaScript.
+            crate::WorkerRpcOperation::Call { path, args } => (path, bytes_value(tc, args)?),
+        };
+        let path = path
+            .iter()
+            .map(|part| v8::String::new(tc, part).unwrap().into())
+            .collect::<Vec<v8::Local<v8::Value>>>();
+        let path = v8::Array::new_with_elements(tc, &path);
+        // The caller's props, structured-clone bytes like `args`. `local` stays
+        // false: the call crossed an isolate boundary.
+        let local = v8::Boolean::new(tc, false);
+        let props = bytes_value(tc, props)?;
+        let recv = v8::undefined(tc).into();
+        begin_event_context(tc)?;
+        let ret = f
+            .call(
+                tc,
+                recv,
+                &[entrypoint.into(), path.into(), args, local.into(), props],
+            )
+            .ok_or_else(|| anyhow!("entrypoint RPC threw"))?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    let event_started = crate::asyncrt::mono_now();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: None,
+                writes_before: None,
+                request_id,
+                active_request_id: None,
+                reply: Some(Answer::Rpc(reply)),
+                gated_reply: None,
+                background: None,
+                response_streams: Vec::new(),
+                completed_cell_event: false,
+                ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashSet::new(),
+                unrefed_ops: std::collections::HashSet::new(),
+                adopted_ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: event_started,
+                background_since: None,
+                trace: None,
+                failure: None,
+                response_status: None,
+                tail_report: None,
+            };
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
+            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let error = take_execution_termination(tc)
+                .or(cpu_error)
+                .unwrap_or(error);
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
+fn queue_property<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<v8::Local<'s, v8::Value>> {
+    let key = v8::String::new(scope, name).unwrap();
+    object
+        .get(scope, key.into())
+        .ok_or_else(|| anyhow!("queue result has no {name}"))
+}
+
+fn queue_bool<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<bool> {
+    let value = queue_property(scope, object, name)?;
+    anyhow::ensure!(value.is_boolean(), "queue result {name} is not a boolean");
+    Ok(value.boolean_value(scope))
+}
+
+fn queue_delay<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+) -> Result<Option<i32>> {
+    let value = queue_property(scope, object, "delaySeconds")?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value
+        .int32_value(scope)
+        .map(Some)
+        .ok_or_else(|| anyhow!("queue retry delaySeconds is not a 32-bit integer"))
+}
+
+fn queue_string_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<Vec<String>> {
+    let value = queue_property(scope, object, name)?;
+    let array: v8::Local<v8::Array> = value
+        .try_into()
+        .map_err(|_| anyhow!("queue result {name} is not an array"))?;
+    (0..array.length())
+        .map(|index| {
+            let value = array
+                .get_index(scope, index)
+                .ok_or_else(|| anyhow!("queue result {name}[{index}] is missing"))?;
+            anyhow::ensure!(
+                value.is_string(),
+                "queue result {name}[{index}] is not a string"
+            );
+            Ok(value.to_rust_string_lossy(scope))
+        })
+        .collect()
+}
+
+fn read_queue_result<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<QueueDispatchResult> {
+    let object: v8::Local<v8::Object> = value
+        .try_into()
+        .map_err(|_| anyhow!("queue handler answered a non-object"))?;
+    let outcome = queue_property(scope, object, "outcome")?;
+    anyhow::ensure!(outcome.is_string(), "queue result outcome is not a string");
+    let outcome = match outcome.to_rust_string_lossy(scope).as_str() {
+        "ok" => QueueOutcome::Ok,
+        "exception" => QueueOutcome::Exception,
+        outcome => return Err(anyhow!("unknown queue result outcome {outcome}")),
+    };
+    let error = queue_property(scope, object, "error")?;
+    let error = if error.is_undefined() {
+        None
+    } else {
+        anyhow::ensure!(error.is_string(), "queue result error is not a string");
+        Some(error.to_rust_string_lossy(scope))
+    };
+    let retry_batch: v8::Local<v8::Object> = queue_property(scope, object, "retryBatch")?
+        .try_into()
+        .map_err(|_| anyhow!("queue result retryBatch is not an object"))?;
+    let retries = queue_property(scope, object, "retryMessages")?;
+    let retries: v8::Local<v8::Array> = retries
+        .try_into()
+        .map_err(|_| anyhow!("queue result retryMessages is not an array"))?;
+    let mut retry_messages = Vec::with_capacity(retries.length() as usize);
+    for index in 0..retries.length() {
+        let retry: v8::Local<v8::Object> = retries
+            .get_index(scope, index)
+            .ok_or_else(|| anyhow!("queue result retryMessages[{index}] is missing"))?
+            .try_into()
+            .map_err(|_| anyhow!("queue result retryMessages[{index}] is not an object"))?;
+        let msg_id = queue_property(scope, retry, "msgId")?;
+        anyhow::ensure!(
+            msg_id.is_string(),
+            "queue result retryMessages[{index}].msgId is not a string"
+        );
+        retry_messages.push(QueueRetryMessage {
+            msg_id: msg_id.to_rust_string_lossy(scope),
+            delay_seconds: queue_delay(scope, retry)?,
+        });
+    }
+    Ok(QueueDispatchResult {
+        outcome,
+        error,
+        ack_all: queue_bool(scope, object, "ackAll")?,
+        retry_batch: QueueRetryBatch {
+            retry: queue_bool(scope, retry_batch, "retry")?,
+            delay_seconds: queue_delay(scope, retry_batch)?,
+        },
+        explicit_acks: queue_string_array(scope, object, "explicitAcks")?,
+        retry_messages,
+    })
+}
+
+fn set_queue_property<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<()> {
+    let key = v8::String::new(scope, name).unwrap();
+    anyhow::ensure!(
+        object.create_data_property(scope, key.into(), value) == Some(true),
+        "could not construct queue batch field {name}"
+    );
+    Ok(())
+}
+
+fn queue_batch_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    batch: QueueBatch,
+) -> Result<v8::Local<'s, v8::Value>> {
+    let QueueBatch {
+        queue,
+        messages,
+        metrics,
+    } = batch;
+    let mut message_values = Vec::with_capacity(messages.len());
+    for message in messages {
+        let object = v8::Object::new(scope);
+        let id = v8::String::new(scope, &message.id).unwrap();
+        set_queue_property(scope, object, "id", id.into())?;
+        let timestamp = v8::Number::new(scope, message.timestamp_ms as f64);
+        set_queue_property(scope, object, "timestamp", timestamp.into())?;
+        let body = bytes_value(scope, message.body)?;
+        set_queue_property(scope, object, "body", body)?;
+        let content_type = v8::String::new(scope, message.content_type.as_str()).unwrap();
+        set_queue_property(scope, object, "contentType", content_type.into())?;
+        let attempts = v8::Integer::new_from_unsigned(scope, u32::from(message.attempts));
+        set_queue_property(scope, object, "attempts", attempts.into())?;
+        message_values.push(object.into());
+    }
+
+    let metrics_value = v8::Object::new(scope);
+    let count = v8::Number::new(scope, metrics.backlog_count);
+    set_queue_property(scope, metrics_value, "backlogCount", count.into())?;
+    let bytes = v8::Number::new(scope, metrics.backlog_bytes);
+    set_queue_property(scope, metrics_value, "backlogBytes", bytes.into())?;
+    let oldest = match metrics.oldest_message_timestamp_ms {
+        Some(timestamp) => v8::Number::new(scope, timestamp as f64).into(),
+        None => v8::undefined(scope).into(),
+    };
+    set_queue_property(scope, metrics_value, "oldestMessageTimestamp", oldest)?;
+
+    let value = v8::Object::new(scope);
+    let queue = v8::String::new(scope, &queue).unwrap();
+    set_queue_property(scope, value, "queue", queue.into())?;
+    let messages = v8::Array::new_with_elements(scope, &message_values);
+    set_queue_property(scope, value, "messages", messages.into())?;
+    set_queue_property(scope, value, "metrics", metrics_value.into())?;
+    Ok(value.into())
+}
+
+/// Why a Queue dispatch never reached the consumer's handler.
+///
+/// Both kinds leave the message entirely undelivered: no line of the consumer
+/// ran, so a delivery attempt is not the consumer's to spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueRefusal {
+    /// The consumer isolate's backing-store budget refused the batch. With
+    /// `unfittable` the bodies cannot fit an *empty* isolate either, so no
+    /// amount of waiting makes the batch deliverable.
+    Budget { unfittable: bool },
+    /// The node had no stateless slot to admit the event into, or was
+    /// shedding, so no isolate was even chosen.
+    Pressure,
+}
+
+/// Classify a Queue dispatch error, or `None` when the consumer ran and failed
+/// (or the failure was something else entirely).
+///
+/// A handler that throws, a `message.retry()`, `batch.retryAll()` and a lease
+/// that expires unsettled reach the broker as settlements or expiries, never
+/// as this error, so they keep spending attempts.
+pub fn queue_refusal(error: &anyhow::Error) -> Option<QueueRefusal> {
+    if let Some(refusal) = error.downcast_ref::<array_buffer_budget::HostStoreRefusal>() {
+        // Past the whole cap no collection can make room: the batch can never
+        // be materialized, so waiting for it is pointless.
+        return Some(QueueRefusal::Budget {
+            unfittable: refusal.requested > refusal.cap,
+        });
+    }
+    match error.downcast_ref::<crate::engine_api::AdmitError>() {
+        Some(crate::engine_api::AdmitError::Refused(_)) => Some(QueueRefusal::Pressure),
+        _ => None,
+    }
+}
+
+/// Start a queue consumer's first turn. The batch body bytes move directly
+/// into V8, and only the small settlement record crosses back out.
+fn begin_queue(
+    tc: &mut v8::PinScope,
+    batch: QueueBatch,
+    reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
+) -> Begun {
+    // Defence in depth, not a reachable production case: the queue cell
+    // materializes the same bodies under the same cap before it dispatches,
+    // so a batch over the cap fails at `send` (or at the cell's own budget)
+    // first. Should that ever change, a batch that cannot fit an empty
+    // isolate must not be released attempt-free forever: refuse it here, with
+    // the same `HostStoreRefusal` a mid-batch refusal returns and `requested`
+    // past `cap`, which makes the host charge the attempt.
+    if let Some(budget) = backing_store_budget(tc) {
+        let bytes = batch
+            .messages
+            .iter()
+            .map(|message| message.body.len())
+            .sum();
+        if bytes > budget.cap() {
+            let _ = reply.send(Err(array_buffer_budget::HostStoreRefusal {
+                cap: budget.cap(),
+                requested: bytes,
+            }
+            .into()));
+            return Begun::Nothing;
+        }
+    }
+    let runtime_state = actor_runtime_state(tc);
+    let context =
+        IoContext::tracked_with_options(runtime_state.resource_limits, false, &runtime_state);
+    let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
+    context.begin_cpu_turn();
+    let started = (|| {
+        let dispatch = internal_function(tc, "__dispatchEntrypointQueue")?;
+        let batch = queue_batch_value(tc, batch)?;
+        let entrypoint = v8::String::new(tc, "default").unwrap();
+        let recv = v8::undefined(tc).into();
+        begin_event_context(tc)?;
+        let ret = dispatch
+            .call(tc, recv, &[entrypoint.into(), batch])
+            .ok_or_else(|| anyhow!("queue dispatch threw"))?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: None,
+                writes_before: None,
+                request_id: None,
+                active_request_id: None,
+                reply: Some(Answer::Queue(reply)),
+                gated_reply: None,
+                background: None,
+                response_streams: Vec::new(),
+                completed_cell_event: false,
+                ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashSet::new(),
+                unrefed_ops: std::collections::HashSet::new(),
+                adopted_ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: crate::asyncrt::mono_now(),
+                background_since: None,
+                trace: None,
+                failure: None,
+                response_status: None,
+                tail_report: None,
+            };
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
+            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let error = take_execution_termination(tc)
+                .or(cpu_error)
+                .unwrap_or(error);
+            drop(guard);
+            restore_io_context(tc, previous_io_context);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
+/// for the JSON flavor, a `Uint8Array` for structured clone. A store the
+/// budget refuses is an error, so the dispatch never builds an argument list
+/// with a missing value in it.
+fn rpc_data_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: RpcData,
+) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
+    Ok(match data {
+        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+        RpcData::V8(bytes) => bytes_value(scope, bytes.into())?,
+    })
+}
+
+/// The inverse: `__dispatchRpc` answers in the flavor it was asked in.
+fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData {
+    match view_bytes(ret) {
+        Some(bytes) => RpcData::V8(bytes.into()),
+        None => RpcData::Json(ret.to_rust_string_lossy(scope)),
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+/// End the event, then answer with what the handler produced.
+///
+/// Ending it is what yields the `waitUntil` aggregate the entry keeps
+/// driving after the caller has been served, so it happens for every answer
+/// shape and on the error path too.
+fn send_and_end<T>(
+    tc: &mut v8::PinScope,
+    context: &IoContext,
+    reply: tokio::sync::oneshot::Sender<Result<T>>,
+    value: Result<T>,
+) -> (Option<v8::Global<v8::Promise>>, Option<GatedReplyRx>)
+where
+    T: Send + 'static,
+{
+    let background = end_event_context(tc).ok().flatten();
+    let gated_reply = send_answer_after_arm_gates(reply, value, context.take_arm_gates());
+    (
+        background.map(|promise| v8::Global::new(tc, promise)),
+        gated_reply,
+    )
+}
+
+/// The positions an answer's ticket carries, sampled from a cell's storage:
+/// the write position when the handler advanced the cell's committed writes
+/// past `writes_before`, and otherwise the position the answer observed above
+/// the cell's published baseline. One sample serves both, so they cannot
+/// disagree about what the cell holds, and they are returned together because
+/// a site that gates on one alone releases the output the other covers.
+fn gate_positions(scope: &str, writes_before: Option<u64>) -> Result<(Option<u64>, Option<u64>)> {
+    let sample = storage::write_position(scope)?;
+    let write = write_delta(writes_before, sample);
+    let observed = if write.is_none() {
+        storage::observed_position(scope, sample)
+    } else {
+        None
+    };
+    Ok((write, observed))
+}
+
+/// A committed-write position only counts when the handler advanced it; cello's
+/// own activation writes are already below `before`.
+pub(crate) fn write_delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    match (before, after) {
+        (Some(before), Some(after)) if after > before => Some(after),
+        _ => None,
+    }
+}
+
+/// What a claimed alarm still owes its bookkeeping.
+///
+/// `finish_alarm_handler` must run exactly once however the event ends, and
+/// an event can now end without running JS at all — a budget overrun, a
+/// handler waiting on nothing — so the entry carries the claim rather than
+/// the caller that made it.
+struct AlarmClaim {
+    /// The instant the dispatch was judged due against, so the outcome is
+    /// recorded against the same one.
+    now_ms: i64,
+}
+
+/// Start one cell event: the half that runs before the handler can suspend.
+///
+/// Every cell event does the same four things — name the cell it belongs to,
+/// sample the writes its answer will be gated on, open an event context, and
+/// keep the promise the dispatcher returned. Only the call and the shape of
+/// the answer differ, which is what the arguments say.
+fn start_cell_event<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    scope: &str,
+    answer: Answer,
+    request_id: Option<RequestId>,
+    body_stream_id: Option<u64>,
+    capture_frames: bool,
+    call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
+) -> Begun {
+    let runtime_state = actor_runtime_state(tc);
+    let context = IoContext::tracked(&runtime_state);
+    if let Some(stream_id) = body_stream_id {
+        context.own_body_stream(stream_id);
+    }
+    let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
+    context.begin_cpu_turn();
+    // Sampled before the handler runs so the output gate can tell a write
+    // this event made from cello's own activation writes. The first sample of
+    // an activation is also the baseline a read-only answer observes above.
+    let writes_before = storage::event_start_position(scope);
+    // No guard: this frame is the context's outermost one and the context
+    // ends with the event, so there is nothing to pop it before.
+    context.egress.lock().unwrap().push(EgressFrame {
+        storage: scope.to_string(),
+        before: writes_before.unwrap_or(0),
+        // A facet event stores here and gates on the cell that owns the root
+        // database. Read once, with the position, so no later effect can take
+        // one without the other.
+        root: storage::embedded_root_gate(scope),
+    });
+    if capture_frames {
+        ws_capture_begin();
+    }
+    let event_started = crate::asyncrt::mono_now();
+    let started = (|| {
+        begin_event_context(tc)?;
+        let ret = call(tc)?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            if capture_frames {
+                ws_capture_set_promise(&context, v8::Global::new(tc, promise));
+            }
+            let entry = InFlight {
+                runtime_state: runtime_state.clone(),
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: Some(scope.to_string()),
+                writes_before,
+                request_id,
+                // A cell's dispatcher registers the incoming request itself,
+                // so there is nothing for the shell to finish; `cancel`
+                // aborts by the job's own id.
+                active_request_id: None,
+                reply: Some(answer),
+                gated_reply: None,
+                background: None,
+                response_streams: Vec::new(),
+                completed_cell_event: false,
+                ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashSet::new(),
+                unrefed_ops: std::collections::HashSet::new(),
+                adopted_ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: event_started,
+                background_since: None,
+                trace: None,
+                failure: None,
+                response_status: None,
+                tail_report: None,
+            };
+            restore_io_context(tc, previous_io_context);
+            drop(guard);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            // A V8 termination has a concrete stored cause. The dispatcher
+            // wrapper can only report that its call returned no value, so do
+            // not replace process.exit or actor-abort with that generic seam.
+            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let error = take_execution_termination(tc)
+                .or(cpu_error)
+                .unwrap_or(error);
+            // The handler ran synchronously before it threw, and a
+            // synchronous storage call both commits and reads, so the error
+            // carries the positions it reached like a rejection does.
+            let error = match gate_positions(scope, writes_before) {
+                Ok(positions) => fail_in_turn_error(error, positions),
+                Err(sample) => sample,
+            };
+            let background = end_event_context(tc)
+                .ok()
+                .flatten()
+                .map(|promise| v8::Global::new(tc, promise));
+            let failure = crate::telemetry::cap_error(format!("{error:#}"));
+            if matches!(&answer, Answer::WsMessage(_)) {
+                ws_capture_discard(&context);
+            }
+            let gated_reply = answer.fail_with_arm_gates(error, context.take_arm_gates());
+            let begun = if gated_reply.is_none() && background.is_none() {
+                Begun::Nothing
+            } else {
+                let undefined = v8::undefined(tc).into();
+                let promise = resolved_promise(tc, undefined)
+                    .expect("a finishing cell event can create a resolved promise");
+                Begun::Running(Box::new(InFlight {
+                    runtime_state,
+                    promise: v8::Global::new(tc, promise),
+                    context,
+                    scope: Some(scope.to_string()),
+                    writes_before,
+                    request_id,
+                    active_request_id: None,
+                    reply: None,
+                    gated_reply,
+                    background,
+                    response_streams: Vec::new(),
+                    completed_cell_event: false,
+                    ops: std::collections::HashSet::new(),
+                    io_context_ops: std::collections::HashSet::new(),
+                    unrefed_ops: std::collections::HashSet::new(),
+                    adopted_ops: std::collections::HashSet::new(),
+                    alarm: None,
+                    started: event_started,
+                    background_since: None,
+                    trace: None,
+                    failure: Some(failure),
+                    response_status: None,
+                    tail_report: None,
+                }))
+            };
+            restore_io_context(tc, previous_io_context);
+            drop(guard);
+            begun
+        }
+    }
+}
+
+/// Why an event of a facet's socket must not run, if it must not.
+///
+/// The check runs in the turn that would start the handler, so no abort or
+/// give-back can close the facet between the check and the dispatch. An
+/// event for a facet that is not open would otherwise reach `_instance`,
+/// which constructs a missing instance: the class would run under the
+/// facet's scope with no storage and outside its root's lifetime.
+///
+/// The check compares the opening, not the root epoch. A facet that its root
+/// reopened is a new actor that never accepted the socket, and a generation
+/// swap reopens a facet at the same epoch. The new isolate's owner counter
+/// starts again, so the facet's scope can repeat too.
+fn facet_socket_refusal(scope: &str, facet_opening: Option<u64>) -> Option<anyhow::Error> {
+    let opening = facet_opening?;
+    (storage::facet_opening(scope) != Some(opening))
+        .then(|| anyhow!("the Durable Object facet that holds this WebSocket is no longer running"))
+}
+
+/// Start a cell event's first turn.
+///
+/// The counterpart of `begin` for the events a cell receives. Where the
+/// blocking loop ran each of these to completion inside one call — and
+/// serviced other cells' events inside *that* — each is now an entry a tokio
+/// task drives, so two events of one cell interleave by suspending rather
+/// than by nesting.
+fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
+    match job {
+        CellJob::Fetch {
+            request_id,
+            scope,
+            name,
+            url,
+            method,
+            body,
+            headers,
+            reply,
+            order: _,
+            operator_ingress,
+        } => {
+            if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
+                let _ = reply.send(Err(error));
+                return Begun::Nothing;
+            }
+            let body_stream_id = body.stream_id();
+            start_cell_event(
+                tc,
+                &scope,
+                Answer::Fetch(reply),
+                request_id,
+                body_stream_id,
+                false,
+                |tc| {
+                    let f = event_hook(tc, |hooks| &hooks.dispatch_to)?;
+                    // A held body crosses as its bytes; a streamed body crosses as
+                    // its host stream id, so the handler reads it in parts instead
+                    // of the routing seam collecting it first. An absent body
+                    // crosses as null, so the revived request reports
+                    // `body === null` (#142).
+                    let (body_value, stream_id) = match body {
+                        RequestBody::Absent => (v8::null(tc).into(), v8::null(tc).into()),
+                        RequestBody::Bytes(bytes) => {
+                            // Refused bytes fail the event before the handler
+                            // is handed a request with no body in it.
+                            (bytes_value(tc, bytes.into())?, v8::null(tc).into())
+                        }
+                        RequestBody::Stream(id) => (
+                            v8::undefined(tc).into(),
+                            v8::Number::new(tc, id as f64).into(),
+                        ),
+                    };
+                    let arguments = [
+                        v8::String::new(tc, &scope).unwrap().into(),
+                        v8::String::new(tc, &url).unwrap().into(),
+                        v8::String::new(tc, &method).unwrap().into(),
+                        body_value,
+                        v8::String::new(tc, &serde_json::to_string(&headers)?)
+                            .unwrap()
+                            .into(),
+                        match request_id {
+                            Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
+                            None => v8::null(tc).into(),
+                        },
+                        stream_id,
+                        v8::Boolean::new(tc, operator_ingress).into(),
+                    ];
+                    let recv = v8::undefined(tc).into();
+                    f.call(tc, recv, &arguments)
+                        .ok_or_else(|| anyhow!("dispatchTo threw"))
+                },
+            )
+        }
+        CellJob::Rpc {
+            request_id,
+            scope,
+            name,
+            method,
+            args,
+            trusted,
+            reply,
+        } => {
+            if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
+                let _ = reply.send(Err(error));
+                return Begun::Nothing;
+            }
+            start_cell_event(
+                tc,
+                &scope,
+                Answer::CellRpc(reply),
+                request_id,
+                None,
+                false,
+                |tc| {
+                    let f = internal_function(tc, "__dispatchRpc")?;
+                    let arguments = [
+                        v8::String::new(tc, &scope).unwrap().into(),
+                        v8::String::new(tc, &method).unwrap().into(),
+                        rpc_data_value(tc, args)?,
+                        v8::Boolean::new(tc, trusted).into(),
+                    ];
+                    let recv = v8::undefined(tc).into();
+                    f.call(tc, recv, &arguments)
+                        .ok_or_else(|| anyhow!("dispatchRpc threw"))
+                },
+            )
+        }
+        CellJob::StubOp {
+            scope,
+            stub_id,
+            path,
+            args,
+            release,
+            reply,
+        } => {
+            // No actor-name registration: a stub op never creates the
+            // instance, and dispatch proved the minting residency still
+            // serves this scope before driving.
+            start_cell_event(
+                tc,
+                &scope,
+                Answer::CellRpc(reply),
+                None,
+                None,
+                false,
+                |tc| {
+                    let recv = v8::undefined(tc).into();
+                    if release {
+                        let f = internal_function(tc, "__disposeHostStub")?;
+                        // Caller-controlled strings, already bounded in
+                        // dispatch; a V8 allocation failure fails the drive,
+                        // never panics across the boundary.
+                        let scope = v8::String::new(tc, &scope)
+                            .ok_or_else(|| anyhow!("stub scope is not representable"))?;
+                        let stub_id = v8::String::new(tc, &stub_id)
+                            .ok_or_else(|| anyhow!("stub id is not representable"))?;
+                        let arguments = [scope.into(), stub_id.into()];
+                        return f
+                            .call(tc, recv, &arguments)
+                            .ok_or_else(|| anyhow!("disposeHostStub threw"));
+                    }
+                    let f = internal_function(tc, "__dispatchStubOp")?;
+                    let mut parts = Vec::with_capacity(path.len());
+                    for part in &path {
+                        let part = v8::String::new(tc, part)
+                            .ok_or_else(|| anyhow!("stub path is not representable"))?;
+                        parts.push(part.into());
+                    }
+                    let path = parts;
+                    // Caller-controlled strings, already bounded in
+                    // dispatch; a V8 allocation failure fails the drive,
+                    // never panics across the boundary.
+                    let scope = v8::String::new(tc, &scope)
+                        .ok_or_else(|| anyhow!("stub scope is not representable"))?;
+                    let stub_id = v8::String::new(tc, &stub_id)
+                        .ok_or_else(|| anyhow!("stub id is not representable"))?;
+                    let arguments = [
+                        scope.into(),
+                        stub_id.into(),
+                        v8::Array::new_with_elements(tc, &path).into(),
+                        match args {
+                            Some(args) => rpc_data_value(tc, args)?,
+                            None => v8::null(tc).into(),
+                        },
+                    ];
+                    f.call(tc, recv, &arguments)
+                        .ok_or_else(|| anyhow!("dispatchStubOp threw"))
+                },
+            )
+        }
+        CellJob::WsOpen {
+            scope,
+            ws_id,
+            facet_opening,
+            protocol,
+            reply,
+        } => {
+            // The dial fails rather than open a socket that no handler of
+            // the facet can receive. A facet that is gone is the runtime that
+            // dialed: typed so the shell answers the peer with 1012 instead of
+            // an abnormal end when its handshake finishes late (#370).
+            if facet_socket_refusal(&scope, facet_opening).is_some() {
+                let _ = reply.send(Err(anyhow::Error::new(crate::runtime::DialingRuntimeGone)));
+                return Begun::Nothing;
+            }
+            start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+                let f = internal_function(tc, "__wsOpen")?;
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::Number::new(tc, ws_id as f64).into(),
+                    v8::String::new(tc, &protocol).unwrap().into(),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("wsOpen threw"))
+            })
+        }
+        CellJob::WsMessage {
+            scope,
+            ws_id,
+            facet_opening,
+            data,
+            reply,
+            ..
+        } => {
+            if let Some(refusal) = facet_socket_refusal(&scope, facet_opening) {
+                let _ = reply.send(Err(refusal));
+                return Begun::Nothing;
+            }
+            start_cell_event(
+                tc,
+                &scope,
+                Answer::WsMessage(reply),
+                None,
+                None,
+                true,
+                |tc| {
+                    let (name, data) = match data {
+                        WsIn::Text(text) => {
+                            ("__wsMessage", v8::String::new(tc, &text).unwrap().into())
+                        }
+                        WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)?),
+                    };
+                    let f = internal_function(tc, name)?;
+                    let arguments = [
+                        v8::String::new(tc, &scope).unwrap().into(),
+                        v8::Number::new(tc, ws_id as f64).into(),
+                        data,
+                    ];
+                    let recv = v8::undefined(tc).into();
+                    f.call(tc, recv, &arguments)
+                        .ok_or_else(|| anyhow!("WebSocket message dispatch threw"))
+                },
+            )
+        }
+        CellJob::WsClosed {
+            scope,
+            ws_id,
+            facet_opening,
+            code,
+            reason,
+            was_clean,
+            reply,
+        } => {
+            // A facet that stopped is not told that its socket closed, as an
+            // aborted actor in workerd is not: the socket closed because the
+            // facet stopped, and no handler is left to run.
+            if facet_socket_refusal(&scope, facet_opening).is_some() {
+                let _ = reply.send(Ok(None));
+                return Begun::Nothing;
+            }
+            start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+                let f = internal_function(tc, "__wsClosed")?;
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::Number::new(tc, ws_id as f64).into(),
+                    v8::Number::new(tc, f64::from(code)).into(),
+                    v8::String::new(tc, &reason).unwrap().into(),
+                    v8::Boolean::new(tc, was_clean).into(),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("wsClosed threw"))
+            })
+        }
+        CellJob::Alarm {
+            request_id,
+            scope,
+            scheduled_ms,
+            claim,
+            reply,
+        } => begin_alarm(
+            tc,
+            &scope,
+            scheduled_ms,
+            claim,
+            request_id,
+            reply,
+            event_time,
+        ),
+    }
+}
+
+/// Start an alarm, claiming the due entry so nothing else fires it.
+///
+/// The claim is recorded on the entry rather than closed here, because the
+/// handler has not run yet: the outcome is known only when the event ends,
+/// which is now many turns away.
+fn begin_alarm(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    scheduled_ms: i64,
+    claim: AlarmDispatch,
+    request_id: Option<RequestId>,
+    reply: tokio::sync::oneshot::Sender<Result<(cello_logic::wake::AlarmSnapshot, Option<u64>)>>,
+    event_time: i64,
+) -> Begun {
+    if event_time < scheduled_ms {
+        let _ = reply.send(Err(anyhow!("alarm dispatched before its deadline")));
+        return Begun::Nothing;
+    }
+    let due_by = match claim {
+        AlarmDispatch::Due => event_time,
+    };
+    let Some((scheduled_at, retry)) = storage::due_alarm_entry(scope, due_by) else {
+        // Nothing is due: another dispatch already ran it, or the handler
+        // that armed it cleared it. Answer what stands now, with no delta —
+        // no handler ran, so there is nothing written to prove.
+        let _ = reply.send(Ok((observe_alarm(scope, storage::get_alarm(scope)), None)));
+        return Begun::Nothing;
+    };
+    storage::begin_alarm_handler(scope, scheduled_at);
+    fire_alarm_handler(
+        tc,
+        scope,
+        scheduled_at,
+        retry,
+        Some(AlarmClaim { now_ms: event_time }),
+        request_id,
+        reply,
+    )
+}
+
+/// Call `alarm()`, carrying whatever claim its outcome must close.
+fn fire_alarm_handler(
+    tc: &mut v8::PinScope,
+    scope: &str,
+    scheduled_at: i64,
+    retry: i64,
+    claim: Option<AlarmClaim>,
+    request_id: Option<RequestId>,
+    reply: tokio::sync::oneshot::Sender<Result<(cello_logic::wake::AlarmSnapshot, Option<u64>)>>,
+) -> Begun {
+    // Whether the previous alarm turn for this scope ended without settling
+    // its drive (a budget kill, a disconnect). Taken here so whatever
+    // triggered this dispatch — the retry redrive or a racing nudge — sees
+    // it, and the first dispatch to run consumes it. The stored retry
+    // counter cannot carry this: any nudge resets it to zero.
+    let redrive = storage::take_alarm_redrive(scope);
+    let begun = start_cell_event(
+        tc,
+        scope,
+        Answer::Alarm(reply),
+        request_id,
+        None,
+        false,
+        |tc| {
+            let f = internal_function(tc, "__fireAlarm")?;
+            let arguments = [
+                v8::String::new(tc, scope).unwrap().into(),
+                v8::Number::new(tc, scheduled_at as f64).into(),
+                v8::Number::new(tc, retry as f64).into(),
+                v8::Boolean::new(tc, redrive).into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            f.call(tc, recv, &arguments)
+                .ok_or_else(|| anyhow!("alarm threw"))
+        },
+    );
+    match begun {
+        Begun::Running(mut entry) => {
+            entry.alarm = claim;
+            Begun::Running(entry)
+        }
+        // The dispatcher never ran, so nothing can have changed the alarm.
+        // Give the claim back as a failure that does not count against the
+        // retry limit: the handler is not what failed.
+        begun => {
+            // No drive started, so whatever orphan the bit named is still
+            // orphaned: put it back for the dispatch that follows. The
+            // bump below keeps the retry counter truthful in the meantime.
+            if redrive {
+                storage::mark_alarm_redrive(scope);
+            }
+            if let Some(claim) = claim {
+                storage::finish_alarm_handler_with_retry_policy(scope, false, claim.now_ms, false);
+            }
+            begun
+        }
+    }
+}
+
+/// Resolve one completed op and run the microtasks that follow, with the
+/// owning request's context current.
+///
+/// The half of a turn that resumes a suspended request. It knows nothing
+/// about any other request: the caller has already established that this op
+/// is `entry`'s.
+fn deliver(
+    tc: &mut v8::PinScope,
+    entry: &mut InFlight,
+    op: u64,
+    res: Result<asyncrt::OpOut, String>,
+) {
+    entry.ops.remove(&op);
+    entry.io_context_ops.remove(&op);
+    entry.unrefed_ops.remove(&op);
+    entry.adopted_ops.remove(&op);
+    let guard = CurrentGuard::enter(entry.context.clone());
+    resolve_res(tc, op, res);
+    tc.perform_microtask_checkpoint();
+    drop(guard);
+}
+/// End a request whose client has hung up. The event keeps running (see
+/// `cancel`); this only observes the cancellation outside the isolate.
+fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight, request_signal: bool) {
+    if entry.reply.is_none() || !take_request_cancellation(entry.request_id) {
+        return;
+    }
+    let shutdown = take_shutdown_cancellation(entry.request_id);
+    cancel(tc, entry, shutdown, request_signal);
+}
+/// Publish abort marks for an entry's recorded child calls still in flight,
+/// without firing their guard channels. The mark reaches a callee entry's
+/// driver, which keeps running on the disconnect branch; the caller-side
+/// op futures keep awaiting their replies, so a plain disconnect still
+/// runs the whole subtree detached, as workerd does. Guard fires stay on
+/// the teardown paths (expiry, shutdown, purge), where the caller-side
+/// future must settle instead of awaiting a reply that will never arrive.
+pub(crate) fn publish_child_abort_marks(ids: Vec<RequestId>) {
+    let live = do_call_cancels().lock().unwrap();
+    for id in ids {
+        if live.contains_key(&id) {
+            abort_request(id);
+        }
+    }
+}
+
+/// Publish aborts for an entry's recorded child calls still in flight. The
+/// mark reaches the callee's driver directly; the guard-channel fire reaches
+/// the caller-side op future, which is the only end a direct fetch with no
+/// AbortSignal watches. Without the fire, an expiry publishes a mark nobody
+/// reads — the server entry has its own id, the op holds no receiver — and
+/// the adopting entry parks past its budget instead of retiring at it.
+/// Only still-registered calls publish — a completed call already disarmed
+/// its guard, so its stale id no-ops instead of aborting unrelated work.
+/// Idempotent with the guard-drop path for the same reason: whichever
+/// publishes first wins, and a second publish finds no waiter. The entry
+/// stays registered behind a dummy sender, so a later `__do_call_cancel`
+/// still finds it to publish the explicit mark, and the op's own guard
+/// drop still retires it.
+pub(crate) fn publish_child_aborts(ids: Vec<RequestId>) {
+    let mut live = do_call_cancels().lock().unwrap();
+    for id in ids {
+        if !live.contains_key(&id) {
+            continue;
+        }
+        abort_request(id);
+        if let Some((cancel, _)) = live.get_mut(&id) {
+            let sender = std::mem::replace(cancel, tokio::sync::oneshot::channel().0);
+            let _ = sender.send(());
+        }
+    }
+}
+
+/// End a request whose client has hung up.
+///
+/// Split from [`cancelled`] because a suspended request observes the
+/// cancellation *outside* the isolate — the flag is host state and costs no
+/// V8 — and only then enters to act on it.
+///
+/// Workerd keeps the event alive after the disconnect: the abort fires
+/// `request.signal` when the worker's compat enables it (upstream
+/// `enable_request_signal`, dates >= 2026-11-17) or the abort is an
+/// explicit caller abort rather than a disconnect, but every other await —
+/// timers, stub and service calls, D1 batches, subrequest fetches — still
+/// settles normally, the handler runs to its end, and the response is
+/// discarded. The entry keeps its operations and the driver keeps polling
+/// them, so nothing here fails the event, rejects, or abandons. The
+/// handler budget still bounds the run, exactly as workerd's own limits
+/// do.
+///
+/// Shutdown keeps its exact previous sequence: the entry fails, its
+/// background retires, and the entry abandons. Nothing rejects: nothing
+/// observes the process exit, so the old silent drop stands and no
+/// internal watchdog mistakes the quiet for a timeout.
+fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool, request_signal: bool) {
+    let guard = CurrentGuard::enter(entry.context.clone());
+    // The id that names this request to the JS side. A stateless handler is
+    // registered by the shell, and only once it suspends, so the shell holds
+    // the id; a cell's dispatcher registers the request itself, so the job's
+    // own id is the one to abort. Aborting the wrong one — or neither —
+    // leaves the target's `request.signal` unfired while the caller is told
+    // the client has gone. Gated on compat, as workerd gates the signal
+    // itself: older dates never see a disconnect abort. An explicit caller
+    // abort and a shutdown always fire: workerd delivers those on every
+    // date, and the old shutdown always fired too.
+    let id = entry.active_request_id.or(entry.request_id);
+    let explicit = id.is_some_and(take_explicit_abort);
+    // An explicit caller abort delivers the signal only when compat
+    // enables it: workerd tears the callee down either way,
+    // and with the flag off its signal never fires (not even here).
+    if request_signal || shutdown {
+        if let Some(id) = id {
+            let _ = abort_incoming_request(tc, id);
+        }
+    }
+    // Finishing is the shell's to undo only where the shell registered.
+    if let Some(id) = entry.active_request_id {
+        finish_incoming_request(tc, id);
+    }
+    // A first `waitUntil()` after the disconnect must still register: the
+    // harvest above popped the event frame, so without this the late list
+    // stays closed and both the `ctx` method and the imported function
+    // refuse post-disconnect background work workerd accepts and runs.
+    // Answered entries cannot use it (no handler code runs after settle),
+    // so arming it here is bounded to the still-running event.
+    entry.context.set_wait_until_active();
+    let background = end_event_context(tc).ok().flatten();
+    entry.background = background.map(|promise| v8::Global::new(tc, promise));
+    if shutdown {
+        finish_retired_input_gate_context(tc, &entry.context);
+    }
+    drop(guard);
+    if explicit {
+        // The caller aborted this call (AbortController, loader cancel):
+        // workerd tears the callee down instead of letting it run on, with
+        // the incoming signal only when compat enables it (fired above).
+        // Mark the recorded children explicit first, so the teardown
+        // cascades through the subtree instead of parking each child on
+        // the disconnect branch to run detached. The caller itself already
+        // holds its AbortError from its own select; nobody reads this reply.
+        for id in entry
+            .io_context()
+            .child_cancels()
+            .into_iter()
+            .chain(entry.io_context().adopted_child_cancels())
+        {
+            mark_explicit_abort(id);
+        }
+        entry.fail_cancelled(anyhow!("The caller aborted the request"));
+        entry.abandon();
+        return;
+    }
+    if !shutdown {
+        // The client is gone but the event is not: the waitUntil claim is
+        // harvested, and the driver keeps polling the entry's operations
+        // until the handler settles. The answer it produces is discarded —
+        // the reply receiver died with the connection — and no failure is
+        // recorded, as workerd records none. The in-flight child calls are
+        // told, marks only: a loopback server behind this entry observes
+        // its client's disconnect through its own signal (and keeps
+        // running, like this entry), while a detached upstream fetch the
+        // caller still awaits is untouched — its sender never fires here,
+        // so it resolves normally instead of settling the retiring entry.
+        publish_child_abort_marks(
+            entry
+                .io_context()
+                .child_cancels()
+                .into_iter()
+                .chain(entry.io_context().adopted_child_cancels())
+                .collect(),
+        );
+        return;
+    }
+    entry.fail_cancelled(anyhow!("The client has disconnected"));
+    // A lifecycle cancellation can be consumed either between turns or
+    // during an operation turn. Keep the background cleanup here so both
+    // paths retire the same work.
+    entry.retire_background_for_shutdown();
+    // The purge below publishes this entry's recorded child aborts with a
+    // plain abort, which would land the callees on the disconnect branch
+    // to keep running. Mark them for shutdown first, so every in-process
+    // child the parent still owns tears down as the shutdown requires.
+    for id in entry
+        .io_context()
+        .child_cancels()
+        .into_iter()
+        .chain(entry.io_context().adopted_child_cancels())
+    {
+        mark_shutdown_abort(id);
+    }
+    // The drive purges this entry's ops below, and the purge publishes
+    // the recorded child aborts (see `abort_ops`): the caller's futures
+    // stay polled until then, so their drop-guards would never fire and
+    // the child would run detached past the shutdown.
+    entry.abandon();
+}
+
+/// Answer a request whose handler promise has settled, and retire its
+/// `waitUntil` work once that settles too.
+fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    if entry.reply.is_some() {
+        let promise = v8::Local::new(tc, &entry.promise);
+        match promise.state() {
+            v8::PromiseState::Pending => {}
+            v8::PromiseState::Fulfilled => {
+                let guard = CurrentGuard::enter(entry.context.clone());
+                let value = promise.result(tc);
+                entry.answer_settled(tc, value);
+                if let Some(request_id) = entry.active_request_id {
+                    finish_incoming_request(tc, request_id);
+                }
+                drop(guard);
+            }
+            v8::PromiseState::Rejected => {
+                let guard = CurrentGuard::enter(entry.context.clone());
+                // A Durable Object handler's exception crosses to its caller
+                // as the error the handler threw (name and message), the way
+                // workerd propagates it. Any other failure keeps the host's
+                // descriptive text, which is what a client and the log show.
+                let failure = if entry.scope.is_some() {
+                    let handler = handler_rejection(tc, promise);
+                    anyhow::Error::new(handler)
+                } else {
+                    anyhow!("rejected: {}", reject_reason(tc, promise))
+                };
+                // The handler is what failed, so an alarm's failure here
+                // counts against its retry limit — unlike a budget overrun
+                // or a disconnect, which `fail` records as not counting.
+                entry.settle_alarm(false, true);
+                let _ = end_event_context(tc);
+                entry.context.seal_wait_until();
+                if let Some(request_id) = entry.active_request_id {
+                    finish_incoming_request(tc, request_id);
+                }
+                drop(guard);
+                entry.fail_in_turn(failure);
+            }
+        }
+    }
+    // Late registrations join the background claim once it settles. They
+    // also found it: a handler whose frame was harvested before it
+    // registered anything (a disconnect mid-handler) settles with no
+    // aggregate, and without this the late work it registered would never
+    // be tracked — the entry would retire and drop its operations. Adopting
+    // the late list as the background claim keeps the entry polling until
+    // the work lands, under the background budget like any other
+    // post-response work.
+    let background_settled = entry.background.as_ref().is_none_or(|background| {
+        !matches!(
+            v8::Local::new(tc, background).state(),
+            v8::PromiseState::Pending
+        )
+    });
+    if background_settled && (entry.background.is_some() || entry.context.has_late_wait_until()) {
+        let late = entry.context.take_late_wait_until();
+        entry.background =
+            wait_until_aggregate(tc, &late).map(|promise| v8::Global::new(tc, promise));
+        if !late.is_empty() && entry.background.is_none() {
+            entry.context.seal_wait_until();
+        }
+    }
+    // Response body pumps (upstream #275): take the ones the answer started —
+    // `read_response` registers them before this call — and retire each as it
+    // settles. Nothing in this loop is `waitUntil`, so the post-response
+    // budget never reaches them.
+    for promise in entry.context.take_response_streams() {
+        entry.response_streams.push(promise);
+    }
+    let mut stream = 0;
+    while stream < entry.response_streams.len() {
+        let pending = matches!(
+            v8::Local::new(tc, &entry.response_streams[stream]).state(),
+            v8::PromiseState::Pending
+        );
+        if pending {
+            stream += 1;
+        } else {
+            entry.response_streams.swap_remove(stream);
+        }
+    }
+    // Publish the count so a fetch body read issued from here on tells
+    // response work (client-bound) from background work (budget-bound).
+    entry
+        .context
+        .set_active_response_streams(entry.response_streams.len());
+}
+
+fn wait_until_aggregate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    promises: &[v8::Global<v8::Promise>],
+) -> Option<v8::Local<'s, v8::Promise>> {
+    if promises.is_empty() {
+        return None;
+    }
+    let values = promises
+        .iter()
+        .map(|promise| v8::Local::new(scope, promise).into())
+        .collect::<Vec<v8::Local<v8::Value>>>();
+    let array = v8::Array::new_with_elements(scope, &values);
+    all_settled(scope, array.into())?.try_cast().ok()
+}
+
+enum FetchTarget<'s> {
+    Default(v8::Local<'s, v8::Function>),
+    Entrypoint(crate::WorkerFetchEntrypoint),
+}
+
+/// Begin a stateless request: build it, call the Worker's `fetch`, and hand
+/// back the promise it returned.
+///
+/// The half of a request that runs *before* it can suspend. Split out from
+/// driving it to completion so a caller can start several and drive them
+/// together; the single-request path starts one and drives it immediately,
+/// which is what it always did.
+///
+/// The caller owns the `IoContext` and must have it current: `__beginEvent`
+/// runs here, and the frame it pushes belongs to this request.
+fn start_fetch<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    target: FetchTarget<'s>,
+    url: &str,
+    method: &str,
+    body: RequestBody,
+    headers: &[(String, String)],
+    request_id: Option<RequestId>,
+) -> Result<Started<'s>> {
+    let req = match request_id {
+        Some(_) => make_incoming_request(tc, url, method, body, headers),
+        None => make_request(tc, url, method, body, headers),
+    }?;
+    let recv = v8::undefined(tc).into();
+    let ret = match target {
+        FetchTarget::Entrypoint(entrypoint) => {
+            let dispatch = internal_function(tc, "__dispatchEntrypointFetch")?;
+            let name = v8::String::new(tc, &entrypoint.name).unwrap();
+            let props = bytes_value(tc, entrypoint.props)?;
+            // Settlement and synchronous-throw cleanup both close this host
+            // frame. The dispatcher supplies its own handler context, but
+            // omitting the outer frame would leave those paths unbalanced.
+            begin_event_context(tc)?;
+            dispatch.call(tc, recv, &[name.into(), req, props])
+        }
+        FetchTarget::Default(fetch) => {
+            let env = harness_env(tc)?;
+            let execution_ctx = begin_event_context(tc)?;
+            // Through the dispatch wrapper, not the handler directly: it
+            // establishes the invocation's stub context (received stubs
+            // die with the request) and ends it when the answer settles.
+            let dispatch = event_hook(tc, |hooks| &hooks.dispatch_default_fetch)?;
+            dispatch.call(tc, recv, &[fetch.into(), req, env, execution_ctx])
+        }
+    };
+    let Some(ret) = ret else {
+        // The handler threw synchronously. Termination carries its own error;
+        // otherwise the pending exception is on the caller's TryCatch, which
+        // is the only scope that can read it, so it formats the message.
+        let error = take_execution_termination(tc);
+        let _ = end_event_context(tc);
+        return match error {
+            Some(error) => Err(error),
+            None => Ok(Started::Threw),
+        };
+    };
+    // A handler that suspends must be reachable by an abort: register it as an
+    // incoming request so a client disconnect can cancel it. One that already
+    // settled cannot be cancelled, so its registration is cleared instead.
+    let active_request_id = match request_id {
+        Some(request_id)
+            if ret
+                .try_cast::<v8::Promise>()
+                .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
+        {
+            if let Err(error) = register_incoming_request(tc, request_id, req) {
+                clear_request_cancellation(request_id);
+                let _ = end_event_context(tc);
+                return Err(error);
+            }
+            Some(request_id)
+        }
+        Some(request_id) => {
+            clear_request_cancellation(request_id);
+            None
+        }
+        None => None,
+    };
+    Ok(Started::Running(ret, active_request_id))
+}
+
+/// What `start_fetch` produced: a running handler, or a synchronous throw
+/// whose exception only the caller's `TryCatch` can read.
+enum Started<'s> {
+    Running(v8::Local<'s, v8::Value>, Option<RequestId>),
+    Threw,
+}
+
+/// V8 asks this before it compiles a wasm module from JavaScript —
+/// `new WebAssembly.Module(bytes)`, `WebAssembly.compile`, and
+/// `WebAssembly.instantiate(bytes)`. workerd answers no: a Worker has no wasm
+/// compiler. The embedder compile that serves a deployed or Worker Loader
+/// `.wasm` module (`v8::WasmModuleObject::compile`) never asks, so a
+/// pre-compiled module still instantiates. This is
+/// `v8::AllowWasmCodeGenerationCallback`.
+unsafe extern "C" fn deny_wasm_code_generation(
+    _context: v8::Local<v8::Context>,
+    _source: v8::Local<v8::String>,
+) -> bool {
+    false
+}
+
+fn settle_isolate_heap(isolate: &mut v8::Isolate) {
+    isolate.low_memory_notification();
+}
+
+impl Worker {
+    pub fn load_config(config: Arc<WorkerConfig>) -> Result<Worker> {
+        // workerd's new module registry runs processModuleName, which rejects
+        // reserved protocols before any module is registered. The legacy
+        // registry accepts names such as data:helper.js with an explicit kind;
+        // the Worker Loader extension check still applies there.
+        if config.compat.new_module_registry_enabled() {
+            for name in std::iter::once(config.main_module_name.as_str())
+                .chain(config.modules.iter().map(|(name, _)| name.as_str()))
+            {
+                if let Err(error) = modules::validate_bundle_module_name(name) {
+                    return Err(anyhow!("{error}"));
+                }
+            }
+        }
+        let script_name = config.script_name.as_str();
+        let do_classes = config.do_classes.as_slice();
+        let node = config.node.as_str();
+        let compat = config.compat;
+        let heap_limit = v8_heap_limit_bytes();
+        // Before the isolate exists, because V8 takes the allocator with its
+        // creation: every `new ArrayBuffer(n)` in the guest draws on this
+        // budget from the first line of the module.
+        let backing_stores = array_buffer_budget::BackingStoreBudget::new(
+            array_buffer_budget::external_limit_bytes(heap_limit),
+        );
+        let snapshot = bootstrap_snapshot(compat)?;
+        let mut params = v8::CreateParams::default()
+            .heap_limits(0, heap_limit)
+            .array_buffer_allocator(array_buffer_budget::allocator(&backing_stores).make_shared());
+        if let Some(blob) = snapshot {
+            params = params
+                .external_references(std::borrow::Cow::Borrowed(op_external_references()))
+                .snapshot_blob(v8::StartupData::from(blob));
+        }
+        let mut isolate = v8::Isolate::new(params);
+        // A Worker isolate has no wasm compiler: the callback answers false,
+        // so a JS-initiated compile throws `CompileError: Wasm code
+        // generation disallowed by embedder`, as on workerd. Deployed and
+        // Worker Loader modules compile through the embedder API instead.
+        isolate.set_allow_wasm_code_generation_callback(deny_wasm_code_generation);
+        // Dynamic `import()` of builtin specifiers; per-import()-call only.
+        isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
+        // Populates import.meta for the new module registry; the legacy
+        // registry leaves it empty, as V8 does without a callback.
+        isolate.set_host_initialize_import_meta_object_callback(initialize_import_meta);
+        let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
+        let heap_limit_state = Arc::new(HeapLimitState {
+            excessively_exceeded: AtomicBool::new(false),
+            external: backing_stores,
+            limit: original_heap_limit,
+            last_gc_nudge: Mutex::new(None),
+        });
+        let runtime_state = Arc::new(ActorRuntimeState {
+            promises: std::sync::Mutex::new(PromiseMap::new()),
+            egress: config.egress.clone(),
+            resource_limits: config.resource_limits,
+            tail_reporting: config.tail_reporting,
+            script_name: script_name.to_string(),
+            cache_scope: config.cache_scope.clone(),
+            ..Default::default()
+        });
+        let loader_owner = LoaderOwner::fresh(script_name, config.generation);
+        let heap_limit_state_ptr =
+            Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
+        isolate.set_slot(heap_limit_state);
+        isolate.set_slot(runtime_state.clone());
+        isolate.set_slot(Arc::new(ModuleRegistry::new(compat)));
+        isolate.set_slot(loader_owner.clone());
+        isolate.set_slot(crate::generation::GenerationTag(config.generation));
+        // Retains the config so `/bundle` can project it later. Nothing is
+        // walked or copied here: a worker that never reads its own bundle pays
+        // only this `Arc` clone.
+        isolate.set_slot(Arc::new(BundleFs {
+            config: config.clone(),
+        }));
+        isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
+        let startup_cpu_ms = config
+            .resource_limits
+            .and_then(|limits| limits.cpu_ms)
+            .unwrap_or(DEFAULT_CPU_LIMIT_MS);
+        let isolate_handle = isolate.thread_safe_handle();
+        let (context, fetch) = {
+            v8::scope!(let hs, &mut isolate);
+            let context = v8::Context::new(hs, Default::default());
+            // workerd's isolate has no string code generation, so `eval`,
+            // `new Function` and `Function(...)` throw `EvalError: Code
+            // generation from strings disallowed for this context`. Only the
+            // guest's JS is affected: Cello compiles its prelude, harness and
+            // module graph through the V8 embedder API, which this does not
+            // gate.
+            context.set_allow_generation_from_strings(false);
+            let cs = &mut v8::ContextScope::new(hs, context);
+            let tc = std::pin::pin!(v8::TryCatch::new(cs));
+            let scope = &mut tc.init();
+            // Module compilation and top-level evaluation run before any
+            // request turn exists, so arm the same CPU watchdog here. A
+            // top-level spin must terminate by its CPU budget instead of
+            // wedging the worker pool's maintenance lock forever.
+            let _startup_watchdog =
+                CpuWatchdog::start_startup(startup_cpu_ms, isolate_handle, runtime_state.clone());
+
+            if snapshot.is_some() {
+                let internals: v8::Local<v8::Object> = scope
+                    .get_context_data_from_snapshot_once::<v8::Object>(0)
+                    .map_err(|error| anyhow!("snapshot internals: {error:?}"))?;
+                actor_runtime_state(scope)
+                    .internals
+                    .set(v8::Global::new(scope, internals))
+                    .unwrap_or_else(|_| panic!("internals were already installed"));
+                // Snapshots are deduplicated by the 4 compat flags that affect
+                // bootstrap evaluation, so stamp the isolate's exact full
+                // compatibility flag surfaces onto the restored context.
+                inject_compatibility_flags(scope, compat)?;
+                inject_storage_compatibility_with(scope, internals, compat)?;
+                install_performance_observer_property(scope)?;
+                install_event_hooks(scope)?;
+                install_lazy_globals(scope, compat)?;
+            } else {
+                let arguments = install_ops(scope);
+                // A global, so it must exist before the prelude, harness and
+                // module evaluate: crypto.js reads webcrypto_modern_algorithms,
+                // finalize.js reads temporal, harness.js reads
+                // nodejs_process_version_24 / nodejs_compat_v2, and bundles
+                // read Cloudflare.compatibilityFlags at module scope.
+                inject_compatibility_flags(scope, compat)?;
+                install_prelude(scope, &arguments)?; // Web Platform APIs
+                install_harness(scope, &arguments)?; // DO object model + minimal Response
+                install_lazy_globals(scope, compat)?;
+                inject_storage_compatibility(scope, compat)?;
+            }
+            // Worker vars reach `process.env` before the module evaluates,
+            // so module-scope reads agree with the handler's `env`. A loaded
+            // worker's strings travel in its loader env instead of `vars`,
+            // and need the same pre-evaluation copy.
+            populate_process_env(scope, &config)?;
+            populate_loader_process_env(scope, &config)?;
+
+            let module = match compile_bundle_module(scope, &config.main_module_name, &config.src) {
+                Some(m) => m,
+                None => return Err(anyhow!("compile: {}", exc!(scope))),
+            };
+            register_stubs(scope, &config); // cloudflare:*/node:* + text modules
+            if let Err(error) = register_wasm_modules(scope, &config.modules, compat) {
+                return Err(anyhow!(error));
+            }
+            register_loader_modules(scope, &config, module);
+            module
+                .instantiate_module(scope, resolve_external)
+                .ok_or_else(|| anyhow!("instantiate: {}", exc!(scope)))?;
+            let ev = match module.evaluate(scope) {
+                Some(value) => value,
+                None => {
+                    if let Some(error) = take_execution_termination(scope) {
+                        return Err(error);
+                    }
+                    return Err(anyhow!("evaluate: {}", exc!(scope)));
+                }
+            };
+            if let Some(error) = take_execution_termination(scope) {
+                return Err(error);
+            }
+            if let Ok(p) = ev.try_cast::<v8::Promise>() {
+                if p.state() == v8::PromiseState::Rejected {
+                    let r = p.result(scope);
+                    let stk = r
+                        .to_object(scope)
+                        .and_then(|o| {
+                            let k = v8::String::new(scope, "stack")?;
+                            o.get(scope, k.into())
+                        })
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    return Err(anyhow!(
+                        "top-level rejected: {}\n{}",
+                        r.to_rust_string_lossy(scope),
+                        stk
+                    ));
+                }
+            }
+
+            let ns = module
+                .get_module_namespace()
+                .to_object(scope)
+                .ok_or_else(|| anyhow!("ns"))?;
+            // workerd reads every export of the main module as a handler or
+            // a class, so a primitive export fails the Worker's start.
+            let names = ns
+                .get_own_property_names(scope, Default::default())
+                .ok_or_else(|| anyhow!("ns names"))?;
+            for index in 0..names.length() {
+                let name = names.get_index(scope, index).unwrap();
+                let value = ns.get(scope, name).unwrap();
+                if !value.is_object() {
+                    return Err(anyhow!(
+                        "Uncaught TypeError: Incorrect type for map entry '{}': the \
+                         provided value is not of type 'function or ExportedHandler'.",
+                        name.to_rust_string_lossy(scope)
+                    ));
+                }
+            }
+
+            // register each exported DO class into the harness registry
+            for cn in do_classes {
+                // The D1 class is the runtime's own and is never a worker
+                // export. It is in `do_classes` so that it gets a namespace
+                // key; reading it off the module namespace would find
+                // `undefined` and overwrite the harness's registration.
+                if crate::deploy::is_reserved_class(cn) {
+                    continue;
+                }
+                let key = v8::String::new(scope, cn).unwrap();
+                let cls = ns
+                    .get(scope, key.into())
+                    .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
+                register_class(scope, cn, cls)?;
+            }
+            inject_namespace_keys(scope, script_name, do_classes, &config.bindings)?;
+            inject_crons(scope, &config.crons)?;
+            inject_workflows(scope, script_name, &config.workflow_bindings)?;
+            inject_reserved_classes(scope, script_name, !config.workflow_bindings.is_empty())?;
+            inject_containers(scope, &config.containers)?;
+            inject_kv_limits(scope)?;
+            inject_queue_config(scope, &config)?;
+            populate_cf_exports(scope, ns, do_classes)?;
+            register_entrypoints(scope, ns)?;
+            validate_workflow_classes(scope, ns, &config.workflow_bindings)?;
+            // build env from bindings and stash it in the harness
+            build_env(scope, &config)?;
+            // tell the harness which cells are local (route the rest cross-node)
+            inject_routing(scope, node)?;
+
+            // entry fetch. A loaded Worker often exists for its Durable
+            // Object class alone, and workerd loads such a module without a
+            // default export, so one reads as an empty object here. A
+            // deployment's own script keeps the refusal: a bundle that lost
+            // its handler must fail adoption, so the serving generation stays
+            // up instead of answering 500 to every request.
+            let loaded = config.origin == WorkerOrigin::Dynamic;
+            let dk = v8::String::new(scope, "default").unwrap();
+            let default_value = ns
+                .get(scope, dk.into())
+                .ok_or_else(|| anyhow!("no default export"))?;
+            let default = if default_value.is_object() {
+                default_value.to_object(scope).expect("an object")
+            } else if loaded && default_value.is_undefined() {
+                v8::Object::new(scope)
+            } else {
+                return Err(anyhow!("default not object"));
+            };
+            let fk = v8::String::new(scope, "fetch").unwrap();
+            let fetch_value = default
+                .get(scope, fk.into())
+                .ok_or_else(|| anyhow!("no fetch"))?;
+            let default_is_entrypoint =
+                default.is_function() && cell_registry_has(scope, "entrypoints", "default")?;
+            let class_fetch = default_is_entrypoint
+                && default
+                    .get(scope, v8::String::new(scope, "prototype").unwrap().into())
+                    .and_then(|prototype| prototype.to_object(scope))
+                    .and_then(|prototype| prototype.get(scope, fk.into()))
+                    .is_some_and(|handler| handler.is_function());
+            let qk = v8::String::new(scope, "queue").unwrap();
+            let own_queue = default
+                .get(scope, qk.into())
+                .is_some_and(|handler| handler.is_function());
+            let class_queue = default_is_entrypoint
+                && default
+                    .get(scope, v8::String::new(scope, "prototype").unwrap().into())
+                    .and_then(|prototype| prototype.to_object(scope))
+                    .and_then(|prototype| prototype.get(scope, qk.into()))
+                    .is_some_and(|handler| handler.is_function());
+            let has_queue_handler = own_queue || class_queue;
+            anyhow::ensure!(
+                !config.declares_queue_consumer || has_queue_handler,
+                "queue consumer has no queue handler"
+            );
+            let f: v8::Local<v8::Function> = if fetch_value.is_function() {
+                fetch_value.try_into().expect("function casts to Function")
+            } else if default_is_entrypoint && class_fetch {
+                // A class-based default entrypoint (extends WorkerEntrypoint)
+                // keeps fetch on the prototype, so route through the
+                // harness's invocation instance like a named entrypoint. Only a
+                // registered entrypoint dispatches that way — any other
+                // callable would load fine and then 500 on every request.
+                compile_fn(
+                    scope,
+                    "(req) => __cello.__dispatchEntrypointFetch('default', req)",
+                )?
+            } else if default.is_function() && cell_registry_has(scope, "doExports", "default")? {
+                return Err(anyhow!(
+                    "the default export is a Durable Object class; export a fetch \
+                     handler or a WorkerEntrypoint class as the default"
+                ));
+            } else if config.declares_queue_consumer {
+                // A push-consumer Worker needs no HTTP handler. Keep the
+                // stateless pool's fetch slot total, but fail closed if this
+                // deployment becomes the fleet's HTTP entry point. Test the
+                // prototype above before the entrypoint fallback below: a
+                // queue-only class is still a registered entrypoint, but
+                // routing fetch through it throws instead of returning 404.
+                compile_fn(scope, "() => new Response('Not found', { status: 404 })")?
+            } else if default_is_entrypoint {
+                // Preserve an RPC-only default entrypoint. Its HTTP path
+                // reports the harness's specific missing-fetch error, while
+                // its named methods remain callable through RPC.
+                compile_fn(
+                    scope,
+                    "(req) => __cello.__dispatchEntrypointFetch('default', req)",
+                )?
+            } else if loaded {
+                compile_fn(scope, NO_FETCH_HANDLER)?
+            } else {
+                return Err(anyhow!("fetch not fn"));
+            };
+
+            // Lets a self-targeted service binding invoke the handler in
+            // this isolate instead of crossing to a pool thread.
+            {
+                if let Ok(cell) = cell_state(scope) {
+                    let key = v8::String::new(scope, "selfFetch").unwrap();
+                    cell.set(scope, key.into(), f.into());
+                    // Optional scheduled handler, reached by a self-targeted
+                    // service binding's scheduled().
+                    let sk = v8::String::new(scope, "scheduled").unwrap();
+                    let key_ = v8::String::new(scope, "selfScheduled").unwrap();
+                    let own = default
+                        .get(scope, sk.into())
+                        .filter(|handler| handler.is_function());
+                    if let Some(handler) = own {
+                        cell.set(scope, key_.into(), handler);
+                    } else if default_is_entrypoint {
+                        // A class-based default entrypoint keeps scheduled on
+                        // the prototype; dispatch through an invocation instance
+                        // like fetch above.
+                        let pk = v8::String::new(scope, "prototype").unwrap();
+                        let proto_scheduled = default
+                            .get(scope, pk.into())
+                            .and_then(|proto| proto.to_object(scope))
+                            .and_then(|proto| proto.get(scope, sk.into()));
+                        if proto_scheduled.is_some_and(|handler| handler.is_function()) {
+                            let shim = compile_fn(
+                                scope,
+                                "(ctrl) => __cello.__dispatchEntrypointScheduled('default', ctrl)",
+                            )?;
+                            cell.set(scope, key_.into(), shim.into());
+                        }
+                    }
+                }
+            }
+            (v8::Global::new(scope, context), v8::Global::new(scope, f))
+        };
+        // Module evaluation and harness installation allocate temporary V8
+        // objects. No request can reuse them after these scopes close, and a
+        // new cell isolate can otherwise retain their pages indefinitely.
+        // Observe only post-setup collection, so bootstrap GC cannot make
+        // a missing settlement notification pass the regression.
+        settle_isolate_heap(&mut isolate);
+        Ok(Worker {
+            inner: Some(WorkerIsolate {
+                // Every setup scope above has closed, so nothing is entered
+                // on top of this isolate and it can be handed over.
+                // SAFETY: `into_shared` requires every piece of embedder
+                // state hanging off this isolate to be `Send`, because it
+                // migrates between threads and is dropped on whichever one
+                // holds the lock last. This isolate carries exactly:
+                //
+                // - four slots, whose types the assertion below pins as
+                //   `Send + Sync`;
+                // - `near_heap_limit`, a bare fn pointer whose only captured
+                //   state is a raw pointer into the `HeapLimitState` above;
+                // - `host_import_module_dynamically`, a bare fn pointer that
+                //   captures nothing;
+                // - the budget's Rust `ArrayBuffer` allocator
+                //   (`array_buffer_budget::allocator`), whose only state is an
+                //   `Arc<BackingStoreBudget>` of atomics, so `Send + Sync`.
+                //
+                // Nothing else is attached, and the assertion fails the build
+                // if a slot type ever stops being thread-safe.
+                //
+                // 152.1.0 made this fallible. None of the four refusals can
+                // hold here — this isolate is entered, is not a snapshot
+                // creator, has no C++ heap, and has taken no weak handles —
+                // so a refusal is a bug in the setup above, not a condition
+                // to recover from. It panics with the reason named.
+                isolate: unsafe { isolate.try_into_shared() }
+                    .unwrap_or_else(|error| panic!("cell isolate cannot be shared: {error}")),
+                runtime_state,
+                realm: Realm { context, fetch },
+                original_heap_limit,
+                compat,
+                loader_owner,
+                cells: storage::Cells::default(),
+                last_release_gc: None,
+            }),
+        })
+    }
+
+    /// Restore an idFromName() actor's human-readable identity before its
+    /// constructor runs. The host calls this on activation and before a named
+    /// request is dispatched.
+    /// Take a cell into this isolate or give it back.
+    ///
+    /// Taking it opens the cell's SQLite -- which the isolate owns, not the
+    /// caller -- and restores the persisted id name. Giving it back releases
+    /// what the isolate holds for the residency and closes the database, so
+    /// state cannot span two epochs.
+    ///
+    /// Dispatch does not depend on this: every cell call goes out through the
+    /// host whichever isolate hosts the target.
+    pub fn own_cell(
+        &mut self,
+        cell: &str,
+        storage: Option<CellStorage<'_>>,
+    ) -> Result<cello_logic::wake::AlarmSnapshot> {
+        let releasing = storage.is_none();
+        let compat = self.inner.as_ref().expect("live worker isolate").compat;
+        let alarm = {
+            let (mut locker, _cells) = self.lock();
+            v8::scope!(let hs, &mut *locker);
+            let realm = self.realm(hs);
+            let context = realm.context;
+            let cs = &mut v8::ContextScope::new(hs, context);
+            let tc = std::pin::pin!(v8::TryCatch::new(cs));
+            let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
+            // The source identity belongs to this installed SQLite turn. Reading
+            // it from the pool after this guard drops reaches no cell connection.
+            observe_alarm(cell, alarm)
+        };
+        if releasing {
+            // Releasing a cell drops its JS instance from `__cell.instances`,
+            // but V8 may retain its pages indefinitely in a shared isolate that
+            // still houses other cells. Rate-limit notifications so batch
+            // evictions reclaim memory without stalling every single drop.
+            const RELEASE_GC_COOLDOWN: Duration = Duration::from_secs(2);
+            let should_gc = self
+                .inner
+                .as_ref()
+                .and_then(|inner| inner.last_release_gc)
+                .is_none_or(|last| last.elapsed() >= RELEASE_GC_COOLDOWN);
+            if should_gc {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.last_release_gc = Some(Instant::now());
+                }
+                let (mut locker, _cells) = self.lock();
+                if crate::ownership_store::node_is_shedding() {
+                    locker.low_memory_notification();
+                } else {
+                    locker.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+                }
+            }
+        }
+        Ok(alarm)
+    }
+
+    /// Collect objects left by cell adoption after an isolate becomes full.
+    /// The pool calls this when completed adoptions reach the resident limit,
+    /// because collecting after every adoption slows activation.
+    pub(crate) fn settle_heap(&mut self) {
+        let (mut locker, _cells) = self.lock();
+        settle_isolate_heap(&mut locker);
+    }
+
+    fn own_embedded_cell(
+        &mut self,
+        cell: &str,
+        parent: &storage::StorageIdentity,
+        name: &str,
+        id_sc: Vec<u8>,
+        props_sc: Vec<u8>,
+        file: std::path::PathBuf,
+    ) -> Result<u64> {
+        let compat = self.inner.as_ref().expect("live worker isolate").compat;
+        let (mut locker, _cells) = self.lock();
+        if let Some(opening) = storage::facet_opening(cell) {
+            // The facet is already open, but this call carries a newer sample
+            // of the root cell. Take it: the egress of this call must wait for
+            // what the root cell had committed when the call left it.
+            storage::refresh_embedded_root(cell, parent);
+            return Ok(opening);
+        }
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let path = file;
+        adopt_embedded_cell(
+            tc,
+            cell,
+            parent,
+            name,
+            EmbeddedStartup {
+                id_sc,
+                props_sc,
+                path,
+            },
+            compat,
+        )?;
+        storage::facet_opening(cell).context("the facet opened without an embedded backing")
+    }
+
+    /// Close the facet `cell` at `facet_path` of `root`, and every facet
+    /// below it that this isolate runs, deepest first. Answers each scope it
+    /// closed, including those whose close failed.
+    ///
+    /// workerd aborts a facet's children with it. A child left open keeps
+    /// its stream and its sockets, and the root can reopen the parent and
+    /// start a second instance of the same child stream.
+    fn close_facet_tree(
+        &mut self,
+        cell: &str,
+        root: &str,
+        facet_path: &[String],
+    ) -> (Vec<String>, Result<()>) {
+        let compat = self.inner.as_ref().expect("live worker isolate").compat;
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let mut closed = storage::embedded_facets_below(root, facet_path);
+        closed.push(cell.to_string());
+        let mut outcome = Ok(());
+        for scope in &closed {
+            if let Err(error) = adopt_cell(tc, scope, None, compat) {
+                outcome = outcome.and(Err(error));
+            }
+        }
+        (closed, outcome)
+    }
+
+    /// Drain the alarm moves the last turn committed in this isolate.
+    ///
+    /// An alarm move is a turn output, exactly like the ops a turn starts:
+    /// the drive that ran the turn reports it to the host, so a handler
+    /// that arms an alarm and then awaits it is schedulable immediately,
+    /// not when the request ends. A separate call rather than part of the
+    /// turn methods' return because stateless turns cannot move an alarm
+    /// and never pay for it.
+    /// Bind the revision under the isolate lock too. A later reporter callback
+    /// can run after another turn arms the cell; sampling there would combine
+    /// the old value with the new arm's authority to change its wake entry.
+    pub fn take_alarm_moves(&mut self) -> Vec<(String, cello_logic::wake::AlarmSnapshot)> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (_locker, _cells) = inner.lock();
+        storage::take_alarm_moves()
+    }
+
+    pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        register_actor_name(&mut tc.init(), scope, Some(name))
+    }
+
+    /// Start a cell event's first turn.
+    ///
+    /// The cell counterpart of `turn_begin`: it hands back what is now in
+    /// flight for `runtime::drive_cell` to pump.
+    pub fn turn_begin_cell(
+        &mut self,
+        job: CellJob,
+        trace: Option<crate::telemetry::TraceContext>,
+    ) -> (Option<InFlight>, Vec<Op>) {
+        let Some(inner) = self.inner.as_mut() else {
+            return (None, Vec::new());
+        };
+        let (mut locker, _cells) = inner.lock();
+        inner.recover_heap(&mut locker);
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        let event_time = advance_io_time(tc);
+        let previous = install_trace(tc, trace.as_ref());
+        let cpu_watchdog = inner.cpu_watchdog(
+            inner.initial_cpu_budget(),
+            inner
+                .runtime_state
+                .resource_limits
+                .and_then(|limits| limits.cpu_ms),
+        );
+        let begun = begin_cell(tc, job, event_time);
+        let out = match begun {
+            Begun::Running(mut entry) => {
+                entry.trace = trace;
+                let previous_io_context = install_io_context(tc, &entry.context);
+                let ops = finish_turn(tc, &mut entry, false);
+                restore_io_context(tc, previous_io_context);
+                (Some(*entry), ops)
+            }
+            Begun::Threw(failure) => {
+                let BegunFailure {
+                    answer, cpu_error, ..
+                } = *failure;
+                answer.fail(
+                    take_execution_termination(tc)
+                        .or_else(|| cpu_error.map(anyhow::Error::msg))
+                        .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
+                );
+                (None, Vec::new())
+            }
+            Begun::Nothing => (None, Vec::new()),
+        };
+        drop(cpu_watchdog);
+        restore_trace(tc, previous);
+        out
+    }
+
+    /// Fail an event whose cell aborted while it was suspended: answer with
+    /// the abort's value and retire it, without running any more of its
+    /// JavaScript. The continuation that would have observed the failure is
+    /// already discarded with the terminated isolate, so the host answers
+    /// for it. Mirrors the failure arms of `finish_turn`: fail in turn for
+    /// the durability positions, drop the background, and abandon the ops.
+    pub fn turn_fail_aborted(&mut self, entry: &mut InFlight, error: anyhow::Error) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        entry.context.begin_cpu_turn();
+        entry.fail_in_turn(error);
+        entry.background = None;
+        entry.abandon();
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+        Vec::new()
+    }
+    /// Enter the isolate solely to see whether another event settled this
+    /// one's promise.
+    ///
+    /// A promise resolved by a different entry has no waker pointing here,
+    /// so the driving task cannot be told and has to look. That is why this
+    /// is a poll and not an event, and it is the same reason the blocking
+    /// loop woke every 10 ms.
+    pub fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        entry.context.begin_cpu_turn();
+        let ops = finish_turn(tc, entry, true);
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+        ops
+    }
+
+    /// Reject each pending `WorkerEntrypoint` call that has no native work.
+    /// The rejection runs inside the owning request, so the enclosing handler
+    /// can catch it and continue exactly as it can in Workerd.
+    pub(crate) fn turn_cancel_pending_events(&mut self, entry: &mut InFlight) -> Vec<Op> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Vec::new();
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        entry.context.begin_cpu_turn();
+        let cpu_watchdog = inner.cpu_watchdog(
+            entry.context.remaining_cpu_budget(),
+            entry.context.cpu_limit_ms(),
+        );
+        let ids = entry.context.take_pending_events();
+        let called = (|| {
+            let function = internal_function(tc, "__cancelPendingEvents").ok()?;
+            let values = ids
+                .iter()
+                .map(|id| v8::Number::new(tc, *id as f64).into())
+                .collect::<Vec<v8::Local<v8::Value>>>();
+            let values = v8::Array::new_with_elements(tc, &values);
+            let receiver = v8::undefined(tc).into();
+            function.call(tc, receiver, &[values.into()])
+        })();
+        if called.is_none() {
+            entry.fail_in_turn(anyhow!("pending-event cancellation threw"));
+        }
+        let ops = finish_turn(tc, entry, false);
+        drop(cpu_watchdog);
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+        ops
+    }
+
+    /// Enter the isolate solely to record how a claimed alarm ended.
+    ///
+    /// Reached only when the event ended without running JS again — a budget
+    /// overrun, or a handler waiting on nothing — or threw before it could
+    /// suspend. The bookkeeping is storage the isolate owns, so it cannot be
+    /// done from the driving task.
+    ///
+    /// Answers the position the event's commits reached, sampled after the
+    /// retry record is written: that record and whatever the handler wrote
+    /// before it failed are unproven, and the error that already left carried
+    /// at most the handler's part, so `fire_alarm` gates on this instead.
+    pub fn turn_finish_alarm(&mut self, entry: &mut InFlight) -> Result<Option<u64>> {
+        debug_assert!(
+            self.inner.is_some(),
+            "the final alarm turn runs on a live worker"
+        );
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(None);
+        };
+        let (_locker, _cells) = inner.lock();
+        // The turn ended without running JavaScript again — a budget
+        // overrun, a handler waiting on nothing — so the harness drive it
+        // may have started is orphaned: its promise never settles. Record
+        // that for the next dispatch, which reads-and-clears it on the way
+        // in. Settling here already re-armed the retry, but a racing nudge
+        // resets that counter, so the bit (not the counter) is what lets
+        // the next dispatch tell this orphan from a live drive
+        // (denoland/celld#299).
+        if let Some(scope) = entry.scope.clone() {
+            storage::mark_alarm_redrive(&scope);
+        }
+        entry.settle_alarm(false, false);
+        entry.write_delta()
+    }
+}
+
+// ---- native ops exposed to JS ----
+
+/// One host op per entry. The macro names the table and the installer
+/// together, so the parameter list every internal script is compiled with
+/// and the functions it is called with come from one source and cannot
+/// drift apart.
+///
+/// The ops are runtime internals and never globals: `for (const k in
+/// globalThis) new globalThis[k]()` once reached `__actor_abort` and killed
+/// the actor, and a loaded worker once reached `__do_call` around its
+/// `globalOutbound: null` (denoland/celld#192).
+macro_rules! ops {
+    ($names:ident, $install:ident, $($name:literal => $op:path),* $(,)?) => {
+        const $names: &[&str] = &[$($name),*];
+        fn op_callbacks() -> &'static [v8::FunctionCallback] {
+            static CALLBACKS: OnceLock<Vec<v8::FunctionCallback>> = OnceLock::new();
+            CALLBACKS.get_or_init(|| {
+                let mut callbacks: Vec<v8::FunctionCallback> = Vec::new();
+                $({
+                    // Each expansion defines its own `attributed`, so every op
+                    // keeps a distinct callback. It records which continuation
+                    // enqueued the op, and only when the call enqueued one: the
+                    // count is a thread-local read, while the name costs a CPED
+                    // lookup.
+                    fn attributed<'s>(
+                        scope: &mut v8::PinScope<'s, '_>,
+                        args: v8::FunctionCallbackArguments<'s>,
+                        rv: v8::ReturnValue<'s, v8::Value>,
+                    ) {
+                        let before = asyncrt::spawn_count();
+                        $op(scope, args, rv);
+                        if asyncrt::spawn_count() != before {
+                            if let Some(owner) = operation_continuation_id(scope) {
+                                asyncrt::attribute_spawns(before, owner);
+                            }
+                        }
+                    }
+                    callbacks.push(v8::MapFnTo::map_fn_to(attributed));
+                })*
+                callbacks
+            })
+        }
+        fn $install<'s>(
+            scope: &mut v8::PinScope<'s, '_>,
+            functions: &mut Vec<v8::Local<'s, v8::Function>>,
+        ) {
+            for &callback in op_callbacks() {
+                functions.push(v8::Function::builder_raw(callback).build(scope).unwrap());
+            }
+        }
+    };
+}
+
+struct ExternalRefTable(Vec<v8::ExternalReference>);
+// SAFETY: every entry is a static Rust function pointer or a trailing null
+// pointer, and the vector is initialized once and never mutated.
+unsafe impl Send for ExternalRefTable {}
+unsafe impl Sync for ExternalRefTable {}
+
+fn op_external_references() -> &'static [v8::ExternalReference] {
+    static REFS: OnceLock<ExternalRefTable> = OnceLock::new();
+    &REFS
+        .get_or_init(|| {
+            let mut refs: Vec<v8::ExternalReference> = op_callbacks()
+                .iter()
+                .map(|&function| v8::ExternalReference { function })
+                .collect();
+            refs.push(v8::ExternalReference {
+                pointer: std::ptr::null_mut(),
+            });
+            ExternalRefTable(refs)
+        })
+        .0
+}
+
+/// The 4 compatibility flags actually read while evaluating prelude/harness
+/// bootstrap scripts during V8 snapshot creation. Every other flag is stamped
+/// onto the restored context via `inject_compatibility_flags` and
+/// `inject_storage_compatibility_with`, so workers with different runtime flags
+/// share one compact snapshot instead of leaking a 3-5 MiB blob per variant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SnapshotCompatKey {
+    temporal: bool,
+    webcrypto_modern_algorithms: bool,
+    nodejs_process_version_24: bool,
+    nodejs_compat_v2: bool,
+}
+
+impl SnapshotCompatKey {
+    fn from_compat(compat: Compat) -> Self {
+        Self {
+            temporal: compat.temporal,
+            webcrypto_modern_algorithms: compat.webcrypto_modern_algorithms,
+            nodejs_process_version_24: compat.nodejs_process_version_24,
+            nodejs_compat_v2: compat.nodejs_compat_v2,
+        }
+    }
+
+    fn canonical_compat(self) -> Compat {
+        Compat {
+            temporal: self.temporal,
+            webcrypto_modern_algorithms: self.webcrypto_modern_algorithms,
+            nodejs_process_version_24: self.nodejs_process_version_24,
+            nodejs_compat_v2: self.nodejs_compat_v2,
+            ..Compat::default()
+        }
+    }
+}
+
+fn bootstrap_snapshot(compat: Compat) -> Result<Option<&'static [u8]>> {
+    static SNAPSHOTS: OnceLock<Mutex<HashMap<SnapshotCompatKey, &'static [u8]>>> = OnceLock::new();
+    const MAX_SNAPSHOTS: usize = 8;
+    let key = SnapshotCompatKey::from_compat(compat);
+    let cache = SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap();
+    if let Some(&blob) = guard.get(&key) {
+        return Ok(Some(blob));
+    }
+    if guard.len() >= MAX_SNAPSHOTS {
+        return Ok(None);
+    }
+    let blob = build_bootstrap_snapshot(key.canonical_compat())?;
+    let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
+    guard.insert(key, leaked);
+    Ok(Some(leaked))
+}
+
+fn build_bootstrap_snapshot(compat: Compat) -> Result<Vec<u8>> {
+    let _snapshot_guard = bootstrap::enter_snapshot_creator();
+    let mut isolate = v8::Isolate::snapshot_creator(
+        Some(std::borrow::Cow::Borrowed(op_external_references())),
+        None,
+    );
+    {
+        v8::scope!(let hs, &mut isolate);
+        let context = v8::Context::new(hs, Default::default());
+        context.set_allow_generation_from_strings(false);
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let scope = &mut tc.init();
+        let (internals, arguments) = install_ops_for_snapshot(scope);
+        inject_compatibility_flags(scope, compat)?;
+        install_prelude(scope, &arguments)?;
+        install_harness_scripts(scope, &arguments)?;
+        inject_storage_compatibility_with(scope, internals, compat)?;
+        scope.set_default_context(context);
+        let index = scope.add_context_data(context, internals);
+        debug_assert_eq!(index, 0);
+    }
+    let startup_data = isolate
+        .create_blob(v8::FunctionCodeHandling::Keep)
+        .ok_or_else(|| anyhow!("failed to create V8 bootstrap snapshot"))?;
+    Ok(startup_data.to_vec())
+}
+
+/// The parameters every internal script is compiled with: the internals
+/// object, then one binding per host op in table order. The values are what
+/// the script is called with, in the same order.
+///
+/// Ops reach the harness as parameters and not as globals, so a bundle cannot
+/// name `__do_call` and address a cell it holds no stub for, and a loaded
+/// worker with `globalOutbound: null` cannot reach the host at all except
+/// through the capabilities in its `env`. A parameter is also a binding user
+/// code cannot replace, which is what the event hooks already required.
+///
+/// Parameters rather than `__cello.__op(...)` at every call site: the
+/// internal scripts name an op in several hundred places, a bare identifier
+/// keeps each of those lines as it was, and a closure binding costs a
+/// context-slot load where a property costs a lookup. The same op is also a
+/// property of `__cello`, read-only, for the host and for the test hatch.
+pub(super) struct InternalArguments<'s> {
+    names: Vec<v8::Local<'s, v8::String>>,
+    values: Vec<v8::Local<'s, v8::Value>>,
+}
+
+fn op_names() -> impl Iterator<Item = &'static str> {
+    let test = std::iter::empty();
+    OP_NAMES.iter().copied().chain(test)
+}
+
+impl<'s> InternalArguments<'s> {
+    /// `__cello` first, then `ops` in `op_names()` order.
+    fn new(
+        scope: &mut v8::PinScope<'s, '_>,
+        internals: v8::Local<'s, v8::Object>,
+        ops: impl FnMut(
+            &mut v8::PinScope<'s, '_>,
+            v8::Local<'s, v8::String>,
+        ) -> v8::Local<'s, v8::Value>,
+    ) -> Self {
+        let mut ops = ops;
+        let mut names = vec![v8_strings::key(scope, &v8_strings::INTERNALS)];
+        let mut values = vec![internals.into()];
+        for name in op_names() {
+            let key = v8::String::new(scope, name).unwrap();
+            values.push(ops(scope, key));
+            names.push(key);
+        }
+        Self { names, values }
+    }
+}
+
+fn install_ops_for_snapshot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> (v8::Local<'s, v8::Object>, InternalArguments<'s>) {
+    let internals = v8::Object::new(scope);
+    let mut functions = Vec::new();
+    install_op_functions(scope, &mut functions);
+    let mut functions = functions.into_iter();
+    let arguments = InternalArguments::new(scope, internals, |scope, key| {
+        let function = functions.next().expect("one function per op name");
+        internals.define_own_property(
+            scope,
+            key.into(),
+            function.into(),
+            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
+        );
+        function.into()
+    });
+    (internals, arguments)
+}
+
+/// Build the ops, hold them on the internals object, and return them as the
+/// arguments of the bootstrap scripts. Nothing here touches the global.
+fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
+    let (internals, arguments) = install_ops_for_snapshot(scope);
+    actor_runtime_state(scope)
+        .internals
+        .set(v8::Global::new(scope, internals))
+        .unwrap_or_else(|_| panic!("internals were already installed"));
+    // A test build exposes the internals object, so an engine test can reach
+    // ops and harness state by name and patch an op through
+    // `__test_patch_op`. A shipping isolate has no `__`-prefixed global.
+    arguments
+}
+
+/// The same arguments, rebuilt from the internals object for a script that
+/// compiles after bootstrap: a lazy global or a lazy builtin module.
+pub(super) fn internal_arguments<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
+    let internals = internals(scope);
+    InternalArguments::new(scope, internals, |scope, key| {
+        internals.get(scope, key.into()).unwrap()
+    })
+}
+
+/// The internals object of this isolate: every host op and every harness
+/// function the host calls, reachable from Rust and from internal scripts
+/// but from no user code.
+pub(super) fn internals<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
+    let state = actor_runtime_state(scope);
+    let internals = state
+        .internals
+        .get()
+        .expect("internals are installed before any script runs");
+    v8::Local::new(scope, internals)
+}
+
+pub(super) fn internal_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let internals = internals(scope);
+    let key = v8::String::new(scope, name).unwrap();
+    internals
+        .get(scope, key.into())
+        .filter(|value| !value.is_undefined())
+}
+
+pub(super) fn internal_function<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Result<v8::Local<'s, v8::Function>> {
+    internal_value(scope, name)
+        .ok_or_else(|| anyhow!("no {name}"))?
+        .try_into()
+        .map_err(|_| anyhow!("{name} is not a function"))
+}
+
+pub(super) fn internal_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Result<v8::Local<'s, v8::Object>> {
+    internal_value(scope, name)
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing {name} runtime state"))
+}
+
+/// `__cell`, the harness's runtime-state object.
+pub(super) fn cell_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Result<v8::Local<'s, v8::Object>> {
+    let internals = internals(scope);
+    let key = v8_strings::key(scope, &v8_strings::CELL);
+    internals
+        .get(scope, key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing __cell runtime state"))
+}
+
+/// Run a small host-generated snippet with `__cello` bound. The snippet
+/// differs per load, so it is compiled without the bootstrap cache.
+pub(super) fn run_internal_snippet<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let code = v8::String::new(scope, source)?;
+    let arguments = InternalArguments {
+        names: vec![v8_strings::key(scope, &v8_strings::INTERNALS)],
+        values: vec![internals(scope).into()],
+    };
+    bootstrap::run_internal_script(scope, None, code, &arguments).ok()
+}
+
+ops! { OP_NAMES, install_op_functions,
+        "__heap_limit_excessively_exceeded" =>
+            op_heap_limit_excessively_exceeded,
+        "__heap_limit_external_exceeded" => op_heap_limit_external_exceeded,
+        "__heap_over_admission_share" => op_heap_over_admission_share,
+        "__traceparent" => op_traceparent,
+        "__ws_send" => websocket::op_ws_send,
+        "__ws_send_binary" => websocket::op_ws_send_binary,
+        "__ws_close" => websocket::op_ws_close,
+        "__ws_alloc" => websocket::op_ws_alloc,
+        "__ws_prepare_worker_handoff" => websocket::op_ws_prepare_worker_handoff,
+        "__ws_accept" => websocket::op_ws_accept,
+        "__ws_accept_regular" => websocket::op_ws_accept_regular,
+        "__ws_local_pin" => websocket::op_ws_local_pin,
+        "__ws_list" => websocket::op_ws_list,
+        "__ws_get" => websocket::op_ws_get,
+        "__ws_policy" => websocket::op_ws_policy,
+        "__ws_attachment_set" => websocket::op_ws_attachment_set,
+        "__ws_auto_response_set" => websocket::op_ws_auto_response_set,
+        "__ws_auto_response_get" => websocket::op_ws_auto_response_get,
+        "__ws_auto_response_ts" => websocket::op_ws_auto_response_ts,
+        "__ws_auto_response_match" => websocket::op_ws_auto_response_match,
+        "__ws_hibernate_release" => websocket::op_ws_hibernate_release,
+        "__ws_connect" => websocket::op_ws_connect,
+        "__ws_bind_target" => websocket::op_ws_bind_target,
+        "__ws_next" => websocket::op_ws_next,
+        "__ws_hold" => websocket::op_ws_hold,
+        "__ws_terminal_handled" => websocket::op_ws_terminal_handled,
+        "__ws_upgrade" => websocket::op_ws_upgrade,
+        "__hr_create" => html_rewriter::op_hr_create,
+        "__hr_write" => html_rewriter::op_hr_write,
+        "__hr_end" => html_rewriter::op_hr_end,
+        "__hr_cmd" => html_rewriter::op_hr_cmd,
+        "__hr_event" => html_rewriter::op_hr_event,
+        "__hr_take" => html_rewriter::op_hr_take,
+        "__hr_free" => html_rewriter::op_hr_free,
+        "__tcp_connect" => tcp::op_tcp_connect,
+        "__tcp_read" => tcp::op_tcp_read,
+        "__tcp_write" => tcp::op_tcp_write,
+        "__tcp_shutdown" => tcp::op_tcp_shutdown,
+        "__tcp_close" => tcp::op_tcp_close,
+        "__tcp_starttls" => tcp::op_tcp_starttls,
+        "__container_running" => container::op_container_running,
+        "__container_address" => container::op_container_address,
+        "__container_start" => container::op_container_start,
+        "__container_monitor" => container::op_container_monitor,
+        "__container_destroy" => container::op_container_destroy,
+        "__container_signal" => container::op_container_signal,
+        "__container_inactivity" => container::op_container_inactivity,
+        "__container_exec" => container::op_container_exec,
+        "__container_exec_read" => container::op_container_exec_read,
+        "__container_exec_write" => container::op_container_exec_write,
+        "__container_exec_close" => container::op_container_exec_close,
+        "__container_exec_wait" => container::op_container_exec_wait,
+        "__container_exec_kill" => container::op_container_exec_kill,
+        "__container_exec_resize" => container::op_container_exec_resize,
+        "__container_exec_drop" => container::op_container_exec_drop,
+        "__exec_read_seq" => container::op_exec_read_seq,
+        "__testproc_spawn" => container::op_testproc_spawn,
+        "__testproc_emit" => container::op_testproc_emit,
+        "__testproc_eof" => container::op_testproc_eof,
+        "__storage_get" => storage_ops::op_storage_get,
+        "__storage_get_many" => storage_ops::op_storage_get_many,
+        "__sql_ingest" => storage_ops::op_sql_ingest,
+        "__sql_cursor_start" => storage_ops::op_sql_cursor_start,
+        "__sql_cursor_next" => storage_ops::op_sql_cursor_next,
+        "__sql_cursor_close" => storage_ops::op_sql_cursor_close,
+        "__sql_cursor_close_finalizer" => storage_ops::op_sql_cursor_close_finalizer,
+        "__sql_database_size" => storage_ops::op_sql_database_size,
+        "__d1_run" => storage_ops::op_d1_run,
+        "__storage_transaction_control" => storage_ops::op_storage_transaction_control,
+        "__log" => op_log,
+        "__detail_string" => op_detail_string,
+        "__storage_put" => storage_ops::op_storage_put,
+        "__storage_put_many" => storage_ops::op_storage_put_many,
+        "__storage_queue_put" => storage_ops::op_storage_queue_put,
+        "__storage_queue_put_many" => storage_ops::op_storage_queue_put_many,
+        "__storage_put_serialized" => storage_ops::op_storage_put_serialized,
+        "__storage_queue_put_serialized" => storage_ops::op_storage_queue_put_serialized,
+        "__storage_flush_pending_puts" => storage_ops::op_storage_flush_pending_puts,
+        "__storage_sync" => storage_ops::op_storage_sync,
+        "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
+        "__storage_drop_pending_puts" => storage_ops::op_storage_drop_pending_puts,
+        "__storage_drop_pending_puts_own" => storage_ops::op_storage_drop_pending_puts_own,
+        "__storage_drop_pending_puts_reset" => storage_ops::op_storage_drop_pending_puts_reset,
+        "__actor_abort" => op_actor_abort,
+        "__actor_fail" => op_actor_fail,
+        "__cron_plan" => op_cron_plan,
+        "__kv_blob" => op_kv_blob,
+        "__process_exit" => op_process_exit,
+        "__storage_delete" => storage_ops::op_storage_delete,
+        "__storage_delete_many" => storage_ops::op_storage_delete_many,
+        "__storage_list" => storage_ops::op_storage_list,
+        "__storage_sync_list_start" => storage_ops::op_storage_sync_list_start,
+        "__storage_sync_list_next" => storage_ops::op_storage_sync_list_next,
+        "__storage_delete_all" => storage_ops::op_storage_delete_all,
+        "__cache_put" => cache_ops::op_cache_put,
+        "__cache_match" => cache_ops::op_cache_match,
+        "__cache_delete" => cache_ops::op_cache_delete,
+        "$$urlParse" => op_url_parse,
+        "$$urlPatternParse" => op_urlpattern_parse,
+        "$$urlPatternMatchInput" => op_urlpattern_match_input,
+        "$$atob" => op_atob,
+        "$$btoa" => op_btoa,
+        "$$textDecoderLabel" => op_text_decoder_label,
+        "$$textDecoderNew" => op_text_decoder_new,
+        "$$textDecoderDecode" => op_text_decoder_decode,
+        "$$textDecoderDecodeOnce" => op_text_decoder_decode_once,
+        "$$textDecoderFree" => op_text_decoder_free,
+        "__alarm_set" => op_alarm_set,
+        "__queue_alarm_set_wait" => op_queue_alarm_set_wait,
+        "__alarm_get" => op_alarm_get,
+        "__alarm_delete" => op_alarm_delete,
+        "__loader_load" => op_loader_load,
+        "__loader_fetch" => op_loader_fetch,
+        "__loader_rpc" => op_loader_rpc,
+        "__loader_drop" => op_loader_drop,
+        "__facet_fetch" => op_facet_fetch,
+        "__facet_rpc" => op_facet_rpc,
+        "__facet_abort" => op_facet_abort,
+        "__facet_delete" => op_facet_delete,
+        "__do_call" => op_do_call,
+        "__svc_call" => op_svc_call,
+        "__svc_call_cancellable" => op_svc_call_cancellable,
+        "__svc_rpc" => op_svc_rpc,
+        "__queue_dispatch" => op_queue_dispatch,
+        "__queue_policy" => op_queue_policy,
+        "__queue_dlq_forward" => op_queue_dlq_forward,
+        "__do_call_cancellable" => op_do_call_cancellable,
+        "__do_call_cancel" => op_do_call_cancel,
+        "__rpc_signal_new" => op_rpc_signal_new,
+        "__rpc_signal_abort" => op_rpc_signal_abort,
+        "__rpc_signal_release" => op_rpc_signal_release,
+        "__rpc_signal_poll" => op_rpc_signal_poll,
+        "__rpc_signal_wait" => op_rpc_signal_wait,
+        "__rpc_signal_unsubscribe" => op_rpc_signal_unsubscribe,
+        "__do_id" => op_do_id,
+        "__do_grant" => op_do_grant,
+        "__do_grant_name" => op_do_grant_name,
+        "__do_release" => op_do_release,
+        "__do_check_lift" => op_do_check_lift,
+        "__do_brand_stub" => storage_ops::op_do_brand_stub,
+        "__do_is_stub" => storage_ops::op_do_is_stub,
+        "__do_lift_begin" => storage_ops::op_do_lift_begin,
+        "__do_lift_record" => storage_ops::op_do_lift_record,
+        "__do_lift_abort" => storage_ops::op_do_lift_abort,
+        "__do_lift_finish_rpc" => storage_ops::op_do_lift_finish_rpc,
+        "__do_lift_finish_stored" => storage_ops::op_do_lift_finish_stored,
+        "__rpc_encode_bare" => storage_ops::op_rpc_encode_bare,
+        "__rpc_decode_bytes" => storage_ops::op_rpc_decode_bytes,
+        "__bytes_tagged" => storage_ops::op_bytes_tagged,
+        "__rpc_call" => op_rpc_call,
+        "__stub_call" => op_stub_call,
+        "__op_cancel_token" => op_op_cancel_token,
+        "__op_cancel" => op_op_cancel,
+        "__stub_release" => op_stub_release,
+        "__stub_export" => op_stub_export,
+        "__stub_unexport" => op_stub_unexport,
+        "__stub_acquire" => op_stub_acquire,
+        "__stub_handoff" => op_stub_handoff,
+        "__test_stub_stats_enabled" => op_test_stub_stats_enabled,
+        "__test_wait_enabled" => op_test_wait_enabled,
+        "__test_ws_registry_counts" => websocket::op_test_ws_registry_counts,
+        "__test_block_limit_ms" => op_test_block_limit_ms,
+        "__testwait_await" => op_testwait_await,
+        "__testwait_fire" => op_testwait_fire,
+        "__testexec_attach" => container::op_testexec_attach,
+        "__testexec_ids" => container::op_testexec_ids,
+        "__testexec_exit" => container::op_testexec_exit,
+        "__testexec_kills" => container::op_testexec_kills,
+        "__testexec_kills_completed" => container::op_testexec_kills_completed,
+        "__testexec_closes" => container::op_testexec_closes,
+        "__testexec_closes_completed" => container::op_testexec_closes_completed,
+        "__testexec_signals" => container::op_testexec_signals,
+        "__testexec_signals_completed" => container::op_testexec_signals_completed,
+        "__testexec_params" => container::op_testexec_params,
+        "__upload_new" => op_upload_new,
+        "__upload_push" => op_upload_push,
+        "__upload_pull" => op_upload_pull,
+        "__upload_close" => op_upload_close,
+        "__upload_fail" => op_upload_fail,
+        "__upload_cancel" => op_upload_cancel,
+        "__upload_abort" => op_upload_abort,
+        "__upload_acquire" => op_upload_acquire,
+        "__sc_encode" => storage_ops::op_sc_encode,
+        "__sc_decode" => storage_ops::op_sc_decode,
+        "__structured_clone" => storage_ops::op_structured_clone,
+        "__op_fetch" => op_fetch,
+        "__oidc_get_token" => oidc::op_oidc_get_token,
+        "__oidc_federated_fetch" => oidc::op_oidc_federated_fetch,
+        "__charge_subrequest" => op_charge_subrequest,
+        "__r2_head" => r2_ops::op_r2_head,
+        "__r2_get" => r2_ops::op_r2_get,
+        "__r2_put" => r2_ops::op_r2_put,
+        "__r2_put_begin" => r2_ops::op_r2_put_begin,
+        "__r2_put_chunk" => r2_ops::op_r2_put_chunk,
+        "__r2_put_end" => r2_ops::op_r2_put_end,
+        "__r2_delete" => r2_ops::op_r2_delete,
+        "__r2_list" => r2_ops::op_r2_list,
+        "__r2_mp_begin" => r2_ops::op_r2_mp_begin,
+        "__r2_mp_resume" => r2_ops::op_r2_mp_resume,
+        "__r2_mp_part" => r2_ops::op_r2_mp_part,
+        "__r2_mp_complete" => r2_ops::op_r2_mp_complete,
+        "__r2_mp_abort" => r2_ops::op_r2_mp_abort,
+        "__artifacts_call" => artifacts_ops::op_artifacts_call,
+        "__asset_fetch" => op_asset_fetch,
+        "__http_stream_read" => op_http_stream_read,
+        "__http_stream_cancel" => op_http_stream_cancel,
+        "__http_stream_tee" => op_http_stream_tee,
+        "__response_stream_create" => op_response_stream_create,
+        "__response_stream_hold" => op_response_stream_hold,
+        "__response_stream_write" => op_response_stream_write,
+        "__response_stream_closed" => op_response_stream_closed,
+        "__response_stream_close" => op_response_stream_close,
+        "__request_stream_create" => op_request_stream_create,
+        "__request_stream_write" => op_request_stream_write,
+        "__request_stream_own" => op_request_stream_own,
+        "__op_timer" => op_timer,
+        "__op_timer_unrefed" => op_timer_unrefed,
+        "__isolate_condemn" => op_isolate_condemn,
+        "__timer_alloc" => op_timer_alloc,
+        "__io_context_id" => op_io_context_id,
+        "__with_input_gate_context" => op_with_input_gate_context,
+        "__gate_acquire" => op_gate_acquire,
+        "__gate_may_ride" => op_gate_may_ride,
+        "__gate_wait" => op_gate_wait,
+        "__block_turn" => op_block_turn,
+        "__gate_release" => op_gate_release,
+        "__timer_cancel" => op_timer_cancel,
+        "__crypto_operation" => crypto::op_crypto_operation,
+        "$$randomValues" => crypto::op_webcrypto_random,
+        "$$digest" => crypto::op_webcrypto_digest,
+        "$$hmacSign" => crypto::op_webcrypto_hmac_sign,
+        "$$hmacVerify" => crypto::op_webcrypto_hmac_verify,
+        "$$aesEncrypt" => crypto::op_webcrypto_aes_encrypt,
+        "$$aesDecrypt" => crypto::op_webcrypto_aes_decrypt,
+        "$$xofDigest" => crypto_modern::op_webcrypto_xof_digest,
+        "$$chachaEncrypt" => crypto_modern::op_webcrypto_chacha_encrypt,
+        "$$chachaDecrypt" => crypto_modern::op_webcrypto_chacha_decrypt,
+        "$$pbkdf2" => crypto::op_node_pbkdf2,
+        "$$hkdf" => crypto::op_node_hkdf,
+        "$$scrypt" => crypto::op_node_scrypt,
+        "$$timingSafeEqual" => crypto::op_timing_safe_equal,
+        "__event_begin" => op_event_begin,
+        "__event_end" => op_event_end,
+        "__pending_event_begin" => op_pending_event_begin,
+        "__pending_event_end" => op_pending_event_end,
+        "__vfs_mkdir" => op_vfs_mkdir,
+        "__vfs_read_file" => op_vfs_read_file,
+        "__vfs_stat" => op_vfs_stat,
+        "__vfs_write_file" => op_vfs_write_file,
+        "__wait_until" => op_wait_until,
+        "__wait_until_active" => op_wait_until_active,
+        "__event_depth" => op_event_depth,
+        "__als_get" => op_als_get,
+        "__als_set" => op_als_set,
+        "__util_type_flags" => op_util_type_flags,
+        "__util_constructor_name" => op_util_constructor_name,
+        "__util_proxy_details" => op_util_proxy_details,
+        "__util_promise_details" => op_util_promise_details,
+        "__util_preview_entries" => op_util_preview_entries,
+        "__builtin_module" => op_builtin_module,
+        "__ensure_buffer" => modules::op_ensure_buffer,
+        "__zlib" => zlib::op_zlib,
+        "__zlib_stream_new" => zlib::op_zlib_stream_new,
+        "__zlib_stream_push" => zlib::op_zlib_stream_push,
+        "__zlib_stream_end" => zlib::op_zlib_stream_end,
+        "__zlib_stream_drop" => zlib::op_zlib_stream_drop,
+}
+
+/// `__kv_blob(requestJson, bytes?)` -> Promise<string | Uint8Array>.
+///
+/// One op for the whole large-value path, following `__d1_run` rather than
+/// exposing get, put and sweep as three. A put copies one typed view into Rust,
+/// and a successful get resolves directly to a `Uint8Array`. JSON arrays would
+/// turn a valid 25 MiB value into millions of heap objects and crash the
+/// isolate before the bucket I/O began.
+///
+/// JSON remains the control envelope for an absent get and a swept count. The
+/// cell scope is host-derived, so JavaScript cannot read or collect another
+/// namespace's objects by changing the request.
+fn op_kv_blob(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let request = args.get(0).to_rust_string_lossy(scope);
+    let value = view_bytes(args.get(1));
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    // Bucket I/O is egress, so it waits on the same gate a service call does
+    // rather than escaping the shed the node applies under pressure.
+    let gate = egress_gate_request(&event, cello_logic::Channel::Service);
+    // Blob authority follows the storage installed for this exact cell
+    // activation. Capturing it before enqueue prevents a later ownership
+    // lookup from lending a deposed collector the new owner's epoch.
+    let authority = gate
+        .cell_scope()
+        .and_then(|cell| storage::activation_epoch(cell).map(|epoch| (cell.to_string(), epoch)));
+    let id = asyncrt::enqueue(async move {
+        let (cell, activation_epoch) =
+            authority.ok_or_else(|| "KV blob I/O requires active cell storage".to_string())?;
+        await_egress_gate(gate).await?;
+        match crate::kv_blob::run(&cell, activation_epoch, &request, value).await? {
+            crate::kv_blob::BlobReply::Bytes(bytes) => Ok(asyncrt::OpOut::Bytes(bytes)),
+            crate::kv_blob::BlobReply::Json(reply) => Ok(asyncrt::OpOut::Str(reply.to_string())),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// Create a JS promise for an async op `id` and return it to JS.
+fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
+    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let promise = resolver.get_promise(scope);
+    promise_store(scope, id, v8::Global::new(scope, resolver));
+    promise.into()
+}
+
+fn rejected_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    message: &str,
+) -> v8::Local<'s, v8::Value> {
+    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let promise = resolver.get_promise(scope);
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    resolver.reject(scope, exception);
+    promise.into()
+}
+
+fn op_queue_dispatch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let script = args.get(0).to_rust_string_lossy(scope);
+    let queue = args.get(1).to_rust_string_lossy(scope);
+    let envelope = args.get(2).to_rust_string_lossy(scope);
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Queue);
+    let cell = gate.cell_scope().map(str::to_string).unwrap_or_default();
+    let request = match crate::queue_policy::dispatch_request(
+        current_generation(scope),
+        cell,
+        script,
+        queue,
+        &envelope,
+    ) {
+        Ok(request) => request,
+        Err(error) => return loader_throw(scope, &format!("{error:#}")),
+    };
+    let id = asyncrt::enqueue(async move {
+        if request.scope.is_empty() {
+            return Err("Queue dispatch requires a cell event".to_string());
+        }
+        gated_channel_send(
+            gate,
+            &QUEUE_DISPATCH_TX,
+            request,
+            "no Queue dispatch channel",
+        )
+        .await?;
+        Ok(asyncrt::OpOut::Str(String::new()))
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// The Queue policy boundary, `crate::queue_policy::run` behind one
+/// synchronous op.
+fn op_queue_policy(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let request: serde_json::Value =
+        match serde_json::from_str(&args.get(0).to_rust_string_lossy(scope)) {
+            Ok(request) => request,
+            Err(error) => {
+                return loader_throw(scope, &format!("invalid Queue policy input: {error}"))
+            }
+        };
+    match crate::queue_policy::run(&request) {
+        Ok(value) => {
+            let value = v8::String::new(scope, &value.to_string()).unwrap();
+            rv.set(value.into());
+        }
+        Err(error) => loader_throw(scope, &error.to_string()),
+    }
+}
+
+/// Async cross-node dispatch: hand the fetch to the tokio proxy task and await
+/// its reply off-thread — the JS thread is never blocked. Resolves to a JSON
+/// `{status, body, headers}` string the harness turns back into a Response.
+/// `__svc_rpc(script, entrypoint, pathJson, argsSc, propsSc)` ->
+/// Promise<Uint8Array>; arguments, props, and the result are structured-clone
+/// bytes.
+/// The application generation the calling isolate was built for, from the
+/// slot `load_config` installs. Zero for an isolate built outside any
+/// generation, which the runtime resolves as the current one.
+fn current_generation(scope: &mut v8::PinScope) -> crate::generation::GenerationId {
+    scope
+        .get_slot::<crate::generation::GenerationTag>()
+        .map(|tag| tag.0)
+        .unwrap_or(0)
+}
+
+fn op_svc_rpc(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = context.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let script = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::check_service_target(scope, &script) {
+        return loader_throw(scope, &error);
+    }
+    let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
+        Ok(path) => path,
+        Err(error) => return loader_throw(scope, &format!("service RPC path is invalid: {error}")),
+    };
+    let call_args = args.get(3);
+    let operation = if call_args.is_null() {
+        crate::WorkerRpcOperation::Get { path }
+    } else {
+        crate::WorkerRpcOperation::Call {
+            path,
+            args: view_bytes(call_args).unwrap_or_default(),
+        }
+    };
+    let props = view_bytes(args.get(4)).unwrap_or_default();
+    let token = op_cancel_token_arg(scope, &args, 5);
+    let cancel_rx = make_op_cancel(token);
+    let request_id = next_request_id();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let gate = egress_gate_request(&context, cello_logic::Channel::Service);
+    let request = SvcRpcReq {
+        generation: current_generation(scope),
+        script,
+        entrypoint,
+        props,
+        operation,
+        request_id: Some(request_id),
+        cancel: cancel_rx.clone(),
+        reply: tx,
+    };
+    let id = enqueue_cancelable_rpc(
+        async move {
+            gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel").await?;
+            match rx.await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(format!("{error}")),
+                Err(error) => Err(format!("service dropped: {error}")),
+            }
+        },
+        token,
+        cancel_rx,
+        false,
+    );
+    rv.set(promise_for(scope, id));
+}
+
+/// `__svc_call(script, url, method, body, headersJson, streamId, entrypoint,
+/// propsSc)` -> Promise<json>.
+/// The service-binding equivalent of `__do_call`: no scope to resolve and no
+/// cancellation token, just a handoff to the target script's pool.
+fn op_svc_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    op_svc_call_impl(scope, args, &mut rv, false);
+}
+
+fn op_svc_call_cancellable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    op_svc_call_impl(scope, args, &mut rv, true);
+}
+
+fn op_svc_call_impl(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    cancellable: bool,
+) {
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = event.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let script = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::check_service_target(scope, &script) {
+        return loader_throw(scope, &error);
+    }
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let stream_arg = args.get(5);
+    let entrypoint_arg = args.get(6);
+    let props = view_bytes(args.get(7)).unwrap_or_default();
+    let entrypoint = entrypoint_arg
+        .is_string()
+        .then(|| crate::WorkerFetchEntrypoint {
+            name: entrypoint_arg.to_rust_string_lossy(scope),
+            props,
+        });
+    let body = if stream_arg.is_number() {
+        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+    } else if args.get(3).is_null_or_undefined() {
+        // `request.body === null` crossed as no argument (#142); the target
+        // must revive a bodyless request, not an empty one.
+        RequestBody::Absent
+    } else {
+        let Some(bytes) = view_bytes(args.get(3)) else {
+            return loader_throw(
+                scope,
+                "service binding: the request body is not a typed array",
+            );
+        };
+        RequestBody::Bytes(bytes.into())
+    };
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!(
+                        "service binding: the request headers are not a name/value list: {error}"
+                    ),
+                )
+            }
+        };
+    let body_guard = match body.stream_id() {
+        Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
+            Some(guard) => guard,
+            None => return loader_throw(scope, "service binding: the body stream is not owned"),
+        },
+        None => RequestBodyGuard::of(&body),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Shares the Durable Object cancel registry and the id encoding
+    // `attach_cancel_id` writes, so `__do_call_cancel` works unchanged for a
+    // service call. Every call registers, like a DO call: the id names the
+    // callee entry downstream (see `fetch_service`), so an abort published
+    // for the call — an explicit caller abort, a background expiry, a
+    // shutdown — reaches the callee even when no AbortSignal named it from
+    // JavaScript.
+    let (request_id, cancel, cancel_guard) = {
+        let request_id = next_do_request_id();
+        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+        do_call_cancels()
+            .lock()
+            .unwrap()
+            .insert(request_id, (cancel_sender, None));
+        // The caller owns this call's cancellation (see `op_do_call_impl`).
+        event.record_child_cancel(request_id);
+        maybe_record_adopted_call(scope, &event, request_id);
+        (
+            Some(request_id),
+            // Without a caller signal nothing cancels from JavaScript, but
+            // the router still watches the channel for teardown.
+            if cancellable {
+                Some(cancel_receiver)
+            } else {
+                None
+            },
+            Some(DoCallCancelGuard::new(request_id)),
+        )
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Service);
+    let request = SvcCallReq {
+        request_id,
+        cancel,
+        generation: current_generation(scope),
+        script,
+        entrypoint,
+        url,
+        method,
+        body,
+        body_guard,
+        headers,
+        // The service harness applies the caller's redirect mode after the
+        // target answers.
+        redirect: "manual".to_string(),
+        reply: tx,
+    };
+    let stream_service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        let mut cancel_guard = cancel_guard;
+        gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
+        let result = match rx.await {
+            Ok(Ok(response)) => encode_http_response_native(response, true, &stream_service),
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(error) => Err(format!("service dropped: {error}")),
+        };
+        if let Some(cancel_guard) = cancel_guard.as_mut() {
+            cancel_guard.disarm();
+        }
+        result
+    });
+    let promise = promise_for(scope, id);
+    if let Some(request_id) = request_id {
+        attach_cancel_id(scope, promise, request_id);
+    }
+    rv.set(promise);
+}
+
+// --- Worker Loader: dynamic isolates for Code Mode ---
+// A running Worker creates a fresh isolate from code it supplies at runtime
+// and invokes it. The loaded isolate uses the same turn driver as every
+// stateless Worker, so an awaited operation holds no thread or isolate.
+
+// Default to workerd's module-byte ceiling. A fleet operator may admit larger
+// compiled runtimes; loaded guest code cannot change this host policy.
+const DEFAULT_MAX_DYNAMIC_WORKER_CODE_SIZE: usize = 64 * 1024 * 1024;
+const MAX_DYNAMIC_WORKER_ENV_SIZE: usize = 1024 * 1024;
+
+fn dynamic_worker_code_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::env_vars::positive_or(
+            "CELLO_MAX_DYNAMIC_WORKER_CODE_BYTES",
+            DEFAULT_MAX_DYNAMIC_WORKER_CODE_SIZE,
+        )
+        .expect("validated CELLO_MAX_DYNAMIC_WORKER_CODE_BYTES")
+    })
+}
+
+/// The largest `props` value one loaded entrypoint or Durable Object class can
+/// carry, as structured-clone bytes. Workerd does not impose this bound, but
+/// Cello holds the value on a host job for the whole call. The harness shares
+/// the caller's isolate and cannot prevent that unbounded host allocation, so
+/// every op that accepts call props must enforce the limit.
+const MAX_DYNAMIC_WORKER_PROPS_SIZE: usize = 1024 * 1024;
+
+fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
+    // RPC and facet calls use undefined for absent props. A different
+    // non-typed value is a malformed transport argument, not empty props.
+    let props = if value.is_undefined() {
+        Vec::new()
+    } else {
+        view_bytes(value)
+            .ok_or_else(|| "worker loader: the props are not a typed array".to_string())?
+    };
+    if props.len() > MAX_DYNAMIC_WORKER_PROPS_SIZE {
+        return Err(format!(
+            "Dynamic Worker props size ({} bytes) exceeds the maximum \
+             allowed size of {MAX_DYNAMIC_WORKER_PROPS_SIZE} bytes.",
+            props.len()
+        ));
+    }
+    Ok(props)
+}
+
+#[derive(Clone)]
+enum LoaderState {
+    Loading,
+    Ready(Arc<crate::pool::Slot>),
+    Failed(Arc<str>),
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct LoaderPrincipal {
+    script: Arc<str>,
+    generation: crate::generation::GenerationId,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct LoaderOwner {
+    id: u64,
+    principal: LoaderPrincipal,
+}
+
+impl LoaderOwner {
+    fn fresh(script: &str, generation: crate::generation::GenerationId) -> Self {
+        Self {
+            id: LOADER_NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            principal: LoaderPrincipal {
+                script: Arc::from(script),
+                generation,
+            },
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct LoaderEntry {
+    owner: LoaderOwner,
+    state: tokio::sync::watch::Receiver<LoaderState>,
+}
+
+type LoaderRegistry = HashMap<u64, LoaderEntry>;
+static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> = OnceLock::new();
+static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static LOADER_NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+#[doc(hidden)]
+pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
+    LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Remove the registry references for every child of `owner`. The caller
+/// chooses when to drop the returned states, because they can own V8 isolates
+/// and no other isolate can be entered on that thread at destruction time.
+fn take_loader_owner(owner: &LoaderOwner) -> Vec<tokio::sync::watch::Receiver<LoaderState>> {
+    let mut registry = loader_registry().lock().unwrap();
+    let ids: Vec<u64> = registry
+        .iter()
+        .filter_map(|(id, entry)| (&entry.owner == owner).then_some(*id))
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| registry.remove(&id).map(|entry| entry.state))
+        .collect()
+}
+
+// Bound live Dynamic Workers so a runaway loader cannot exhaust isolates.
+// Keep admission policy inside the registry: a caller-selected bound would let
+// different entry points disagree about how much process capacity remains.
+const MAX_LOADED_WORKERS: usize = 256;
+// Reserve only the final process slot. A fixed fraction needlessly reduces
+// single-script capacity without giving every competing principal a share.
+const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
+
+/// Check both limits and install the live state under one registry lock. A
+/// separate check and insert lets concurrent isolates exceed either limit.
+fn admit_loaded_worker(
+    owner: LoaderOwner,
+    state: tokio::sync::watch::Receiver<LoaderState>,
+) -> Result<u64, String> {
+    let mut registry = loader_registry().lock().unwrap();
+    let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
+    let principal_count = registry
+        .values()
+        .filter(|entry| entry.owner.principal == owner.principal)
+        .count();
+    if principal_count >= principal_limit {
+        return Err(format!(
+            "worker loader: too many loaded workers for script \"{}\" in generation {} (limit {principal_limit})",
+            owner.principal.script, owner.principal.generation
+        ));
+    }
+    if registry.len() >= MAX_LOADED_WORKERS {
+        return Err(format!(
+            "worker loader: too many loaded workers (limit {MAX_LOADED_WORKERS})"
+        ));
+    }
+
+    let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    registry.insert(id, LoaderEntry { owner, state });
+    Ok(id)
+}
+
+/// The loader state for `id`, only when the calling isolate loaded it:
+/// ids are sequential registry keys, so a lookup without the owner check
+/// would let one script drive another's loaded worker.
+fn owned_loader_state(
+    scope: &mut v8::PinScope,
+    id: u64,
+) -> Option<tokio::sync::watch::Receiver<LoaderState>> {
+    let owner = scope.get_slot::<LoaderOwner>()?;
+    loader_registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|entry| entry.owner == *owner)
+        .map(|entry| entry.state.clone())
+}
+
+/// Remove the registry entry for `id`, only when `owner` loaded it.
+fn take_owned_loader(id: u64, owner: &LoaderOwner) -> Option<LoaderEntry> {
+    let mut registry = loader_registry().lock().unwrap();
+    if registry.get(&id).is_some_and(|entry| entry.owner == *owner) {
+        registry.remove(&id)
+    } else {
+        None
+    }
+}
+
+fn loader_throw(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
+}
+
+fn loader_type_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// Plain-string Worker Loader modules must have an explicit `.js`/`.py`
+/// extension, as workerd's `extractSource` requires; explicit module shapes
+/// (marked by the harness) are exempt.
+fn loader_module_name_valid(name: &str, main: &str, explicit: &HashMap<String, String>) -> bool {
+    explicit.contains_key(name)
+        || name.ends_with(".js")
+        || name.ends_with(".py")
+        || (main.ends_with(".py") && name.starts_with("python_modules/"))
+}
+
+fn loader_module_name_error(name: &str) -> String {
+    if name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".jsx") {
+        format!(
+            "Module name must end with '.js' or '.py' (or the content must be an object indicating the type explicitly). Got: {name}. If you're trying to load TypeScript, bundle it first with '@cloudflare/worker-bundler' and pass the generated JavaScript modules."
+        )
+    } else {
+        format!(
+            "Module name must end with '.js' or '.py' (or the content must be an object indicating the type explicitly). Got: {name}"
+        )
+    }
+}
+
+fn loader_invocation_limits(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Result<Option<ResourceLimits>, String> {
+    let json = value.to_rust_string_lossy(scope);
+    serde_json::from_str(&json)
+        .map_err(|error| format!("worker loader: invalid invocation limits: {error}"))
+}
+
+async fn loaded_worker_slot(
+    mut state: tokio::sync::watch::Receiver<LoaderState>,
+) -> Result<Arc<crate::pool::Slot>, String> {
+    loop {
+        match state.borrow().clone() {
+            LoaderState::Ready(slot) => return Ok(slot),
+            LoaderState::Failed(error) => return Err(error.to_string()),
+            LoaderState::Loading => {}
+        }
+        state
+            .changed()
+            .await
+            .map_err(|_| "worker loader: load task dropped".to_string())?;
+    }
+}
+
+/// `__loader_load(codeJson, wasm, outbound, outboundProps, envSc, envRoutes,
+/// tailReporting)` -> stub id. Builds a WorkerConfig from the supplied modules
+/// and registers its asynchronous load state. Compilation runs on Tokio's
+/// blocking pool. Calls wait for that result and use the normal turn driver.
+fn op_loader_load(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let generation = current_generation(scope);
+    let code_json = args.get(0).to_rust_string_lossy(scope);
+    let code: serde_json::Value = match serde_json::from_str(&code_json) {
+        Ok(code) => code,
+        Err(e) => return loader_throw(scope, &format!("worker loader: {e}")),
+    };
+    // These fields change the security or observability contract of the
+    // loaded Worker. Ignoring one makes a Worker run without the contract its
+    // caller requested, which is more dangerous than refusing the load. Keep
+    // this check in the host op so both load() and the lazy get() path cross
+    // the same enforcement boundary.
+    if code.get("allowExperimental").is_some() {
+        return loader_throw(
+            scope,
+            "worker loader: WorkerCode field `allowExperimental` is not supported",
+        );
+    }
+    let limits = match code.get("limits") {
+        Some(value) => match serde_json::from_value::<ResourceLimits>(value.clone()) {
+            Ok(limits) => Some(limits),
+            Err(error) => {
+                return loader_throw(scope, &format!("worker loader: invalid limits: {error}"));
+            }
+        },
+        None => None,
+    };
+    let tail_reporting = args.get(6).boolean_value(scope);
+    let Some(main) = code.get("mainModule").and_then(|v| v.as_str()) else {
+        return loader_throw(scope, "worker loader: missing mainModule");
+    };
+    let Some(src) = code
+        .get("modules")
+        .and_then(|m| m.get(main))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    else {
+        return loader_throw(
+            scope,
+            &format!("worker loader: module {main:?} missing or not a string"),
+        );
+    };
+    let explicit_arg = args.get(7);
+    let explicit_modules: HashMap<String, String> = if explicit_arg.is_undefined() {
+        HashMap::new()
+    } else {
+        let raw = explicit_arg.to_rust_string_lossy(scope);
+        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: invalid explicit module marker: {error}"),
+                );
+            }
+        };
+        let Some(entries) = parsed.as_object() else {
+            return loader_throw(
+                scope,
+                "worker loader: explicit module marker must be an object",
+            );
+        };
+        let mut explicit = HashMap::new();
+        for (name, value) in entries {
+            let Some(kind) = value.as_str() else {
+                return loader_throw(
+                    scope,
+                    "worker loader: explicit module marker values must be strings",
+                );
+            };
+            if !matches!(
+                kind,
+                "js" | "cjs" | "text" | "data" | "json" | "wasm" | "py"
+            ) {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: invalid explicit module kind {kind:?} for {name:?}"),
+                );
+            }
+            explicit.insert(name.clone(), kind.to_string());
+        }
+        explicit
+    };
+    if !loader_module_name_valid(main, main, &explicit_modules) {
+        return loader_type_error(scope, &loader_module_name_error(main));
+    }
+    if explicit_modules.get(main).is_some_and(|kind| kind != "js") {
+        return loader_type_error(scope, "Main module must be an ES module.");
+    }
+    if main.ends_with(".py") {
+        return loader_throw(
+            scope,
+            "worker loader: Python Worker Loader entry points are not supported by cello",
+        );
+    }
+    // Every module other than the main one is a sibling the main module may
+    // import. JS modules arrive in the JSON as strings; anything else there is
+    // rejected — JSON.stringify would already have mangled it, and dropping it
+    // silently leaves the loaded worker failing instantiation with an
+    // unresolved specifier that never names the cause. Wasm modules arrive
+    // out of band as the second argument, an array of `[name, Uint8Array]`
+    // pairs, which keeps the blobs out of the JSON payload entirely.
+    let mut modules: Vec<(String, ModuleSource)> = Vec::new();
+    let mut python_modules: Vec<String> = Vec::new();
+    if let Some(map) = code.get("modules").and_then(|m| m.as_object()) {
+        for (name, value) in map.iter().filter(|(name, _)| name.as_str() != main) {
+            if !loader_module_name_valid(name, main, &explicit_modules) {
+                return loader_type_error(scope, &loader_module_name_error(name));
+            }
+            let Some(source) = value.as_str() else {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: module {name:?} must be a string or wasm bytes"),
+                );
+            };
+            let kind = explicit_modules.get(name).map(String::as_str);
+            match kind {
+                Some("cjs") => {
+                    modules.push((name.clone(), ModuleSource::CommonJs(source.to_string())))
+                }
+                Some("text") => {
+                    modules.push((name.clone(), ModuleSource::Text(source.to_string())))
+                }
+                Some("json") => {
+                    modules.push((name.clone(), ModuleSource::Json(source.to_string())))
+                }
+                Some("py") => python_modules.push(name.clone()),
+                _ if kind.is_none() && name.ends_with(".py") => {
+                    python_modules.push(name.clone());
+                }
+                _ => modules.push((name.clone(), ModuleSource::EsModule(source.to_string()))),
+            }
+        }
+    }
+    if let Some(name) = python_modules.first() {
+        return loader_type_error(
+            scope,
+            &format!(
+                "Module \"{name}\" is a Python module, but the main module isn't a Python module."
+            ),
+        );
+    }
+    let sideband = args.get(1);
+    if !sideband.is_undefined() {
+        let Ok(entries) = v8::Local::<v8::Array>::try_from(sideband) else {
+            return loader_throw(scope, "worker loader: wasm modules must be an array");
+        };
+        for index in 0..entries.length() {
+            let entry = entries
+                .get_index(scope, index)
+                .and_then(|entry| v8::Local::<v8::Array>::try_from(entry).ok())
+                .and_then(|pair| Some((pair.get_index(scope, 0)?, pair.get_index(scope, 1)?)))
+                .filter(|(name, _)| name.is_string())
+                .and_then(|(name, value)| {
+                    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
+                    Some((name.to_rust_string_lossy(scope), view))
+                });
+            let Some((name, view)) = entry else {
+                return loader_throw(scope, "worker loader: malformed wasm module entry");
+            };
+            // A name carried by both the JSON map and the side-band would
+            // silently shadow one module with the other in the registry;
+            // refuse it the way a non-string JSON module is refused.
+            if name == main || modules.iter().any(|(existing, _)| *existing == name) {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: duplicate module name {name:?}"),
+                );
+            }
+            let mut bytes = vec![0u8; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            modules.push((
+                name.clone(),
+                if explicit_modules.get(&name).map(String::as_str) == Some("data") {
+                    ModuleSource::Data(bytes.into())
+                } else {
+                    ModuleSource::Wasm(bytes.into())
+                },
+            ));
+        }
+    }
+    {
+        let seen: std::collections::HashSet<&str> = modules
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .chain(
+                code.get("modules")
+                    .and_then(|m| m.as_object())
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str)),
+            )
+            .collect();
+        for name in explicit_modules.keys() {
+            if !seen.contains(name.as_str()) {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: explicit module marker names unknown module {name:?}"),
+                );
+            }
+        }
+    }
+    for (name, source) in &modules {
+        if let ModuleSource::Wasm(bytes) = source {
+            if let Some(builtin) = crate::wasm_builtins::builtin_import(bytes) {
+                return loader_throw(
+                    scope,
+                    &format!(
+                        "worker loader: wasm module {name:?} imports builtin namespace \
+                         {builtin:?}, which cello cannot compile (compatibility flag \
+                         `wasm_esm_integration_builtins`)"
+                    ),
+                );
+            }
+        }
+    }
+    // Total module bytes, checked before compiling anything (the oversized
+    // module is never parsed) — the extra modules are not yet loaded but do
+    // count against the ceiling, as upstream.
+    let code_size: usize = src.len()
+        + modules
+            .iter()
+            .map(|(_, source)| match source {
+                ModuleSource::Text(source)
+                | ModuleSource::EsModule(source)
+                | ModuleSource::Json(source)
+                | ModuleSource::CommonJs(source) => source.len(),
+                ModuleSource::Data(bytes) | ModuleSource::Wasm(bytes) => bytes.len(),
+            })
+            .sum::<usize>();
+    let max_code_bytes = dynamic_worker_code_limit();
+    if code_size > max_code_bytes {
+        return loader_throw(
+            scope,
+            &format!(
+                "Dynamic Worker code size ({code_size} bytes) exceeds the \
+                 maximum allowed size of {max_code_bytes} bytes."
+            ),
+        );
+    }
+    // The environment crosses as structured-clone bytes. Service Binding
+    // capabilities use a separate host-minted route table, so application
+    // data can select only a route that the parent already supplied.
+    let env_arg = args.get(4);
+    let loader_env = if env_arg.is_undefined() {
+        None
+    } else {
+        let Some(bytes) = view_bytes(env_arg) else {
+            return loader_throw(scope, "worker loader: env is not a typed array");
+        };
+        let routes_arg = args.get(5);
+        let Ok(route_entries) = v8::Local::<v8::Array>::try_from(routes_arg) else {
+            return loader_throw(scope, "worker loader: env routes are not an array");
+        };
+        let mut routes = Vec::with_capacity(route_entries.length() as usize);
+        let mut total_size = bytes.len();
+        for index in 0..route_entries.length() {
+            let Some(entry) = route_entries
+                .get_index(scope, index)
+                .and_then(|value| v8::Local::<v8::Array>::try_from(value).ok())
+            else {
+                return loader_throw(scope, "worker loader: malformed env capability route");
+            };
+            let Some(script_value) = entry.get_index(scope, 0).filter(|value| value.is_string())
+            else {
+                return loader_throw(scope, "worker loader: malformed env capability script");
+            };
+            let Some(entrypoint_value) = entry.get_index(scope, 1) else {
+                return loader_throw(scope, "worker loader: malformed env capability entrypoint");
+            };
+            let entrypoint = if entrypoint_value.is_null_or_undefined() {
+                None
+            } else if entrypoint_value.is_string() {
+                Some(entrypoint_value.to_rust_string_lossy(scope))
+            } else {
+                return loader_throw(scope, "worker loader: malformed env capability entrypoint");
+            };
+            let Some(props_value) = entry.get_index(scope, 2) else {
+                return loader_throw(scope, "worker loader: malformed env capability props");
+            };
+            let Some(props) = view_bytes(props_value) else {
+                return loader_throw(scope, "worker loader: env capability props are not bytes");
+            };
+            // The route's script crosses from tenant JS (through a
+            // patchable WeakMap brand table); only a service the loading
+            // Worker declared — or its own script — may be delegated to
+            // the loaded child.
+            let route_script = script_value.to_rust_string_lossy(scope);
+            if let Err(error) = binding_policy::check_service_target(scope, &route_script) {
+                return loader_throw(scope, &error);
+            }
+            total_size = total_size.saturating_add(props.len());
+            routes.push(LoaderEnvRoute {
+                script: route_script,
+                entrypoint,
+                props,
+            });
+        }
+        if total_size > MAX_DYNAMIC_WORKER_ENV_SIZE {
+            return loader_throw(
+                scope,
+                &format!(
+                    "Dynamic Worker env size ({total_size} bytes) exceeds the maximum \
+                     allowed size of {MAX_DYNAMIC_WORKER_ENV_SIZE} bytes.",
+                ),
+            );
+        }
+        Some(LoaderEnv { bytes, routes })
+    };
+    // The harness removes the live Fetcher from the JSON and sends only the
+    // route that its private WeakMap minted. This op supplies the generation,
+    // so neither application data nor a stale child can select another graph.
+    #[derive(serde::Deserialize)]
+    struct BrokerRoute {
+        script: String,
+        entrypoint: Option<String>,
+    }
+    let outbound = args.get(2);
+    let outbound_props = args.get(3);
+    let egress = if outbound.is_undefined() {
+        actor_runtime_state(scope).egress.clone()
+    } else if outbound.is_null() {
+        EgressPolicy::Deny
+    } else {
+        let route: BrokerRoute = match serde_json::from_str(&outbound.to_rust_string_lossy(scope)) {
+            Ok(route) => route,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!("worker loader: malformed globalOutbound route: {error}"),
+                )
+            }
+        };
+        // Same forgery as the env routes: the outbound JSON names a script,
+        // so it must be one the loading Worker declared (or its own).
+        if let Err(error) = binding_policy::check_service_target(scope, &route.script) {
+            return loader_throw(scope, &error);
+        }
+        let props = match view_bytes(outbound_props) {
+            Some(props) => props,
+            None => {
+                return loader_throw(
+                    scope,
+                    "worker loader: globalOutbound props are not a typed array",
+                )
+            }
+        };
+        let entrypoint = match route.entrypoint {
+            Some(name) => Some(crate::WorkerFetchEntrypoint { name, props }),
+            None if props.is_empty() => None,
+            None => {
+                return loader_throw(
+                    scope,
+                    "worker loader: globalOutbound props require an entrypoint",
+                )
+            }
+        };
+        EgressPolicy::Broker(OutboundBroker {
+            generation,
+            script: route.script,
+            entrypoint,
+        })
+    };
+    let owner = scope
+        .get_slot::<LoaderOwner>()
+        .expect("Worker isolate has a Loader owner")
+        .clone();
+    // Honor the WorkerCode's declared compatibility (workerd worker_compat
+    // reads snake_case keys); Code Mode workers keep RPC on regardless.
+    let compat_metadata = serde_json::json!({
+        "compatibility_date": code.get("compatibilityDate"),
+        "compatibility_flags": code.get("compatibilityFlags"),
+    });
+    if let Err(error) = crate::reject_unsupported_compat_metadata(&compat_metadata) {
+        return loader_throw(scope, &format!("worker loader: {error}"));
+    }
+    let mut compat = crate::worker_compat(&compat_metadata);
+    compat.js_rpc = true;
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle,
+        Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
+    };
+    let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
+    let id = match admit_loaded_worker(owner, state) {
+        Ok(id) => id,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let config = Arc::new(
+        WorkerConfig::new(WorkerConfigOptions {
+            src,
+            script_name: format!("__loader:{id}"),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            // A loaded worker reaches D1 only if its parent injects a stub;
+            // ambient bindings are exactly what Code Mode withholds.
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
+            invocation_limits: None,
+            vars: Vec::new(),
+            node: String::new(),
+            modules,
+            compat,
+        })
+        .into_dynamic_worker()
+        .with_main_module_name(main.to_string())
+        .with_generation(generation)
+        .with_egress(egress)
+        .with_resource_limits(limits)
+        .with_tail_reporting(tail_reporting)
+        .with_loader_env(loader_env),
+    );
+    handle.spawn(async move {
+        let state = match tokio::task::spawn_blocking(move || Worker::load_config(config)).await {
+            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker)),
+            Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
+            Err(error) => LoaderState::Failed(Arc::from(format!(
+                "worker loader: load task failed: {error}"
+            ))),
+        };
+        loaded.send_replace(state);
+    });
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `__loader_fetch(id, url, method, body, headersJson, streamId, entrypoint,
+/// propsSc, limitsJson, tailReporting, cancellable)` -> Promise<json> or
+/// [Promise<json>, Promise<json>].
+/// The loaded-worker analog of `__svc_call`: it encodes the response the same
+/// way and can return a separate report after the invocation finishes.
+fn op_loader_fetch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let entrypoint = args.get(6);
+    if !entrypoint.is_string() {
+        return loader_throw(scope, "worker loader: the entrypoint is not a string");
+    }
+    let entrypoint = entrypoint.to_rust_string_lossy(scope);
+    let props = match loader_props_bytes(args.get(7)) {
+        Ok(props) => props,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let invocation_limits = match loader_invocation_limits(scope, args.get(8)) {
+        Ok(limits) => limits,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    // The Worker already stores its default handler, including the synthetic
+    // missing-handler function for a class-only module. A named entrypoint
+    // must instead use the harness dispatcher, so an absent name fails rather
+    // than falling back to the default export. A props-carrying default fetch
+    // also needs that dispatcher because the direct path cannot install props.
+    let entrypoint =
+        (entrypoint != "default" || !props.is_empty()).then_some(crate::WorkerFetchEntrypoint {
+            name: entrypoint,
+            props,
+        });
+    let stream_arg = args.get(5);
+    let body = if stream_arg.is_number() {
+        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+    } else if args.get(3).is_null_or_undefined() {
+        // An absent request body crosses as undefined (#142).
+        RequestBody::Absent
+    } else {
+        let Some(bytes) = view_bytes(args.get(3)) else {
+            return loader_throw(
+                scope,
+                "worker loader: the request body is not a typed array",
+            );
+        };
+        RequestBody::Bytes(bytes.into())
+    };
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!(
+                        "worker loader: the request headers are not a name/value list: {error}"
+                    ),
+                )
+            }
+        };
+    let want_tail_report = args.get(9).boolean_value(scope);
+    // The caller's AbortSignal cancels through the registry that
+    // `__do_call_cancel` already reads, as a service-binding call does. Only a
+    // call with a signal registers, because nothing else can name the id.
+    let cancellable = args.get(10).boolean_value(scope);
+    let (cancel_id, cancel, cancel_guard, cancellation) = if cancellable {
+        let request_id = next_do_request_id();
+        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+        // Minted here so the registry entry carries the lifetime the abort
+        // must publish to: `op_do_call_cancel` publishes synchronously
+        // instead of relying on the call's select being polled after the
+        // caller's entry retires (upstream #281).
+        let cancellation = crate::runtime::RequestCancellationLifetime::stateless();
+        do_call_cancels()
+            .lock()
+            .unwrap()
+            .insert(request_id, (cancel_sender, Some(cancellation.clone())));
+        (
+            Some(request_id),
+            Some(cancel_receiver),
+            Some(DoCallCancelGuard::new(request_id)),
+            Some(cancellation),
+        )
+    } else {
+        (None, None, None, None)
+    };
+    let (tail_report, tail_receive) = if want_tail_report {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        (Some(send), Some(receive))
+    } else {
+        (None, None)
+    };
+    let mut body_guard = match body.stream_id() {
+        Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
+            Some(guard) => guard,
+            None => return loader_throw(scope, "worker loader: the body stream is not owned"),
+        },
+        None => RequestBodyGuard::of(&body),
+    };
+    let loaded = owned_loader_state(scope, id);
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Service);
+    let stream_service = http_stream_service();
+    let async_id = asyncrt::enqueue(async move {
+        let mut cancel_guard = cancel_guard;
+        // Own the lifetime's retirement until the driver takes it: an abort
+        // published while awaiting the gate or the slot below lands in
+        // `pending_aborts`, and retiring the call before `drive_fetch_job`
+        // starts would otherwise leave that entry with no driver to finish
+        // it. Disarmed at the spawn below; from there the driver's own
+        // guard owns retirement, and finishing here first would clear a
+        // published abort before the driver task polls it.
+        let mut dispatch_guard = LoaderFetchCancellationGuard::armed(&cancellation);
+        // The child's own `IoContext` has an empty egress stack, so nothing
+        // inside it gates what it sends onward. Holding the call until the
+        // caller's writes are proven makes every effect of the loaded worker
+        // trail that proof, as a service-binding call already does.
+        await_egress_gate(gate).await?;
+        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        let slot = loaded_worker_slot(state).await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            entrypoint,
+            invocation_limits,
+            url,
+            method,
+            body,
+            headers,
+            // A loaded Worker receives an incoming request like a service
+            // target does. The lifetime below supplies the id, which selects
+            // the stream-aware construction path and gives an abandoned
+            // request a lifecycle owner.
+            request_id: None,
+            tail_report,
+            reply,
+        };
+        // Without this shared lifetime, a caller's abort rejected only the
+        // caller's promise and the child ran to completion with a live
+        // `request.signal` (denoland/celld#257).
+        let cancellation =
+            cancellation.unwrap_or_else(crate::runtime::RequestCancellationLifetime::stateless);
+        let driving = tokio::spawn(cancellation.clone().drive_fetch_job(slot, job));
+        // The driver owns retirement from here: `drive_fetch_job` installs
+        // its own finish-on-drop guard before it returns, so a retire after
+        // this point still retires through the driver. Disarming keeps this
+        // block from clearing a published abort the driver task has not
+        // polled yet.
+        dispatch_guard.disarm();
+        let response = async {
+            match receive.await {
+                Ok(response) => response,
+                Err(_) => Err(match driving.await {
+                    Err(error) => anyhow::anyhow!("loaded worker task died: {error}"),
+                    Ok(()) => anyhow::anyhow!("loaded worker dropped response"),
+                }),
+            }
+        };
+        let response =
+            crate::runtime::receive_service_fetch_response(response, cancellation, cancel).await;
+        if let Some(cancel_guard) = cancel_guard.as_mut() {
+            cancel_guard.disarm();
+        }
+        let response = response.map_err(|error| format!("{error}"))?;
+        // The response proves that the loaded Worker installed its request
+        // context. That context owns an unread body tail through its
+        // waitUntil work.
+        body_guard.disarm();
+        encode_http_response_native(response, true, &stream_service)
+    });
+    let response = promise_for(scope, async_id);
+    if let Some(request_id) = cancel_id {
+        attach_cancel_id(scope, response, request_id);
+    }
+    let Some(tail_receive) = tail_receive else {
+        rv.set(response);
+        return;
+    };
+    let report_id = asyncrt::enqueue(async move {
+        tail_receive
+            .await
+            .map_err(|error| format!("loaded worker dropped tail report: {error}"))
+    });
+    let report = promise_for(scope, report_id);
+    let pair = v8::Array::new_with_elements(scope, &[response, report]);
+    rv.set(pair.into());
+}
+
+/// `__loader_rpc(id, entrypoint, method, argsSc, propsSc, limitsJson)` ->
+/// Promise<Uint8Array>. The loaded-worker analog of `__svc_rpc`: a
+/// named-entrypoint method call whose args and result are V8 structured-clone
+/// bytes. `propsSc` carries `getEntrypoint(name, {props})` to the callee's
+/// `ctx.props` in the same encoding; it is empty for no props.
+fn op_loader_rpc(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let call_args = view_bytes(args.get(3)).unwrap_or_default();
+    let props = match loader_props_bytes(args.get(4)) {
+        Ok(props) => props,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let invocation_limits = match loader_invocation_limits(scope, args.get(5)) {
+        Ok(limits) => limits,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    // The props ride on `WorkerJob::Rpc` for the whole call, so an unbounded
+    // value is an unbounded per-call allocation in the host. The harness checks
+    // nothing here: it runs in the calling worker's isolate beside the
+    // application's code, so only this op can bound the value.
+    let loaded = owned_loader_state(scope, id);
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Service);
+    let async_id = asyncrt::enqueue(async move {
+        // The same rule as `op_loader_fetch`: the call carries cell state.
+        await_egress_gate(gate).await?;
+        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        let slot = loaded_worker_slot(state).await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Rpc {
+            request_id: None,
+            entrypoint,
+            operation: crate::WorkerRpcOperation::Call {
+                path: vec![method],
+                args: call_args,
+            },
+            props,
+            invocation_limits,
+            reply,
+        };
+        let driving = tokio::spawn(crate::runtime::drive(slot, job, None));
+        match receive.await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(_) => match driving.await {
+                Err(error) => Err(format!("loaded worker task died: {error}")),
+                Ok(()) => Err("loaded worker dropped RPC result".to_string()),
+            },
+        }
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+fn facet_scope(class_name: &str, parent_scope: &str, owner: &str, name: &str) -> String {
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    digest.update(parent_scope.as_bytes());
+    digest.update([0]);
+    digest.update(owner.as_bytes());
+    digest.update([0]);
+    digest.update(name.as_bytes());
+    let digest: [u8; 32] = digest.finalize().into();
+    format!("{class_name}:{}", durable_object_id_hex(&digest))
+}
+
+/// Activate a facet's stream through the host loop, which owns the
+/// replicator, and answer its database file and whether it was restored.
+async fn open_facet_file(
+    parent: &storage::StorageIdentity,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut names = parent.facet_path.clone();
+    names.push(name.to_string());
+    let Some(sender) = FACET_TX.get() else {
+        // No host loop runs the replicator, so the file sits beside the
+        // root's database and is named after it, as workerd names a facet
+        // `<id>.<facet>.sqlite`.
+        let stream = crate::engine_api::facet_cell(&parent.root_scope, &names);
+        let facet = stream[parent.root_scope.len()..]
+            .trim_start_matches('/')
+            .replace('/', "-");
+        let root = std::path::Path::new(&parent.root_path);
+        let file = root.file_name().unwrap().to_string_lossy();
+        return Ok(root.with_file_name(format!("{file}.{facet}.sqlite")));
+    };
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let request = FacetReq::Open {
+        root: parent.root_scope.clone(),
+        epoch: parent.epoch,
+        names,
+        reply,
+    };
+    sender
+        .send(request)
+        .map_err(|_| "the facet channel closed".to_string())?;
+    receive
+        .await
+        .map_err(|_| "the facet open was dropped".to_string())?
+        .map_err(|error| format!("open the facet database: {error:#}"))
+}
+
+struct FacetStart {
+    class_name: String,
+    parent_scope: String,
+    owner: String,
+    name: String,
+    id_sc: Vec<u8>,
+    props_sc: Vec<u8>,
+    parent: storage::StorageIdentity,
+}
+
+/// A facet ready for one call, with what its reply must wait for.
+struct LoadedFacet {
+    slot: Arc<crate::pool::Slot>,
+    scope: String,
+    /// The cell whose database holds the facet's, which owns the facet.
+    root: String,
+    stream: String,
+    epoch: u64,
+    /// See `storage::facet_opening`.
+    opening: u64,
+}
+
+impl LoadedFacet {
+    /// Route the socket of a facet's upgrade through the facet's root.
+    ///
+    /// Recorded here, where the host knows which facet answered, because the
+    /// response's target names only the facet's scope. A target that the
+    /// facet did not accept keeps its own route.
+    fn attach_websocket(&self, response: &HttpResponse) {
+        if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
+            ws_attach_facet(
+                target.id,
+                &self.scope,
+                FacetSocket {
+                    root: self.root.clone(),
+                    stream: self.stream.clone(),
+                    epoch: self.epoch,
+                    opening: self.opening,
+                },
+            );
+        }
+    }
+
+    /// Prove the facet's stream before its response leaves, and release a
+    /// socket that the facet accepted for a response that fails this proof.
+    ///
+    /// The response carries the only reference the host has to that socket.
+    /// A dropped response would keep the registration and its regular-socket
+    /// count for the life of the process. Only the proof is covered: the
+    /// later encode fails only when the stream service has closed, and the
+    /// facet's own response read fails first on that service.
+    ///
+    /// Takes the socket's id rather than the response: a response with a
+    /// body stream is not `Sync`, so a borrow of it across the proof would
+    /// make the op's future not `Send`.
+    async fn gate_response(&self, socket: Option<u64>) -> Result<(), String> {
+        let gated = self.gate_reply().await;
+        if let (Err(_), Some(id)) = (&gated, socket) {
+            ws_release_unanswered(id, &self.scope);
+        }
+        gated
+    }
+
+    /// A facet's reply leaves as workerd's facet output gate lets it: after
+    /// every write the facet committed is durable on its own stream. That
+    /// covers an earlier call's write this reply can reveal as well as the
+    /// call's own, and an error reply as well as a result.
+    async fn gate_reply(&self) -> Result<(), String> {
+        prove_facet(self.stream.clone(), self.epoch)
+            .await
+            .map_err(|refusal| format!("facet reply: {refusal}"))
+    }
+}
+
+/// The loader id of a class from the script's own `ctx.exports`. Loaded
+/// Workers' ids start at 1.
+const OWN_SCRIPT_LOADER: u64 = 0;
+
+/// The isolate a facet's class runs in: a loaded Worker's, or, for a class
+/// of the root's own script, the root's own, as workerd runs it.
+enum FacetHost {
+    Loaded(tokio::sync::watch::Receiver<LoaderState>),
+    Own(Arc<crate::pool::Slot>),
+}
+
+impl FacetHost {
+    /// Resolved in the op, while the root's turn names its slot. A foreign
+    /// loader id answers exactly as an unknown one: ids are sequential
+    /// registry keys, so resolving without the owner check would let one
+    /// script drive another's loaded worker.
+    fn of(scope: &mut v8::PinScope, loader: u64) -> Result<Self, String> {
+        if loader == OWN_SCRIPT_LOADER {
+            return crate::pool::current_slot()
+                .map(Self::Own)
+                .ok_or_else(|| "facet: no isolate runs this turn".to_string());
+        }
+        owned_loader_state(scope, loader)
+            .map(Self::Loaded)
+            .ok_or_else(|| "worker loader: unknown worker".to_string())
+    }
+
+    async fn slot(self) -> Result<Arc<crate::pool::Slot>, String> {
+        match self {
+            Self::Loaded(loaded) => loaded_worker_slot(loaded).await,
+            Self::Own(slot) => Ok(slot),
+        }
+    }
+
+    /// Whether the facet runs in a loaded Worker's isolate, which the root's
+    /// give-back must close and which `ROOT_FACETS` records. A facet of a
+    /// loaded Worker's own class runs in that Worker's isolate too.
+    fn is_loaded_worker(&self) -> bool {
+        match self {
+            Self::Loaded(_) => true,
+            Self::Own(slot) => slot.is_loaded_worker(),
+        }
+    }
+}
+
+/// The facets that each root runs in loaded Workers' isolates, by the root's
+/// cell and epoch. A facet of a loaded Worker's own class counts, because it
+/// runs in that Worker's isolate.
+///
+/// A loaded Worker can outlive a root through another stub or until garbage
+/// collection. Neither lifetime tells the loaded isolate when a root stops,
+/// so connection closure cannot depend on collection. The root's own
+/// `facets._release()` invalidates its stubs synchronously: the give-back
+/// turn cannot drive an asynchronous abort. Previously, each reactivation
+/// left a connection open on an unlinked file, with the facet's JavaScript
+/// state. The adoption turn records each facet here, and the root's
+/// give-back closes them.
+///
+/// A facet that runs in the root's own isolate is not recorded:
+/// `finish_cell_adoption` closes it in the root's give-back turn, and its
+/// slot can be freed while a reference is held, so a later turn on it would
+/// panic.
+static ROOT_FACETS: OnceLock<Mutex<HashMap<(String, u64), RootFacets>>> = OnceLock::new();
+
+fn root_facets() -> std::sync::MutexGuard<'static, HashMap<(String, u64), RootFacets>> {
+    ROOT_FACETS
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("root facets poisoned")
+}
+
+#[derive(Default)]
+struct RootFacets {
+    /// Facet calls between their start and their adoption turn. The entry
+    /// lives while one runs, so a call that adopts after the root stopped
+    /// finds `stopped` rather than a fresh entry.
+    pending: usize,
+    /// The root gave its residency back and does not run again at this
+    /// epoch, so no facet of it can be adopted.
+    stopped: bool,
+    /// Each slot keeps its loaded isolate alive until the release closes
+    /// the facet in it.
+    open: Vec<RecordedFacet>,
+}
+
+/// A facet that a root runs in a loaded Worker's isolate.
+struct RecordedFacet {
+    slot: Arc<crate::pool::Slot>,
+    scope: String,
+    /// The facet names from the root down to this facet, which find the
+    /// facets below an aborted one.
+    path: Vec<String>,
+}
+
+/// One facet call of a root, from its start until its adoption turn.
+struct PendingFacet {
+    key: (String, u64),
+}
+
+impl PendingFacet {
+    fn begin(root: &str, epoch: u64) -> Result<Self, String> {
+        let key = (root.to_string(), epoch);
+        let mut roots = root_facets();
+        let entry = roots.entry(key.clone()).or_default();
+        if entry.stopped {
+            return Err(format!("{root} epoch {epoch} stopped"));
+        }
+        entry.pending += 1;
+        Ok(Self { key })
+    }
+
+    /// Record the facet before its adoption. Call inside the adoption turn:
+    /// a release that takes the record queues its close behind this turn on
+    /// the same slot, and a release that came first makes this refuse.
+    fn record(
+        &self,
+        slot: &Arc<crate::pool::Slot>,
+        scope: &str,
+        path: &[String],
+    ) -> Result<(), String> {
+        let mut roots = root_facets();
+        let entry = roots
+            .get_mut(&self.key)
+            .expect("a pending facet keeps its entry");
+        if entry.stopped {
+            return Err(format!("{} epoch {} stopped", self.key.0, self.key.1));
+        }
+        if !entry
+            .open
+            .iter()
+            .any(|open| Arc::ptr_eq(&open.slot, slot) && open.scope == scope)
+        {
+            entry.open.push(RecordedFacet {
+                slot: slot.clone(),
+                scope: scope.to_string(),
+                path: path.to_vec(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingFacet {
+    fn drop(&mut self) {
+        let mut roots = root_facets();
+        if let Some(entry) = roots.get_mut(&self.key) {
+            entry.pending -= 1;
+            if entry.pending == 0 && entry.open.is_empty() {
+                roots.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// How a root leaves the isolate that runs it.
+#[derive(Clone, Copy)]
+pub(crate) enum RootRelease {
+    /// The root stops at this epoch: its facets close, and none opens again.
+    Stop,
+    /// The root restarts at the same epoch on another generation. It builds
+    /// a new facet manager there, so the facets of this one close, but the
+    /// new instance can open its own.
+    ///
+    /// A call of the old instance can still adopt after this release, and
+    /// that is bounded. The facet ops read the root's storage identity
+    /// synchronously, and the give-back closed that storage, so only a call
+    /// that started before the swap turn gets here. It records under the
+    /// same root and epoch, so the root's next release closes it. Marking
+    /// the epoch stopped instead would refuse the new instance's facets.
+    Swap,
+}
+
+/// Close each facet that `root` runs in a loaded Worker's isolate. The
+/// caller gives the root back first, so the root cannot start a facet call
+/// after the facets are taken.
+pub(crate) async fn release_root_facets(root: &str, epoch: u64, release: RootRelease) {
+    let key = (root.to_string(), epoch);
+    let open = {
+        let mut roots = root_facets();
+        let Some(entry) = roots.get_mut(&key) else {
+            return;
+        };
+        if matches!(release, RootRelease::Stop) {
+            entry.stopped = true;
+        }
+        let open = std::mem::take(&mut entry.open);
+        if entry.pending == 0 {
+            roots.remove(&key);
+        }
+        open
+    };
+    // A nested facet records after its parent, so it closes first.
+    for RecordedFacet { slot, scope, .. } in open.into_iter().rev() {
+        if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
+            tracing::warn!(root, epoch, facet = %scope, %error, "a facet did not close with its root");
+        }
+        ws_close_facet(&scope, "the parent Durable Object was released");
+    }
+}
+
+/// Take the records of the facets below the facet at `path`, deepest first.
+/// Their isolates can differ from the aborted facet's: a child of a loaded
+/// class runs in its own loaded Worker.
+fn take_recorded_facets_below(root: &str, epoch: u64, path: &[String]) -> Vec<RecordedFacet> {
+    let key = (root.to_string(), epoch);
+    let mut roots = root_facets();
+    let Some(entry) = roots.get_mut(&key) else {
+        return Vec::new();
+    };
+    let (mut below, kept) = std::mem::take(&mut entry.open)
+        .into_iter()
+        .partition::<Vec<_>, _>(|open| open.path.len() > path.len() && open.path.starts_with(path));
+    entry.open = kept;
+    if entry.pending == 0 && entry.open.is_empty() {
+        roots.remove(&key);
+    }
+    below.sort_by_key(|open| std::cmp::Reverse(open.path.len()));
+    below
+}
+
+/// The loaded isolate that runs the facet `scope` of `root` at `epoch`, while
+/// the root's give-back has not closed it. `None` also answers for a facet in
+/// the root's own isolate, which the root's residency pins instead.
+pub(crate) fn recorded_facet_slot(
+    root: &str,
+    epoch: u64,
+    scope: &str,
+) -> Option<Arc<crate::pool::Slot>> {
+    root_facets()
+        .get(&(root.to_string(), epoch))?
+        .open
+        .iter()
+        .find(|open| open.scope == scope)
+        .map(|open| open.slot.clone())
+}
+
+/// Prove every write that a facet committed on its own stream.
+pub(crate) async fn prove_facet_stream(stream: String, epoch: u64) -> anyhow::Result<()> {
+    prove_facet(stream, epoch)
+        .await
+        .map_err(|refusal| anyhow!("facet output: {refusal}"))
+}
+
+/// Drop an aborted facet's record, which its abort closed already.
+fn forget_root_facet(root: &str, epoch: u64, slot: &Arc<crate::pool::Slot>, scope: &str) {
+    let key = (root.to_string(), epoch);
+    let mut roots = root_facets();
+    if let Some(entry) = roots.get_mut(&key) {
+        entry
+            .open
+            .retain(|open| !(Arc::ptr_eq(&open.slot, slot) && open.scope == scope));
+        if entry.pending == 0 && entry.open.is_empty() {
+            roots.remove(&key);
+        }
+    }
+}
+
+async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
+    let mut names = start.parent.facet_path.clone();
+    names.push(start.name.clone());
+    // An aborted run of this facet may still hold its database. A close that
+    // failed has already been logged, and leaves nothing to wait for; one
+    // that hangs must not wedge every later run of the facet, so the wait is
+    // bounded and the open proceeds.
+    let closing = facet_closes()
+        .get(&(start.parent.root_scope.clone(), names.clone()))
+        .cloned();
+    if let Some(close) = closing {
+        if crate::asyncrt::timeout(FACET_CLOSE_WAIT, close_ended(close))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                facet = %crate::engine_api::facet_cell(&start.parent.root_scope, &names),
+                "an aborted facet's close did not end; opening its database anyway"
+            );
+        }
+    }
+    let pending = if host.is_loaded_worker() {
+        Some(PendingFacet::begin(
+            &start.parent.root_scope,
+            start.parent.epoch,
+        )?)
+    } else {
+        None
+    };
+    let slot = host.slot().await?;
+    let file = open_facet_file(&start.parent, &start.name).await?;
+    let stream = crate::engine_api::facet_cell(&start.parent.root_scope, &names);
+    let epoch = start.parent.epoch;
+    let scope = facet_scope(
+        &start.class_name,
+        &start.parent_scope,
+        &start.owner,
+        &start.name,
+    );
+    let opening = slot
+        .turn(|worker| {
+            if let Some(pending) = &pending {
+                pending.record(&slot, &scope, &names)?;
+            }
+            worker
+                .own_embedded_cell(
+                    &scope,
+                    &start.parent,
+                    &start.name,
+                    start.id_sc,
+                    start.props_sc,
+                    file,
+                )
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await
+        .map_err(|error| format!("worker loader facet: {error}"))?;
+    Ok(LoadedFacet {
+        slot,
+        scope,
+        root: start.parent.root_scope,
+        stream,
+        epoch,
+        opening,
+    })
+}
+
+fn op_facet_rpc(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(1).to_rust_string_lossy(scope);
+    let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    let owner = args.get(3).to_rust_string_lossy(scope);
+    let name = args.get(4).to_rust_string_lossy(scope);
+    let Some(id_sc) = view_bytes(args.get(5)) else {
+        return loader_throw(scope, "facet identity is not a typed array");
+    };
+    let props_sc = match loader_props_bytes(args.get(6)) {
+        Ok(props) => props,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let method = args.get(7).to_rust_string_lossy(scope);
+    let call_args = view_bytes(args.get(8)).unwrap_or_default();
+    if let Err(error) = binding_policy::require_executing_cell(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
+    let parent = match storage::storage_identity(&parent_scope) {
+        Ok(Some(parent)) => parent,
+        Ok(None) => {
+            return loader_throw(
+                scope,
+                "facets are available only inside a Durable Object event",
+            )
+        }
+        Err(error) => return loader_throw(scope, &error.to_string()),
+    };
+    let host = FacetHost::of(scope, loader);
+    let trace = current_trace_context(scope);
+    let async_id = asyncrt::enqueue(async move {
+        let facet = prepare_facet(
+            host?,
+            FacetStart {
+                class_name,
+                parent_scope,
+                owner,
+                name,
+                id_sc,
+                props_sc,
+                parent,
+            },
+        )
+        .await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Rpc {
+            request_id: None,
+            scope: facet.scope.clone(),
+            name: None,
+            method,
+            args: RpcData::V8(call_args.into()),
+            trusted: false,
+            reply,
+        };
+        let driving = tokio::spawn(crate::runtime::drive_cell(
+            facet.slot.affiliate(),
+            job,
+            None,
+            trace,
+        ));
+        let replied = receive.await;
+        if replied.is_ok() {
+            facet.gate_reply().await?;
+        }
+        match replied {
+            Ok(Ok(outcome)) => match outcome.data {
+                RpcData::V8(bytes) => {
+                    facet.gate_reply().await?;
+                    Ok(Vec::<u8>::from(bytes))
+                }
+                RpcData::Json(_) => Err("facet RPC answered JSON".to_string()),
+            },
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(_) => match driving.await {
+                Err(error) => Err(format!("facet RPC task died: {error}")),
+                Ok(()) => Err("facet dropped RPC result".to_string()),
+            },
+        }
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+fn op_facet_fetch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(1).to_rust_string_lossy(scope);
+    let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    let owner = args.get(3).to_rust_string_lossy(scope);
+    let name = args.get(4).to_rust_string_lossy(scope);
+    let Some(id_sc) = view_bytes(args.get(5)) else {
+        return loader_throw(scope, "facet identity is not a typed array");
+    };
+    let props_sc = match loader_props_bytes(args.get(6)) {
+        Ok(props) => props,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    let url = args.get(7).to_rust_string_lossy(scope);
+    let method = args.get(8).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
+    let stream_arg = args.get(11);
+    let body = if stream_arg.is_number() {
+        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+    } else if args.get(9).is_null_or_undefined() {
+        // An absent request body crosses as undefined (#142).
+        RequestBody::Absent
+    } else {
+        let Some(bytes) = view_bytes(args.get(9)) else {
+            return loader_throw(scope, "facet: the request body is not a typed array");
+        };
+        RequestBody::Bytes(bytes.into())
+    };
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(10).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
+        };
+    let mut body_guard = match body.stream_id() {
+        Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
+            Some(guard) => guard,
+            None => return loader_throw(scope, "facet: the body stream is not owned"),
+        },
+        None => RequestBodyGuard::of(&body),
+    };
+    let parent = match storage::storage_identity(&parent_scope) {
+        Ok(Some(parent)) => parent,
+        Ok(None) => {
+            return loader_throw(
+                scope,
+                "facets are available only inside a Durable Object event",
+            )
+        }
+        Err(error) => return loader_throw(scope, &error.to_string()),
+    };
+    let host = FacetHost::of(scope, loader);
+    let trace = current_trace_context(scope);
+    let stream_service = http_stream_service();
+    let async_id = asyncrt::enqueue(async move {
+        let facet = prepare_facet(
+            host?,
+            FacetStart {
+                class_name,
+                parent_scope,
+                owner,
+                name,
+                id_sc,
+                props_sc,
+                parent,
+            },
+        )
+        .await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Fetch {
+            request_id: None,
+            scope: facet.scope.clone(),
+            name: None,
+            url,
+            method,
+            body,
+            headers,
+            reply,
+            order: None,
+            operator_ingress: false,
+        };
+        let driving = tokio::spawn(crate::runtime::drive_cell(
+            facet.slot.affiliate(),
+            job,
+            None,
+            trace,
+        ));
+        let replied = receive.await;
+        if let Ok(Err(_)) = &replied {
+            facet.gate_reply().await?;
+        }
+        match replied {
+            Ok(Ok(response)) => {
+                body_guard.disarm();
+                let socket = match &response.websocket {
+                    Some(HttpResponseWebSocket::Cell(target)) => Some(target.id),
+                    _ => None,
+                };
+                facet.gate_response(socket).await?;
+                facet.attach_websocket(&response);
+                encode_http_response_native(response, true, &stream_service)
+            }
+            Ok(Err(error)) => Err(format!("{error}")),
+            Err(_) => match driving.await {
+                Err(error) => Err(format!("facet fetch task died: {error}")),
+                Ok(()) => Err("facet dropped fetch response".to_string()),
+            },
+        }
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// A facet's database: its root and its path below it.
+type FacetKey = (String, Vec<String>);
+/// The close of an aborted facet run; `None` until it ends.
+type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// The facet closes still running, by the database each one releases. The
+/// next run of a facet opens its database only once its close has ended.
+static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> = LazyLock::new(Mutex::default);
+
+/// How long a facet's next run waits for an aborted run's close before
+/// opening anyway. The close is a turn on the facet's isolate; a close that
+/// has not finished by now is stuck, and waiting on it forever would wedge
+/// the facet.
+const FACET_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Removes a close from [`FACET_CLOSES`] when its task ends, however it
+/// ends: a dropped or panicking task must not leave a later run of the facet
+/// waiting on a close that can no longer report.
+struct FacetCloseRegistration {
+    key: FacetKey,
+    channel: FacetClose,
+}
+
+impl Drop for FacetCloseRegistration {
+    fn drop(&mut self) {
+        let mut closes = facet_closes();
+        if closes
+            .get(&self.key)
+            .is_some_and(|close| close.same_channel(&self.channel))
+        {
+            closes.remove(&self.key);
+        }
+    }
+}
+
+fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
+    FACET_CLOSES.lock().expect("facet closes poisoned")
+}
+
+async fn close_ended(mut close: FacetClose) -> Result<(), String> {
+    match close.wait_for(Option::is_some).await {
+        Ok(ended) => ended.clone().expect("an ended close has an outcome"),
+        Err(_) => Err("the facet close task ended".to_string()),
+    }
+}
+
+/// `__facet_abort(loader, className, parentScope, owner, name)`.
+///
+/// The close runs on a task of its own, not as an op of the calling event:
+/// `ctx.abort()` terminates that event, and `ctx.facets.abort()` lets it end,
+/// either of which would drop the op. The op only waits for the close.
+fn op_facet_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(1).to_rust_string_lossy(scope);
+    let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    let owner = args.get(3).to_rust_string_lossy(scope);
+    let name = args.get(4).to_rust_string_lossy(scope);
+    let host = FacetHost::of(scope, loader);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
+    let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
+    // The root that recorded the facet, and the facet's place below it. A
+    // parent without storage has no record to drop and no facet below.
+    let root = storage::storage_identity(&parent_scope)
+        .ok()
+        .flatten()
+        .map(|parent| {
+            let mut path = parent.facet_path;
+            path.push(name.clone());
+            (parent.root_scope, parent.epoch, path)
+        });
+    let key = root
+        .as_ref()
+        .map(|(root, _, path)| (root.clone(), path.clone()));
+    let close = async move {
+        let host = host?;
+        let recorded = host.is_loaded_worker();
+        let slot = host.slot().await?;
+        const ABORTED: &str = "the Durable Object facet was aborted";
+        // A facet below this one can run in another loaded Worker, which
+        // only its root's record names.
+        let below = match &root {
+            Some((root, epoch, path)) => take_recorded_facets_below(root, *epoch, path),
+            None => Vec::new(),
+        };
+        for RecordedFacet { slot, scope, .. } in below {
+            if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
+                tracing::warn!(facet = %scope, %error, "a facet did not close with its parent");
+            }
+            ws_close_facet(&scope, ABORTED);
+        }
+        let (closed, outcome) = match &root {
+            Some((root, _, path)) => {
+                slot.turn(|worker| worker.close_facet_tree(&facet_scope, root, path))
+                    .await
+            }
+            None => {
+                let outcome = slot
+                    .turn(|worker| worker.own_cell(&facet_scope, None))
+                    .await
+                    .map(|_| ());
+                (vec![facet_scope.clone()], outcome)
+            }
+        };
+        // Close the sockets whether or not the close turn succeeded: no
+        // later event can reach a facet that its parent aborted.
+        for scope in &closed {
+            ws_close_facet(scope, ABORTED);
+        }
+        if let (true, Some((root, epoch, _))) = (recorded, &root) {
+            forget_root_facet(root, *epoch, &slot, &facet_scope);
+        }
+        outcome.map_err(|error| format!("abort facet: {error}"))
+    };
+    let (ended, closing) = tokio::sync::watch::channel(None);
+    let registered = key.map(|key| {
+        facet_closes().insert(key.clone(), closing.clone());
+        // Created beside the insert, so every path out of the task removes
+        // the entry.
+        FacetCloseRegistration {
+            key,
+            channel: closing.clone(),
+        }
+    });
+    asyncrt::spawn(async move {
+        // Dropped with the task, after the close has reported.
+        let _registered = registered;
+        let outcome = close.await;
+        if let Err(error) = &outcome {
+            tracing::warn!(%error, "an aborted facet did not close");
+        }
+        let _ = ended.send(Some(outcome));
+    })
+    .detach();
+    let async_id = asyncrt::enqueue(async move { close_ended(closing).await.map(|()| Vec::new()) });
+    rv.set(promise_for(scope, async_id));
+}
+
+fn op_facet_delete(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let parent_scope = args.get(0).to_rust_string_lossy(scope);
+    let name = args.get(1).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &parent_scope) {
+        return loader_throw(scope, &error);
+    }
+    let parent = match storage::storage_identity(&parent_scope) {
+        Ok(Some(parent)) => parent,
+        Ok(None) => {
+            return loader_throw(
+                scope,
+                "facets are available only inside a Durable Object event",
+            )
+        }
+        Err(error) => return loader_throw(scope, &error.to_string()),
+    };
+    if let Err(error) = storage::delete_legacy_facet(&parent, &name) {
+        return loader_throw(scope, &format!("delete facet storage: {error}"));
+    }
+    let mut names = parent.facet_path.clone();
+    names.push(name);
+    let async_id = asyncrt::enqueue(async move {
+        let Some(sender) = FACET_TX.get() else {
+            let path = open_facet_file(&parent, names.last().unwrap()).await?;
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.clone().into_os_string();
+                file.push(suffix);
+                let _ = asyncrt::fs().remove_file(std::path::Path::new(&file));
+            }
+            return Ok(Vec::new());
+        };
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let request = FacetReq::Delete {
+            root: parent.root_scope,
+            epoch: parent.epoch,
+            names,
+            reply,
+        };
+        sender
+            .send(request)
+            .map_err(|_| "the facet channel closed".to_string())?;
+        receive
+            .await
+            .map_err(|_| "the facet delete was dropped".to_string())?
+            .map_err(|error| format!("delete facet storage: {error:#}"))?;
+        Ok(Vec::new())
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// `__loader_drop(id)` — release the loader's ownership on explicit disposal
+/// or collection of the shared JavaScript load lifetime. In-flight calls and
+/// root facet records retain their own references until they finish.
+fn op_loader_drop(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let owner = scope.get_slot::<LoaderOwner>().cloned();
+    if let Some(entry) = owner.and_then(|owner| take_owned_loader(id, &owner)) {
+        // This op runs while the parent isolate is entered. The load state can
+        // own the loaded isolate, and V8 forbids dropping one isolate while a
+        // different isolate is entered on the same thread. Hand the final
+        // reference to the host scheduler so destruction happens after this
+        // turn has left V8.
+        asyncrt::op_handle().spawn(async move { drop(entry.state) });
+    }
+}
+
+/// `__charge_subrequest()` spends one subrequest from the running
+/// invocation's budget. It is the host op for harness fast paths that
+/// dispatch without crossing a host subrequest op (same-script service
+/// bindings and entrypoint calls).
+fn op_charge_subrequest(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = context.charge_subrequest() {
+        loader_throw(scope, &error);
+    }
+}
+
+fn op_do_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    op_do_call_impl(scope, args, &mut rv, false);
+}
+
+fn op_do_call_cancellable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    op_do_call_impl(scope, args, &mut rv, true);
+}
+
+/// Record an adopted child call when the caller's origin cannot drive it:
+/// a continuation resumed in a foreign checkpoint creates the call under a
+/// dead origin token, so settle adopts the op into the live turn owner's
+/// drive and the adopter owns the callee's abort at background expiry.
+/// Shared by DO, service-binding and egress calls.
+fn maybe_record_adopted_call(
+    scope: &mut v8::PinScope,
+    event: &Arc<IoContext>,
+    request_id: RequestId,
+) {
+    TURN_OWNER.with(|owner| {
+        let Some(adopter) = owner.borrow().as_ref().cloned() else {
+            return;
+        };
+        let unpollable = match reaction_continuation_id(scope) {
+            Some(dead) => actor_runtime_state(scope)
+                .io_context(dead)
+                .is_none_or(|context| !context.accepts_handed_ops()),
+            None => false,
+        };
+        if Arc::ptr_eq(&adopter, event) && !unpollable {
+            return;
+        }
+        if unpollable {
+            adopter.record_adopted_child_cancel(request_id);
+        }
+    });
+}
+
+fn op_do_call_impl(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    cancellable: bool,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
+    if let Err(error) = binding_policy::check_cell_call(scope, &cell, name.as_deref()) {
+        return loader_throw(scope, &error);
+    }
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let method = args.get(3).to_rust_string_lossy(scope);
+    // arg 4 is the held bytes; arg 6, when a number, is a host stream id for a
+    // body that must not be collected here (a large or unbounded upload). The
+    // owning cell reads that stream directly; only a cross-node hop collects it.
+    let stream_arg = args.get(6);
+    let body = if stream_arg.is_number() {
+        RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
+    } else if args.get(4).is_null_or_undefined() {
+        // A bodyless Request forwarded to a cell crosses as no argument, so
+        // the cell's request reports `body === null` (#142).
+        RequestBody::Absent
+    } else {
+        let Some(bytes) = view_bytes(args.get(4)) else {
+            return loader_throw(
+                scope,
+                "durable object: the request body is not a typed array",
+            );
+        };
+        RequestBody::Bytes(bytes.into())
+    };
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(5).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!(
+                        "durable object: the request headers are not a name/value list: {error}"
+                    ),
+                )
+            }
+        };
+    let body_guard = match body.stream_id() {
+        Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
+            Some(guard) => guard,
+            None => return loader_throw(scope, "durable object: the body stream is not owned"),
+        },
+        None => RequestBodyGuard::of(&body),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Taken here and nowhere later: this is the last point that still runs
+    // in the order the script made the calls. The chain belongs to the entry
+    // whose code is running, so a continuation resumed in a foreign
+    // checkpoint keeps its own caller's order rather than joining the turn
+    // owner's. A retired event has no chain to join, so an adopted call
+    // takes its place in the adopter's chain instead: concurrent fetches
+    // to the same stub from one adopted continuation then share the
+    // adopter's order and cannot enter out of order. Sequential legs are
+    // unaffected — a live origin keeps its own chain as before.
+    let order = reaction_or_current_context(scope)
+        .map(|caller| enter_call_order(caller, &cell))
+        .or_else(|| {
+            let dead = reaction_continuation_id(scope)?;
+            let adopter = turn_owner()?;
+            live_ambient_adoption_for(dead, &adopter)?;
+            Some(enter_call_order(adopter, &cell))
+        });
+    // Every host op needs an internal cancellation channel. A caller without
+    // an AbortSignal cannot cancel from JavaScript, but its enclosing Worker
+    // can still disappear and drop this op before routing completes.
+    let request_id = next_do_request_id();
+    let (cancel_sender, cancel) = tokio::sync::oneshot::channel();
+    do_call_cancels()
+        .lock()
+        .unwrap()
+        .insert(request_id, (cancel_sender, None));
+    let mut cancel_guard = DoCallCancelGuard::new(request_id);
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = event.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    // The caller owns this call's cancellation: if a disconnect retires
+    // the caller while the callee still runs, the teardown fires it.
+    event.record_child_cancel(request_id);
+    // A continuation resumed in a foreign checkpoint creates the call under
+    // its dead origin token but executes inside this live turn: settle will
+    // adopt the op into the turn owner's drive, so the adopter must also own
+    // the callee's abort. Record on the turn owner exactly when the origin
+    // token cannot drive the call (dead or already closed). A live token
+    // drives its own call even from a nested turn, so it never records here.
+    // Liveness comes from the reaction's own token — not the event's, which
+    // `event_context` already resolved to the live adopter for a dead
+    // origin. That is why the old `ptr_eq` early return skipped the adopted
+    // record for same-cell continuations: adopter and event are the same
+    // context there, while the origin token is dead.
+    maybe_record_adopted_call(scope, &event, request_id);
+    let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
+    let request = DoCallReq {
+        request_id: Some(request_id),
+        cancel: Some(cancel),
+        deliver_abort_to_handler: cancellable,
+        scope: cell,
+        name,
+        url,
+        method,
+        body,
+        body_guard,
+        headers,
+        reply: tx,
+        order,
+        parent: current_trace_context(scope),
+        // A script's own stub.fetch() is never operator ingress, whatever
+        // headers or body it carries.
+        operator_ingress: false,
+    };
+    let stream_service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
+        let result = match rx.await {
+            Ok(Ok(response)) => encode_http_response_native(response, true, &stream_service),
+            // A handler exception is not a transport failure: it is the error
+            // the stub call must reject with, name and message intact, so it
+            // answers as a marked body the harness turns back into a throw.
+            // The object was aborted, not only its event: workerd leaves the
+            // handle that saw it broken, while one that saw a plain handler
+            // failure revives with the object.
+            Ok(Err(e)) => match crate::engine_api::cell_handler_error(&e) {
+                Some(handler) => Ok(asyncrt::OpOut::Str(
+                    serde_json::json!({
+                        "__celloCellError": crate::engine_api::cell_failure_json(
+                            handler,
+                            crate::engine_api::cell_aborted(&e),
+                        ),
+                    })
+                    .to_string(),
+                )),
+                None => Err(format!("{e}")),
+            },
+            Err(e) => Err(format!("proxy dropped: {e}")),
+        };
+        cancel_guard.disarm();
+        result
+    });
+    let p = promise_for(scope, id);
+    if cancellable {
+        attach_cancel_id(scope, p, request_id);
+    }
+    rv.set(p);
+}
+
+fn op_do_call_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let request_id = args.get(0).to_rust_string_lossy(scope);
+    let Some(request_id) = parse_request_id(&request_id) else {
+        return;
+    };
+    let hit = do_call_cancels().lock().unwrap().remove(&request_id);
+    if let Some((cancel, lifetime)) = hit {
+        let _ = cancel.send(());
+        // Publish here, not only in the call's select: once the caller's
+        // entry retires, its driver stops polling the call's future, so a
+        // select waiting on the receiver never fires and the abort dies
+        // with the entry. Publishing synchronously hands the abort to the
+        // callee's driver, which samples it on its next turn (upstream
+        // #281). A finished lifetime suppresses its own publish.
+        if let Some(lifetime) = lifetime {
+            mark_explicit_abort(lifetime.request_id());
+            lifetime.publish_abort();
+        } else {
+            // Stub, service-binding and egress fetch calls register no
+            // lifetime: the call id itself is the callee entry's request
+            // id (propagated through the routed request), so mark and
+            // publish it directly. Without the mark the callee's
+            // `request.signal` stays silent when the compat flag is off,
+            // even though an explicit caller abort must always fire it.
+            // Disconnect aborts never pass through this op, so the compat
+            // gate keeps applying to them.
+            mark_explicit_abort(request_id);
+            abort_request(request_id);
+        }
+    }
+}
+
+/// The cancellation token space for disposable RPC call promises. A token
+/// names one in-flight operation; `__op_cancel(token)` sends `true` on every
+/// receiver registered for it. The sender stays registered until the op
+/// settles, and dropping it after a natural completion does not cancel any
+/// receiver.
+static NEXT_OP_CANCEL_TOKEN: AtomicU64 = AtomicU64::new(1);
+static OP_CANCELS: OnceLock<Mutex<HashMap<u64, tokio::sync::watch::Sender<bool>>>> =
+    OnceLock::new();
+fn op_cancels() -> &'static Mutex<HashMap<u64, tokio::sync::watch::Sender<bool>>> {
+    OP_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn op_cancel_token_arg(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+    index: i32,
+) -> Option<u64> {
+    let value = args.get(index);
+    if !value.is_number() {
+        return None;
+    }
+    let token = value.integer_value(scope).unwrap_or(0);
+    (token > 0).then_some(token as u64)
+}
+
+/// Register a watch receiver for `token`, when the caller supplied one.
+fn make_op_cancel(token: Option<u64>) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let token = token?;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    op_cancels().lock().unwrap().insert(token, tx);
+    Some(rx)
+}
+
+struct OpCancelGuard(u64);
+impl Drop for OpCancelGuard {
+    fn drop(&mut self) {
+        let _ = op_cancels().lock().unwrap().remove(&self.0);
+    }
+}
+
+async fn wait_op_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        match rx.changed().await {
+            Ok(()) => continue,
+            // Natural completion dropped the sender without cancelling.
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+const RPC_DISPOSED_OP_ERROR: &str = "the RPC call was canceled because its promise was disposed";
+
+fn enqueue_cancelable_rpc<T, F>(
+    future: F,
+    token: Option<u64>,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    io_context: bool,
+) -> u64
+where
+    T: Into<asyncrt::OpOut>,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let wrapped = async move {
+        let _guard = token.map(OpCancelGuard);
+        match cancel_rx {
+            Some(rx) => asyncrt::select_biased! {
+                "a disposed RPC call settles its operation without waiting for the callee";
+                _ = wait_op_cancel(rx) => Err(RPC_DISPOSED_OP_ERROR.to_string()),
+                result = future => result,
+            },
+            None => future.await,
+        }
+    };
+    if io_context {
+        asyncrt::enqueue_io_context(wrapped)
+    } else {
+        asyncrt::enqueue(wrapped)
+    }
+}
+
+/// `__op_cancel_token()` -> unique Number token for one disposable RPC call.
+fn op_op_cancel_token(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let token = NEXT_OP_CANCEL_TOKEN.fetch_add(1, Ordering::Relaxed);
+    rv.set(v8::Number::new(scope, token as f64).into());
+}
+
+/// `__op_cancel(token)` — deliver a disposed RPC promise's cancellation.
+fn op_op_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let token = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if let Some(sender) = op_cancels().lock().unwrap().remove(&token) {
+        let _ = sender.send(true);
+    }
+}
+
+/// Allocate a process-wide signal identity. The structured-clone RPC envelope
+/// carries this identity between isolates, and the registry carries the one
+/// state transition that a snapshot cannot represent.
+fn op_rpc_signal_new(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let signal = next_request_id();
+    let owner = crate::pool::current_slot().map(|slot| slot.heap_id());
+    rpc_signals().lock().unwrap().insert(
+        signal,
+        RpcSignalEntry {
+            owner,
+            state: RpcSignalState::Live(HashMap::new()),
+        },
+    );
+    let signal = v8::String::new(scope, &request_id_string(signal)).unwrap();
+    rv.set(signal.into());
+}
+
+fn op_rpc_signal_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let reason = view_bytes(args.get(1)).unwrap_or_default();
+    let subscribers = {
+        let mut signals = rpc_signals().lock().unwrap();
+        let Some(entry) = signals.get_mut(&signal) else {
+            return;
+        };
+        match std::mem::replace(&mut entry.state, RpcSignalState::Aborted(reason.clone())) {
+            RpcSignalState::Live(subscribers) => subscribers,
+            RpcSignalState::Aborted(prior) => {
+                entry.state = RpcSignalState::Aborted(prior);
+                return;
+            }
+        }
+    };
+    for subscriber in subscribers.into_values() {
+        let _ = subscriber.send(Some(reason.clone()));
+    }
+}
+
+fn op_rpc_signal_release(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let entry = rpc_signals().lock().unwrap().remove(&signal);
+    if let Some(RpcSignalEntry {
+        state: RpcSignalState::Live(subscribers),
+        ..
+    }) = entry
+    {
+        for subscriber in subscribers.into_values() {
+            let _ = subscriber.send(None);
+        }
+    }
+}
+
+fn op_rpc_signal_unsubscribe(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let Some(subscription) = parse_request_id(&args.get(1).to_rust_string_lossy(scope)) else {
+        return;
+    };
+    if let Some(RpcSignalEntry {
+        state: RpcSignalState::Live(subscribers),
+        ..
+    }) = rpc_signals().lock().unwrap().get_mut(&signal)
+    {
+        subscribers.remove(&subscription);
+    }
+}
+
+fn op_rpc_signal_poll(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let signals = rpc_signals().lock().unwrap();
+    match signals.get(&signal).map(|entry| &entry.state) {
+        Some(RpcSignalState::Aborted(reason)) => {
+            let Some(reason) = bytes_value_or_throw(scope, reason.clone()) else {
+                return;
+            };
+            rv.set(reason);
+        }
+        Some(RpcSignalState::Live(_)) => {}
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+
+fn op_rpc_signal_wait(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let signal_text = args.get(0).to_rust_string_lossy(scope);
+    let Some(signal) = parse_request_id(&signal_text) else {
+        return loader_throw(scope, "invalid RPC AbortSignal id");
+    };
+    let subscription = next_request_id();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let immediate = {
+        let mut signals = rpc_signals().lock().unwrap();
+        match signals.get_mut(&signal).map(|entry| &mut entry.state) {
+            Some(RpcSignalState::Live(subscribers)) => {
+                subscribers.insert(subscription, tx);
+                None
+            }
+            Some(RpcSignalState::Aborted(reason)) => Some(Some(reason.clone())),
+            None => Some(None),
+        }
+    };
+    // The subscription must receive aborts while the handler or `waitUntil`
+    // work is live, but a listener alone is not pending application work. An
+    // ordinary handler op pins every successful Durable Object event until
+    // the source aborts, including events unrelated to the retained signal.
+    let id = asyncrt::enqueue_unrefed(async move {
+        let _guard = RpcSignalSubscriptionGuard {
+            signal,
+            subscription,
+        };
+        let reason = match immediate {
+            Some(reason) => reason,
+            None => rx.await.unwrap_or(None),
+        };
+        Ok(reason.unwrap_or_default())
+    });
+    let promise = promise_for(scope, id);
+    if let Some(object) = promise.to_object(scope) {
+        let key = v8::String::new(scope, "__celloRpcSignalSubscription").unwrap();
+        let value = v8::String::new(scope, &request_id_string(subscription)).unwrap();
+        object.set(scope, key.into(), value.into());
+    }
+    rv.set(promise);
+}
+
+/// `__test_wait_enabled()` -> bool; whether this node defines the
+/// test-only retained-wait global. True only with `CELLO_TEST_WAIT=1`
+/// (the cross-event wait conformance suite); production isolates never
+/// define it, so tenant code cannot mint waits there.
+fn op_test_wait_enabled(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(v8::Boolean::new(scope, test_wait_enabled()).into());
+}
+
+/// How long a `blockConcurrencyWhile` body may run: workerd's 30 s. The
+/// conformance suite shortens it to reach a timeout without waiting one
+/// out, and that knob exists only with `CELLO_TEST_WAIT=1`.
+fn block_limit_ms() -> u64 {
+    if !test_wait_enabled() {
+        return 30_000;
+    }
+    std::env::var("CELLO_TEST_BLOCK_LIMIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (1..=30_000).contains(value))
+        .unwrap_or(30_000)
+}
+
+/// `__test_block_limit_ms()` -> number; how long a `blockConcurrencyWhile`
+/// body may run before it is cancelled and the object reset. Throws unless
+/// `CELLO_TEST_WAIT=1`, like every other test seam, so a shipping node
+/// answers only workerd's 30 s.
+fn op_test_block_limit_ms(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if !test_wait_enabled() {
+        return loader_throw(scope, "test block limits are disabled on this node");
+    }
+    rv.set(v8::Number::new(scope, block_limit_ms() as f64).into());
+}
+
+/// `__testwait_await(id)` -> Promise<string>; subscribe to one test-only
+/// retained wait, resolving with its fired value. Unrefed like the
+/// container exec wait it stands in for: the subscription belongs to
+/// the subscribing event and dies with it, so a promise held across
+/// events needs a fresh subscription in each later event. Throws
+/// unless `CELLO_TEST_WAIT=1`.
+fn op_testwait_await(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if !test_wait_enabled() {
+        return loader_throw(scope, "test waits are disabled on this node");
+    }
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if id.is_empty() || id.len() > 256 {
+        return loader_throw(scope, "test wait id must be 1..=256 bytes");
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let immediate = {
+        let mut waits = test_waits().lock().unwrap();
+        match waits.get_mut(&id) {
+            Some(wait) if wait.fired.is_some() => Some(wait.fired.clone().unwrap_or_default()),
+            Some(wait) => {
+                wait.waiters.push(tx);
+                None
+            }
+            None => {
+                if waits.len() >= TEST_WAIT_CAP && !evict_fired_test_wait(&mut waits, &id) {
+                    return loader_throw(scope, "too many live test waits");
+                }
+                waits.insert(
+                    id.clone(),
+                    TestWait {
+                        fired: None,
+                        waiters: vec![tx],
+                    },
+                );
+                None
+            }
+        }
+    };
+    if let Some(value) = immediate {
+        let value = v8::String::new(scope, &value)
+            .map(v8::Local::<v8::Value>::from)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        match resolved_promise(scope, value) {
+            Ok(promise) => rv.set(promise.into()),
+            Err(_) => loader_throw(scope, "could not create wait promise"),
+        }
+        return;
+    }
+    let id_for_guard = id.clone();
+    let op_id = asyncrt::enqueue_unrefed(async move {
+        let _guard = TestWaitGuard { id: id_for_guard };
+        Ok(rx.await.unwrap_or_default())
+    });
+    rv.set(promise_for(scope, op_id));
+}
+
+/// Drop a fired test-only wait when the map is full, making room for a
+/// new id. Live (unfired) waits are never evicted: their waiters would
+/// hang. Never evicts the id being awaited.
+fn evict_fired_test_wait(waits: &mut HashMap<String, TestWait>, keep: &str) -> bool {
+    let victim = waits
+        .iter()
+        .find(|(id, wait)| id.as_str() != keep && wait.fired.is_some())
+        .map(|(id, _)| id.clone());
+    match victim {
+        Some(id) => waits.remove(&id).is_some(),
+        None => false,
+    }
+}
+
+/// Remove one test-only wait subscription when its op is dropped (event
+/// retirement cancels the future), so a fired value is not sent into a
+/// dead channel and the waiter list cannot grow without bound.
+struct TestWaitGuard {
+    id: String,
+}
+
+impl Drop for TestWaitGuard {
+    fn drop(&mut self) {
+        let mut waits = test_waits().lock().unwrap();
+        let remove = match waits.get_mut(&self.id) {
+            Some(wait) => {
+                wait.waiters.retain(|waiter| !waiter.is_closed());
+                wait.fired.is_none() && wait.waiters.is_empty()
+            }
+            None => false,
+        };
+        if remove {
+            waits.remove(&self.id);
+        }
+    }
+}
+
+/// `__testwait_fire(id, value)`; fire one test-only retained wait,
+/// resolving its current subscribers and storing the value for late
+/// ones (first fire wins, like a cached exit code). Throws unless
+/// `CELLO_TEST_WAIT=1`.
+fn op_testwait_fire(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if !test_wait_enabled() {
+        return loader_throw(scope, "test waits are disabled on this node");
+    }
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if id.is_empty() || id.len() > 256 {
+        return loader_throw(scope, "test wait id must be 1..=256 bytes");
+    }
+    let value = args.get(1).to_rust_string_lossy(scope);
+    if value.len() > 4096 {
+        return loader_throw(scope, "test wait value must be 0..=4096 bytes");
+    }
+    let mut waits = test_waits().lock().unwrap();
+    let wait = match waits.get_mut(&id) {
+        Some(wait) => wait,
+        None => {
+            if waits.len() >= TEST_WAIT_CAP && !evict_fired_test_wait(&mut waits, &id) {
+                return loader_throw(scope, "too many live test waits");
+            }
+            waits.insert(
+                id.clone(),
+                TestWait {
+                    fired: None,
+                    waiters: vec![],
+                },
+            );
+            waits.get_mut(&id).expect("just inserted")
+        }
+    };
+    if wait.fired.is_some() {
+        return;
+    }
+    wait.fired = Some(value.clone());
+    for waiter in wait.waiters.drain(..) {
+        let _ = waiter.send(value.clone());
+    }
+}
+
+/// `__rpc_call(scope, name, method, argsSc)` -> Promise<Uint8Array>;
+/// arguments and result are V8 structured-clone bytes.
+fn op_rpc_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
+    if let Err(error) = binding_policy::check_cell_call(scope, &cell, name.as_deref()) {
+        return loader_throw(scope, &error);
+    }
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let token = op_cancel_token_arg(scope, &args, 4);
+    let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default().into());
+    enqueue_cell_rpc(scope, rv, cell, name, method, args, false, token);
+}
+
+/// `__queue_dlq_forward(scope, name, argsSc)` -> Promise<Uint8Array>; the
+/// Queue cell's dead-letter/redrive forward to another Queue cell. It
+/// routes exactly like `__rpc_call`, but trusted: the target resolves
+/// `__queueDlqAcceptBatch` without the tenant RPC allowlist, so that
+/// method stays off the allowlist and no stub holder can forge a
+/// transfer. Only a Queue cell event may call it, and only to a Queue
+/// scope. Like every op it is a harness parameter, never a worker
+/// global, so a bundle cannot name it.
+fn op_queue_dlq_forward(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
+    if !cell.starts_with("__Queue:") || !cello_logic::cell::valid_cell_scope(&cell) {
+        return loader_throw(scope, "queue DLQ forward needs a Queue target scope");
+    }
+    // Identity comes from the running event's frame, not from the egress
+    // gate's durability verdict: the gate answers `NoCell` for a read-only
+    // event in a process with no output gate, which would spuriously refuse
+    // a future read-only trusted caller. The gate still verdicts the send
+    // itself in `enqueue_cell_rpc`.
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let caller = current_cell_event(&context)
+        .map(|frame| frame.root.map(|root| root.cell).unwrap_or(frame.storage));
+    if !caller.is_some_and(|caller| caller.starts_with("__Queue:")) {
+        return loader_throw(scope, "Queue DLQ forward requires a queue cell event");
+    }
+    // Defence in depth: the same grant/declaration check `__rpc_call`
+    // applies. The forward pins its target's grant before resolving it, so
+    // this passes for that target; it refuses a scope nothing pinned or
+    // declared, should another trusted caller ever reach this op.
+    if let Err(error) = binding_policy::check_cell_call(scope, &cell, name.as_deref()) {
+        return loader_throw(scope, &error);
+    }
+    let args = RpcData::V8(view_bytes(args.get(2)).unwrap_or_default().into());
+    enqueue_cell_rpc(
+        scope,
+        rv,
+        cell,
+        name,
+        "__queueDlqAcceptBatch".to_string(),
+        args,
+        true,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_cell_rpc(
+    scope: &mut v8::PinScope,
+    mut rv: v8::ReturnValue<v8::Value>,
+    cell: String,
+    name: Option<String>,
+    method: String,
+    args: RpcData,
+    trusted: bool,
+    token: Option<u64>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if !trusted {
+        if let Err(error) = event.charge_subrequest() {
+            return loader_throw(scope, &error);
+        }
+    }
+    let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
+    let request = RpcCallReq {
+        scope: cell,
+        name,
+        method,
+        args,
+        trusted,
+        reply: tx,
+    };
+    let cancel_rx = make_op_cancel(token);
+    let id = enqueue_cancelable_rpc(
+        async move {
+            gated_channel_send(gate, &RPC_CALL_TX, request, "no RPC channel").await?;
+            match rx.await {
+                Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
+                Ok(Ok(RpcData::Json(_))) => {
+                    Err("RPC answered JSON to a structured-clone call".into())
+                }
+                Ok(Err(e)) => Err(format!("{e}")),
+                Err(e) => Err(format!("RPC proxy dropped: {e}")),
+            }
+        },
+        token,
+        cancel_rx,
+        false,
+    );
+    let p = promise_for(scope, id);
+    rv.set(p);
+}
+
+/// `__stub_call(stubId, scope, pathJson, argsSc|null)` -> Promise<Uint8Array>;
+/// one operation on a cross-isolate RPC stub. Arguments and result are V8
+/// structured-clone bytes; a null `argsSc` is a property GET. The id, scope,
+/// and path are bounded here (fast, clear errors) and re-checked in dispatch
+/// (authoritative): nothing unbounded reaches the table lookup or a V8
+/// string. Validation happens in dispatch, against the host stub table,
+/// with the caller's heap for the holder check.
+fn op_stub_call(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stub_id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&stub_id) {
+        return loader_throw(scope, "stub id is malformed");
+    }
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    if !cello_logic::cell::valid_cell_scope(&cell) {
+        return loader_throw(scope, "stub scope is malformed");
+    }
+    let path: Vec<String> = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
+        Ok(path) => path,
+        Err(error) => return loader_throw(scope, &format!("stub path is invalid: {error}")),
+    };
+    if !crate::stub_table::valid_stub_path(&path) {
+        return loader_throw(scope, "stub path breaks the walk budget");
+    }
+    let token = op_cancel_token_arg(scope, &args, 4);
+    let call_args = args.get(3);
+    let args = (!call_args.is_null())
+        .then(|| RpcData::V8(view_bytes(call_args).unwrap_or_default().into()));
+    let cancel_rx = make_op_cancel(token);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = event.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
+    let caller = crate::pool::current_slot().map(|slot| slot.heap_id());
+    let request = RpcStubReq {
+        scope: cell,
+        stub_id,
+        operation: StubOperation::Call { path, args },
+        caller,
+        reply: tx,
+    };
+    // An io-context op: a floating stub op (a stream cancel, close, or
+    // abort the caller does not await) must survive its event, or the
+    // terminal signal never reaches the owner and the entry leaks until
+    // the sweep. Awaited calls behave as before: their event waits.
+    let id = enqueue_cancelable_rpc(
+        async move {
+            gated_channel_send(gate, &STUB_CALL_TX, request, "no RPC stub channel").await?;
+            match rx.await {
+                Ok(Ok(RpcData::V8(bytes))) => Ok(Vec::<u8>::from(bytes)),
+                Ok(Ok(RpcData::Json(_))) => {
+                    Err("RPC stub answered JSON to a structured-clone call".into())
+                }
+                Ok(Err(e)) => Err(format!("{e}")),
+                Err(e) => Err(format!("stub proxy dropped: {e}")),
+            }
+        },
+        token,
+        cancel_rx,
+        true,
+    );
+    rv.set(promise_for(scope, id));
+}
+
+/// Resolve an empty answer for a release that routes nowhere: an unknown
+/// or malformed id, a release from an isolate holding nothing, or a hold
+/// dropped while other holders remain. Release is idempotent.
+fn resolve_empty_release(scope: &mut v8::PinScope, mut rv: v8::ReturnValue<v8::Value>) {
+    // An empty store is never charged, so this cannot be refused; the
+    // fallible form is the one the type system offers.
+    let Some(empty) = bytes_value_or_throw(scope, Vec::new()) else {
+        return;
+    };
+    let done = resolved_promise(scope, empty).expect("a release can resolve an empty answer");
+    rv.set(done.into());
+}
+
+/// `__stub_release(stubId)` -> Promise<Uint8Array>; drops one hold of the
+/// caller's heap for a cross-isolate RPC stub. When the last hold goes the
+/// owner's local entry is disposed by a routed release, and the entry is
+/// taken once that dispose drives (or once the last in-flight op unpins).
+/// While other holders or pins are out, nothing routes. A release from an
+/// isolate holding nothing frees nothing: only a holder may free the
+/// handle, so a forged release cannot dispose the victim's stub.
+fn op_stub_release(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stub_id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&stub_id) {
+        resolve_empty_release(scope, rv);
+        return;
+    }
+    let Some(holder) = crate::pool::current_slot().map(|slot| slot.heap_id()) else {
+        resolve_empty_release(scope, rv);
+        return;
+    };
+    // The scope and epoch come from the table, not the caller: a release
+    // names only the id, and the table is authoritative for the rest.
+    let crate::stub_table::ReleaseAction::Route {
+        scope_epoch: (cell, epoch),
+    } = crate::stub_table::release_host_stub_hold(&stub_id, holder)
+    else {
+        resolve_empty_release(scope, rv);
+        return;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // The hold above is already dropped; the routed dispose below frees the
+    // owner's entry once it drives. A retired event's dispose never drives —
+    // the spawn attributes to the retired token and the router drops it — so
+    // a stale release frees nothing further and the owner's entry waits for
+    // unpin or eviction. Fail-closed either way: the hold-drop is
+    // table-authoritative, and no other request's entry can be named here.
+    // Ungated when retired, as a finalizer's release already was — the
+    // ambient context of a turn running finalizers owns no cell frames either.
+    let gate = event_context(scope).map_or(EgressGate::NoCell, |event| {
+        egress_gate_request(&event, cello_logic::Channel::CellRpc)
+    });
+    let request = RpcStubReq {
+        scope: cell,
+        stub_id,
+        operation: StubOperation::Release { epoch },
+        caller: None,
+        reply: tx,
+    };
+    // An io-context op: a release is always fire-and-forget (disposal
+    // paths cannot await), so a handler-lifetime op would die with the
+    // disposing event and the owner's entry would leak until eviction.
+    let id = asyncrt::enqueue_io_context(async move {
+        gated_channel_send(gate, &STUB_CALL_TX, request, "no RPC stub channel").await?;
+        match rx.await {
+            Ok(Ok(_)) => Ok(Vec::new()),
+            Ok(Err(e)) => Err(format!("{e}")),
+            Err(e) => Err(format!("stub proxy dropped: {e}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__stub_export(scope, kind)` -> JSON `{id, scope, epoch, generation}`;
+/// exports one local entry of `scope` under a host-routable id. Synchronous:
+/// the table is process-local. A facet scope exports under its root's scope
+/// and epoch, so the stub dies with the root. Throws when the scope has no
+/// live residency here, so the lifter can push the value through an upload
+/// channel or keep a same-isolate marker. Past either mint cap it throws a
+/// `cello_cap_exceeded:` error instead, which the lifter propagates: a cap
+/// fails the call with a clear error, never mints dead handles silently.
+fn op_stub_export(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(kind) = crate::stub_table::StubKind::parse(&args.get(1).to_rust_string_lossy(scope))
+    else {
+        return loader_throw(scope, "stub export kind is invalid");
+    };
+    let generation = current_generation(scope);
+    if generation == 0 {
+        return loader_throw(scope, "stub export needs an application generation");
+    }
+    // A facet scope is never published, so a stub minted under one could
+    // never validate: export under the facet's root scope and epoch
+    // instead, so the stub dies with the root. An own-script facet runs
+    // in the root's isolate, so dispatch finds the entry there; a facet
+    // in a loaded Worker's isolate keeps failing closed because the root
+    // isolate holds no `__hostStubs` entry for it (the drive returns a
+    // released-stub error envelope, never a call into the facet isolate).
+    // Loaded workers inherit their parent's generation, so generation
+    // alone does not separate them.
+    let (root, epoch) = match crate::storage::embedded_root_gate(&cell) {
+        Some(gate) => (gate.cell, gate.epoch),
+        None => {
+            let Some(epoch) = crate::storage::activation_epoch(&cell) else {
+                return loader_throw(scope, "stub export needs a resident owning cell");
+            };
+            (cell.clone(), epoch)
+        }
+    };
+    let id = match crate::stub_table::mint_host_stub(root.clone(), epoch, generation, kind) {
+        Ok(id) => id,
+        Err(crate::stub_table::MintRejection::ScopeCap) => {
+            return loader_throw(
+                scope,
+                &format!(
+                    "cello_cap_exceeded: too many live cross-isolate RPC stubs for {root} \
+                     (limit {}); release idle stubs",
+                    crate::stub_table::scope_cap()
+                ),
+            );
+        }
+        Err(crate::stub_table::MintRejection::ProcessCap) => {
+            return loader_throw(
+                scope,
+                &format!(
+                    "cello_cap_exceeded: too many live cross-isolate RPC stubs on this node \
+                     (limit {}); release idle stubs",
+                    crate::stub_table::process_cap()
+                ),
+            );
+        }
+        Err(crate::stub_table::MintRejection::Occupied) => {
+            return loader_throw(scope, "stub export id collided");
+        }
+    };
+    let exported = serde_json::json!({
+        "id": id,
+        "scope": root,
+        "epoch": epoch,
+        "generation": generation,
+    });
+    let Some(exported) = v8::String::new(scope, &exported.to_string()) else {
+        return loader_throw(scope, "stub export is not representable");
+    };
+    rv.set(exported.into());
+}
+
+/// `__stub_unexport(stubId)`; forgets one host id without routing anywhere.
+/// The owner's `__cellRelease` calls this synchronously for every id the
+/// residency exported, so eviction needs no round trip to revoke them.
+fn op_stub_unexport(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stub_id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&stub_id) {
+        return;
+    }
+    crate::stub_table::unexport_host_stub(&stub_id);
+}
+
+/// `__stub_acquire(stubId)`; registers one live handle of this isolate for
+/// a revived host stub, or for a `dup()` of one. Synchronous and
+/// best-effort: the table is process-local, and a revive racing owner
+/// eviction simply finds no entry — its handle then fails on use like any
+/// released stub.
+fn op_stub_acquire(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stub_id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&stub_id) {
+        return;
+    }
+    let Some(holder) = crate::pool::current_slot().map(|slot| slot.heap_id()) else {
+        return;
+    };
+    crate::stub_table::acquire_host_stub(&stub_id, holder);
+}
+
+/// `__stub_handoff(stubId)`; moves one hold off this isolate for a handle
+/// forwarded into an envelope. The receiver acquires on revive; between
+/// the two the entry waits in transit.
+fn op_stub_handoff(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stub_id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&stub_id) {
+        return;
+    }
+    let Some(holder) = crate::pool::current_slot().map(|slot| slot.heap_id()) else {
+        return;
+    };
+    crate::stub_table::handoff_host_stub(&stub_id, holder);
+}
+
+/// `__test_stub_stats_enabled()` -> bool; whether this node defines the
+/// test-only stub-stats global. True only with `CELLO_TEST_STUB_STATS=1`
+/// in the node's process environment, which tenant code cannot set: the
+/// harness reads it once per isolate and leaves production isolates
+/// without the hook.
+fn op_test_stub_stats_enabled(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(v8::Boolean::new(scope, crate::stub_table::test_stub_stats_enabled()).into());
+}
+
+/// `__upload_new()` -> JSON `{id}`; opens one caller-pushed byte channel
+/// for a stream no cell owns. Past the process cap it throws a
+/// `cello_cap_exceeded:` error, which the lifter propagates: a cap fails
+/// the call with a clear error, never mints a dead handle silently.
+fn op_upload_new(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(holder) = crate::pool::current_slot().map(|slot| slot.heap_id()) else {
+        return loader_throw(scope, "upload needs a driving isolate");
+    };
+    let id = match crate::upload_table::create_upload(holder) {
+        Ok(id) => id,
+        Err(crate::upload_table::UploadRejection::ProcessCap) => {
+            return loader_throw(
+                scope,
+                &format!(
+                    "cello_cap_exceeded: too many live caller-pushed RPC streams on this node \
+                     (limit {}); release idle streams",
+                    crate::upload_table::upload_cap()
+                ),
+            );
+        }
+    };
+    let opened = serde_json::json!({ "id": id });
+    let Some(opened) = v8::String::new(scope, &opened.to_string()) else {
+        return loader_throw(scope, "upload open is not representable");
+    };
+    rv.set(opened.into());
+}
+
+/// `__upload_push(uploadId, chunk)` -> Promise<Uint8Array>; appends one
+/// chunk to a caller-pushed channel, waiting for buffer room. An
+/// io-context op: the sender's pump is floating work that must settle
+/// (or reject at the terminal) even after its event ends, or the pump
+/// parks forever on a promise nobody polls.
+fn op_upload_push(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return loader_throw(scope, "upload id is malformed");
+    }
+    let Some(chunk) = view_bytes(args.get(1)) else {
+        return loader_throw(scope, "upload chunk must be bytes");
+    };
+    let promise = asyncrt::enqueue_io_context(async move {
+        crate::upload_table::push_upload(&id, chunk)
+            .await
+            .map(|()| Vec::new())
+    });
+    rv.set(promise_for(scope, promise));
+}
+
+/// `__upload_pull(uploadId)` -> Promise<Uint8Array>; pulls one chunk from
+/// a caller-pushed channel, waiting for data or the terminal. Resolves a
+/// tag-prefixed buffer: `0x00` plus bytes is a chunk, a lone `0x01` is
+/// EOF; failures reject with the disconnect error. A handler op: the
+/// receiver awaits it as application work.
+fn op_upload_pull(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return loader_throw(scope, "upload id is malformed");
+    }
+    let promise = asyncrt::enqueue(async move {
+        let pulled = crate::upload_table::pull_upload(&id).await?;
+        if pulled.done {
+            crate::upload_table::reap_drained_upload(&id);
+            Ok(vec![0x01])
+        } else {
+            let mut out = Vec::with_capacity(pulled.bytes.len() + 1);
+            out.push(0x00);
+            out.extend_from_slice(&pulled.bytes);
+            Ok(out)
+        }
+    });
+    rv.set(promise_for(scope, promise));
+}
+
+/// `__upload_close(uploadId)`; the sender closed the origin cleanly:
+/// buffered chunks still drain, then the receiver reads EOF.
+fn op_upload_close(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return;
+    }
+    crate::upload_table::close_upload(&id);
+}
+
+/// `__upload_fail(uploadId)`; the sender's origin errored. Reasons do not
+/// cross: the receiver observes the generic disconnect, like every other
+/// RPC stream teardown.
+fn op_upload_fail(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return;
+    }
+    crate::upload_table::fail_upload(&id);
+}
+
+/// `__upload_cancel(uploadId)`; the receiver is done: the sender's next
+/// push is rejected so its pump stops and cancels the origin.
+fn op_upload_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return;
+    }
+    crate::upload_table::cancel_upload(&id);
+}
+
+/// `__upload_acquire(uploadId)`; this isolate revived the receiving
+/// end (or a forward moved it here): record its heap as the holder, so
+/// the retirement backstop cancels what a freed receiver still held.
+/// Best-effort: an unknown id is already gone.
+fn op_upload_acquire(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return;
+    }
+    let Some(holder) = crate::pool::current_slot().map(|slot| slot.heap_id()) else {
+        return;
+    };
+    crate::upload_table::acquire_upload_receiver(&id, holder);
+}
+
+/// `__upload_abort(uploadId)`; the sender is gone (context end or abort).
+/// Best-effort: an unknown id is already gone.
+fn op_upload_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return;
+    }
+    crate::upload_table::abort_upload(&id);
+}
+
+/// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
+/// `{status, body, headers}` string.
+fn op_fetch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    if let Err(error) = context.charge_subrequest() {
+        return loader_throw(scope, &error);
+    }
+    let compat = scope
+        .get_slot::<Arc<BundleFs>>()
+        .map(|bundle| bundle.config.compat)
+        .unwrap_or_default();
+    let egress = actor_runtime_state(scope).egress.clone();
+    // A loaded worker with globalOutbound: null has no ambient egress: it must
+    // reach the world through `env` capabilities. Message matches workerd.
+    if egress == EgressPolicy::Deny {
+        return loader_throw(
+            scope,
+            "This worker is not permitted to access the internet via global \
+             functions like fetch(). It must use capabilities (such as \
+             bindings in 'env') to talk to the outside world.",
+        );
+    }
+    let method = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    // A body is a typed array, as it is for `__svc_call`, `__do_call` and
+    // `__loader_fetch`. `None` and an empty body are different requests — one
+    // carries no `Content-Length` — so the absent case stays distinct.
+    let body_arg = args.get(2);
+    let stream_arg = args.get(5);
+    let body: Option<RequestBody> = if body_arg.is_undefined() || body_arg.is_null() {
+        None
+    } else if stream_arg.is_number() {
+        Some(RequestBody::Stream(
+            stream_arg.number_value(scope).unwrap_or(0.0) as u64,
+        ))
+    } else {
+        match view_bytes(body_arg) {
+            Some(bytes) => Some(RequestBody::Bytes(bytes.into())),
+            // Answering an unreadable argument with `None` sent the request
+            // with no body at all: the peer saw something the Worker never
+            // asked for, and nothing threw and nothing was logged.
+            None => return loader_throw(scope, "fetch: the request body is not a typed array"),
+        }
+    };
+    let raw_headers = args.get(3).to_rust_string_lossy(scope);
+    let mut headers: Vec<(String, String)> = match serde_json::from_str(&raw_headers) {
+        Ok(headers) => headers,
+        // Same failure as the body: dropping the headers silently sent an
+        // unauthenticated, unrouted request in place of the real one.
+        Err(error) => {
+            return loader_throw(
+                scope,
+                &format!("fetch: the request headers are not a name/value list: {error}"),
+            )
+        }
+    };
+    let redirect = args.get(4).to_rust_string_lossy(scope);
+    // The harness passes `true` only when the caller supplied an AbortSignal.
+    // An absent argument is `false`, so a direct caller gets the uncancellable
+    // request it asked for.
+    let cancellable = args.get(6).boolean_value(scope);
+    // The harness passes the body stream's advertised length, when the stream
+    // carries one: a FixedLengthStream readable, a `new ReadableStream` with
+    // the `expectedLength` source extension, or a forwarded host body whose
+    // receipt recorded one. The host frames the request itself, as workerd
+    // does: a known length travels as Content-Length, an unknown one as
+    // chunked. A worker-supplied content-length stays stripped (see below).
+    let expected_length = args.get(7).number_value(scope).and_then(|length| {
+        (length.is_finite()
+            && (0.0..18446744073709551616.0).contains(&length)
+            && length.fract() == 0.0)
+            .then_some(length as u64)
+    });
+    // The host issues a deadline on the first hop and the harness echoes that
+    // opaque value back on every follow-up hop, so one
+    // CELLO_FETCH_TIMEOUT_S budget bounds the whole chain without trusting the
+    // worker's clock.
+    let chain_deadline_ms = args.get(8).number_value(scope).and_then(|deadline| {
+        (deadline.is_finite() && deadline > 0.0 && deadline <= i64::MAX as f64)
+            .then_some(deadline as i64)
+    });
+    let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
+        Some(stream_id) => match transfer_own_body_stream(scope, stream_id) {
+            Some(guard) => guard,
+            None => return loader_throw(scope, "fetch: the body stream is not owned"),
+        },
+        None => RequestBodyGuard(None),
+    };
+    // Request validates this value in the harness, but the native op is a
+    // separate trust boundary. The harness resolves follow into one manual
+    // host hop per redirect, so the host only ever sees manual or error.
+    match redirect.as_str() {
+        "manual" | "error" => {}
+        other => return loader_throw(scope, &format!("fetch: unknown redirect mode {other}")),
+    }
+    if let EgressPolicy::Broker(broker) = egress {
+        // Every call registers, like a DO call: the registry id is the
+        // callee entry downstream (see `fetch_service`), so background
+        // expiry and shutdown reach callees no AbortSignal named. The op
+        // future keeps the registry receiver and hands the router a relay:
+        // when the registry fires, the future stops the routed call and
+        // settles — silently on teardown, with today's rejection on
+        // explicit abort.
+        let (request_id, cancel, cancel_guard) = {
+            let request_id = next_do_request_id();
+            let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+            do_call_cancels()
+                .lock()
+                .unwrap()
+                .insert(request_id, (cancel_sender, None));
+            // The caller owns this call's cancellation (see `op_do_call_impl`).
+            context.record_child_cancel(request_id);
+            maybe_record_adopted_call(scope, &context, request_id);
+            (
+                Some(request_id),
+                cancel_receiver,
+                Some(DoCallCancelGuard::new(request_id)),
+            )
+        };
+        let (router_cancel_tx, router_cancel) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let gate = egress_gate_request(&context, cello_logic::Channel::Fetch);
+        let request = SvcCallReq {
+            request_id,
+            cancel: Some(router_cancel),
+            generation: broker.generation,
+            script: broker.script,
+            entrypoint: broker.entrypoint,
+            url,
+            method,
+            // An absent body stays absent across the binding: the target
+            // Worker revives `request.body === null` (#142).
+            body: body.unwrap_or(RequestBody::Absent),
+            body_guard,
+            headers,
+            redirect: redirect.clone(),
+            reply: tx,
+        };
+        let stream_service = http_stream_service();
+        let id = asyncrt::enqueue(async move {
+            let mut cancel_guard = cancel_guard;
+            gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
+            // A published teardown (background expiry, shutdown) must not
+            // settle JavaScript: the entry retired its claim, so the reply
+            // is dropped and the resolver with it. An explicit caller abort
+            // keeps today's path — the relay stops the routed call and its
+            // abort surfaces through `rx`.
+            let mut rx = rx;
+            let result = crate::asyncrt::select_biased! {
+                "a published teardown wins a tie so an expired brokered call settles silently instead of rejecting after its entry retired";
+                _ = cancel => {
+                    let _ = router_cancel_tx.send(());
+                    if request_id.is_some_and(is_explicit_abort) {
+                        None
+                    } else {
+                        return Ok(asyncrt::OpOut::Dropped);
+                    }
+                }
+                result = &mut rx => Some(result),
+            };
+            let result = match result {
+                Some(result) => result,
+                None => rx.await,
+            };
+            let result = match result {
+                Ok(Ok(response)) => encode_http_response_native(response, true, &stream_service),
+                Ok(Err(error)) => Err(format!("{error}")),
+                Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
+            };
+            if let Some(cancel_guard) = cancel_guard.as_mut() {
+                cancel_guard.disarm();
+            }
+            result
+        });
+        let promise = promise_for(scope, id);
+        if let Some(request_id) = request_id {
+            attach_cancel_id(scope, promise, request_id);
+        }
+        rv.set(promise);
+        return;
+    }
+    // The tenant egress policy, judged before anything is sent. A
+    // brokered call never reaches here: it stays in the fleet.
+    let egress_policy = crate::egress::EgressPolicy::global();
+    // Select the client only for direct egress: a broker must not initialize
+    // an unused network client and its TLS stack.
+    let client = if !egress_policy.is_open() && egress_policy.has_port_scoped_entries() {
+        // Port-scoped entries match exactly only against the request's
+        // own hop port, which no shared client knows, so the request
+        // builds its own pinned client.
+        tenant_pinned_client(&egress_policy, crate::egress::initial_hop_port(&url))
+    } else {
+        HTTP_MANUAL.get_or_init(tenant_manual_client).clone()
+    };
+    // The creating context, read here while JS is still running: the op
+    // future resolves on whatever worker polls it, far from any CPED.
+    let trace = current_trace_context(scope);
+    // The child's ids are minted before the request leaves so the
+    // traceparent header carries them: whatever this fetch reaches can
+    // join the trace cello is part of.
+    let child = trace.as_ref().map(crate::telemetry::child_context);
+    if let Some(child) = child.as_ref() {
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+        {
+            headers.push(("traceparent".into(), crate::telemetry::traceparent(child)));
+        }
+    }
+    let recording = trace.and_then(crate::telemetry::TraceContext::recording_ids);
+    let child_recording = child.and_then(crate::telemetry::TraceContext::recording_ids);
+    let span_url = recording.map(|_| url.clone());
+    // Whatever this request can reveal must be durable before it leaves: a
+    // third party that has acted on a write cello then loses cannot be told to
+    // un-act. That covers a write this handler made and a value it only read,
+    // because the third party cannot tell the two apart.
+    let gate = egress_gate_request(&context, cello_logic::Channel::Fetch);
+    // Shares the cancel registry, the id encoding and the `__do_call_cancel`
+    // op that a Durable Object call and a service binding call already use.
+    // Every call registers, like a DO call, so background expiry and
+    // shutdown can name it: the op future always selects on the receiver,
+    // even with no caller signal. Only the id outlives a signal-less call —
+    // `attach_cancel_id` stays gated on `cancellable`, as before.
+    let (request_id, cancel, cancel_guard) = {
+        let request_id = next_do_request_id();
+        let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
+        do_call_cancels()
+            .lock()
+            .unwrap()
+            .insert(request_id, (cancel_sender, None));
+        context.record_child_cancel(request_id);
+        maybe_record_adopted_call(scope, &context, request_id);
+        (
+            request_id,
+            cancel_receiver,
+            Some(DoCallCancelGuard::new(request_id)),
+        )
+    };
+    let stream_service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        // Held, not disarmed: this op has several early returns, and the guard
+        // removes its registry entry on every one of them when it drops. The
+        // cancel it sends then reaches a receiver this block already consumed,
+        // which is the same no-op as a disarm.
+        let _cancel_guard = cancel_guard;
+        let span_started = recording.map(|_| crate::telemetry::now_unix_us());
+        let mut span = recording.zip(child_recording).map(|(parent, child)| {
+            let mut span =
+                crate::telemetry::Span::new(child, "fetch", crate::telemetry::KIND_CLIENT);
+            span.parent_span_id = Some(parent.span_id);
+            span.parent_remote = Some(false);
+            span.url = span_url;
+            span
+        });
+        let mut finish = |ok: bool, status: Option<u16>, error: Option<String>| {
+            if let Some(mut span) = span.take() {
+                span.start_unix_us = span_started.unwrap_or_default();
+                span.duration_us = crate::telemetry::now_unix_us() - span.start_unix_us;
+                span.ok = ok;
+                span.http_status = status;
+                span.error = error.map(|error| {
+                    error
+                        .strip_prefix(FETCH_TYPE_ERROR_MARKER)
+                        .map(str::to_string)
+                        .unwrap_or(error)
+                });
+                crate::telemetry::record(span);
+            }
+        };
+        await_egress_gate(gate).await.inspect_err(|error| {
+            finish(false, None, Some(error.clone()));
+        })?;
+        // The tenant egress policy judges the destination on its
+        // resolved address before anything leaves the process. Redirect
+        // hops re-check through the client's filtering resolver and
+        // redirect policy.
+        if let Err(refusal) = crate::egress::check_fetch_url(&egress_policy, &url).await {
+            // The log names the target's scheme, host, and port — never
+            // the full URL, whose userinfo or query may carry secrets.
+            let (scheme, host, port) = crate::egress::log_target_parts(&url)
+                .unwrap_or_else(|| ("?".to_string(), refusal.host.clone(), 0));
+            tracing::warn!(
+                event = "egress_refused",
+                scheme = %scheme,
+                host = %host,
+                port = port,
+                ip = %refusal.ip,
+                reason = refusal.reason,
+                "worker egress refused"
+            );
+            let error = crate::egress::fetch_refusal_message(&refusal);
+            finish(false, None, Some(error.clone()));
+            return Err(error);
+        }
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+        // The budget bounds the request, not the body. Connect, a streamed
+        // request body, and the wait for the response head settle (Err)
+        // instead of parking run_loop forever — the hang the Drop guard
+        // can't catch (#136) — while a live response body keeps streaming:
+        // reqwest's request timeout is a TOTAL deadline that would truncate a
+        // stream at the budget (an SSE feed, a proxied download), and the
+        // HTTP stream service already ends a body that makes no progress for
+        // `CELLO_HTTP_STREAM_IDLE_S`.
+        let fetch_timeout = crate::env_vars::positive_or("CELLO_FETCH_TIMEOUT_S", 120)
+            .expect("validated CELLO_FETCH_TIMEOUT_S")
+            // `validate` refuses anything past the day ceiling; the clamp keeps
+            // a caller that skipped it from storing a bound that never fires.
+            .min(crate::env_vars::MAX_TIMEOUT_SECONDS);
+        let timeout_error = format!("fetch: no response head within {fetch_timeout} s");
+        let now_ms = unix_now_ms();
+        let budget_ms = fetch_timeout.saturating_mul(1_000) as i64;
+        // An echoed chain deadline can only shorten the operator budget,
+        // never extend it past a fresh one.
+        let fresh_deadline_ms = now_ms.saturating_add(budget_ms);
+        let fetch_deadline_ms = chain_deadline_ms.map_or(fresh_deadline_ms, |deadline| {
+            deadline.min(fresh_deadline_ms)
+        });
+        let remaining_ms = fetch_deadline_ms.saturating_sub(now_ms).max(0);
+        if remaining_ms == 0 {
+            finish(false, None, Some(timeout_error.clone()));
+            return Err(timeout_error);
+        }
+        let head_timeout = std::time::Duration::from_millis(remaining_ms as u64);
+        // This host op sends one hop; the harness owns the redirect chain and
+        // derives `Response.redirected`/`url` from the final hop's URL.
+        let requested_url = reqwest::Url::parse(&url).ok();
+        let mut rb = client.request(m, &url);
+        // The host frames every subrequest body itself, as workerd does: a
+        // Worker-supplied `content-length` or `transfer-encoding` describes a
+        // body it already has (a forwarded response's header list, #180) and
+        // would frame this one wrongly -- a strict origin 400s and a lenient
+        // one stalls on the short body. Both are dropped from the wire set
+        // only; the fetched Response still carries them.
+        //
+        // reqwest omits Content-Length for an empty Vec, which collapses the
+        // wire representation of `Some([])` into the representation of
+        // `None`. Install the zero length below so the body distinction
+        // survives the HTTP client.
+        let empty_body_needs_length = body
+            .as_ref()
+            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()));
+        // A worker-named `accept-encoding` takes the body raw, as the Fetch
+        // standard requires; otherwise the runtime owns the coding and a
+        // gzip/deflate body decodes (upstream #238).
+        let auto_decode = !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"));
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+            {
+                continue;
+            }
+            // http 1.6 made `HeaderValue::from_str`/`TryFrom<String>` enforce
+            // ASCII, while the wire preserves obs-text bytes. Build the value
+            // from bytes explicitly so non-ASCII cookie/header values survive
+            // the outbound subrequest byte-for-byte.
+            let header_value = match reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+                Ok(header_value) => header_value,
+                Err(error) => {
+                    let error = format!("fetch: {error}");
+                    finish(false, None, Some(error.clone()));
+                    return Err(error);
+                }
+            };
+            rb = rb.header(name, header_value);
+        }
+        if let Some(body) = body {
+            rb = match body {
+                RequestBody::Absent => rb,
+                RequestBody::Bytes(bytes) => rb.body(bytes),
+                RequestBody::Stream(stream_id) => match body_guard.take_stream(stream_id) {
+                    Ok(stream) => {
+                        // A stream that advertises its length goes out with
+                        // that Content-Length; any other stream uploads
+                        // chunked, which is what `wrap_stream` frames by
+                        // default. The length is the host's own framing, not
+                        // the worker's header (still stripped above).
+                        if let Some(length) = expected_length {
+                            rb = rb.header(reqwest::header::CONTENT_LENGTH, length);
+                        }
+                        rb.body(reqwest::Body::wrap_stream(stream))
+                    }
+                    Err(error) => {
+                        finish(false, None, Some(error.clone()));
+                        return Err(error);
+                    }
+                },
+            };
+        }
+        if empty_body_needs_length {
+            rb = rb.header(reqwest::header::CONTENT_LENGTH, 0);
+        }
+        // The cancellable window is the request itself: connect, send, and wait
+        // for the response head. Dropping the send future here closes the
+        // connection, which is what tells the upstream to stop producing. After
+        // this point the response body is a registered stream, and
+        // `__http_stream_cancel` is what ends it.
+        let send = async move {
+            match crate::asyncrt::timeout(head_timeout, rb.send()).await {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(error)) => Err(fetch_request_error(
+                    &error,
+                    compat.fetch_invalid_response_type_error,
+                )),
+                Err(_) => Err(timeout_error),
+            }
+        };
+        let (sent, torn_down) = crate::asyncrt::select_biased! {
+            "a cancel that is ready wins a tie, so an aborted request never \
+             hands back a response and never leaves a body stream nobody reads";
+            // Consume the explicit mark here, not just peek it: a direct
+            // call has no callee entry to take it, so a peek leaves one
+            // `EXPLICIT_ABORTS` entry per aborted fetch behind.
+            _ = cancel => (None, !take_explicit_abort(request_id)),
+            result = send => (Some(result), false),
+        };
+        // Swallow a teardown published for this call: the server entry has
+        // its own id, so nothing else reads this mark, and leaving it would
+        // leak one registry entry per expired fetch.
+        take_request_cancellation(Some(request_id));
+        if torn_down {
+            // Background expiry or shutdown tore this call down after the
+            // entry retired its claim: dropping `send` above closed the
+            // connection, and rejecting here would race the server-side
+            // `cancelled:` write with a spurious client-side failure. Settle
+            // silently instead: no JavaScript runs for this op.
+            return Ok(asyncrt::OpOut::Dropped);
+        }
+        let Some(sent) = sent else {
+            let error = "fetch: the request was aborted".to_string();
+            finish(false, None, Some(error.clone()));
+            return Err(error);
+        };
+        match sent {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if redirect == "error" && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    drop(resp);
+                    let error = fetch_type_error(
+                        "Received a redirect response with redirect mode set to \"error\"."
+                            .to_string(),
+                        true,
+                    );
+                    finish(false, Some(status), Some(error.clone()));
+                    return Err(error);
+                }
+                let final_url = resp.url().clone();
+                let redirected = requested_url
+                    .as_ref()
+                    .is_some_and(|requested| requested != &final_url);
+                let encoding = crate::http_streams::fetch_body_encoding(&resp, auto_decode);
+                let headers = resp
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            // A header value is decoded as UTF-8 with
+                            // replacement, as workerd decodes it.
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                // A null-body status carries no body: workerd's Response has
+                // `body === null`, and the dictionary guard refuses one
+                // anyway (#165). Register no stream -- the body is dropped
+                // here, which closes the response -- so the harness can hand
+                // the Worker a null body and cannot leak a handle nobody
+                // reads.
+                if matches!(status, 101 | 204 | 205 | 304) {
+                    drop(resp);
+                    finish(true, Some(status), None);
+                    return Ok(asyncrt::OpOut::from(
+                        serde_json::json!({
+                            "status": status,
+                            "headers": headers,
+                            "url": final_url.as_str(),
+                            "redirected": redirected,
+                            "fetchDeadlineMs": fetch_deadline_ms,
+                            "bodyBytes": [],
+                        })
+                        .to_string(),
+                    ));
+                }
+                let source = match encoding {
+                    crate::http_streams::FetchBodyEncoding::Identity => {
+                        HttpStreamSource::Stream(crate::http_streams::response_body_stream(resp))
+                    }
+                    // `content-encoding` and the original `content-length`
+                    // both stay, as in workerd: neither describes the decoded
+                    // body, and a Worker that forwards them sees the same
+                    // pair on both runtimes (#180).
+                    coding => HttpStreamSource::Stream(crate::http_streams::idle_bounded_stream(
+                        crate::http_streams::decoded_fetch_stream(resp, coding),
+                    )),
+                };
+                let Some(stream_id) = stream_service.register_source(source) else {
+                    let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
+                    finish(false, Some(status), Some(error.clone()));
+                    return Err(error);
+                };
+                finish(true, Some(status), None);
+                Ok(asyncrt::OpOut::from(
+                    serde_json::json!({
+                        "status": status,
+                        "streamId": stream_id,
+                        "headers": headers,
+                        "url": final_url.as_str(),
+                        "redirected": redirected,
+                        "fetchDeadlineMs": fetch_deadline_ms,
+                    })
+                    .to_string(),
+                ))
+            }
+            Err(error) => {
+                finish(false, None, Some(error.clone()));
+                Err(error)
+            }
+        }
+    });
+    let p = promise_for(scope, id);
+    if cancellable {
+        attach_cancel_id(scope, p, request_id);
+    }
+    rv.set(p);
+}
+
+fn op_asset_fetch(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let script = args.get(0).to_rust_string_lossy(scope);
+    let method = args.get(1).to_rust_string_lossy(scope);
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => {
+                return loader_throw(
+                    scope,
+                    &format!("assets: the request headers are not a name/value list: {error}"),
+                )
+            }
+        };
+    let generation = current_generation(scope);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = ASSET_CALL_TX.get().is_some_and(|sender| {
+        sender
+            .send(AssetCallReq {
+                generation,
+                script,
+                url,
+                method,
+                headers,
+                reply: tx,
+            })
+            .is_ok()
+    });
+    let stream_service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("no asset resolver channel".to_string());
+        }
+        match rx.await {
+            Ok(Ok(response)) => encode_http_response_native(response, false, &stream_service),
+            Ok(Err(error)) => Err(format!("asset fetch: {error}")),
+            Err(error) => Err(format!("asset resolver dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn tee_http_stream(
+    service: &Arc<HttpStreamService>,
+    budget: Arc<TeeSkewBudget>,
+    source: HttpTransferredStream,
+) -> Result<(u64, u64), &'static str> {
+    let (ids, pump) = prepare_http_stream_tee(service, budget, source)?;
+    asyncrt::op_handle().spawn(pump);
+    Ok(ids)
+}
+
+fn op_http_stream_read(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let service = http_stream_service();
+    // A read issued from post-response `waitUntil` work is background work:
+    // bind its source to the event's background deadline so a drip that
+    // keeps refreshing the idle window cannot hold the event (#141). Handler
+    // reads and reads inside a still-streaming response body carry none.
+    let background_deadline_ms =
+        event_context(scope).and_then(|context| context.fetch_body_read_deadline_ms());
+    let read = http_stream_read(service, stream_id, background_deadline_ms);
+    let id = asyncrt::enqueue(async move {
+        match read.await? {
+            Some(bytes) => Ok(asyncrt::OpOut::Bytes(bytes)),
+            None => Ok(asyncrt::OpOut::Str(HTTP_STREAM_DONE.into())),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_http_stream_tee(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let service = http_stream_service();
+    // The owner is the running entry's request, as for every other body-stream
+    // transfer: a continuation resumed in a foreign checkpoint tees its own
+    // stream, and replacing on the turn owner would orphan the branches. A
+    // retired owner no longer has its stream.
+    let Some(owner) = reaction_or_current_context(scope) else {
+        let message = v8::String::new(scope, "response stream is no longer available").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    let source = service.checkout_transfer(stream_id, None).ok();
+    let Some(source) = source else {
+        let message = v8::String::new(scope, "response stream is no longer available").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    // Every tee of this request draws on the same skew budget, so a
+    // tee-of-a-tee chain cannot amplify memory per tee.
+    let ids = match tee_http_stream(&service, owner.tee_skew_budget(), source) {
+        Ok(ids) => ids,
+        Err(error) => {
+            let message = v8::String::new(scope, error).unwrap();
+            let exception = v8::Exception::type_error(scope, message);
+            scope.throw_exception(exception);
+            return;
+        }
+    };
+    owner.replace_body_stream(stream_id, &service, ids);
+    let json = serde_json::to_string(&ids).unwrap();
+    rv.set(v8::String::new(scope, &json).unwrap().into());
+}
+
+fn op_http_stream_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    http_stream_service().cancel_source(stream_id);
+}
+
+fn op_response_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let (writer, receiver) = tokio::sync::mpsc::channel(1);
+    let (finished, _) = tokio::sync::watch::channel(false);
+    let Some(stream_id) = http_stream_service()
+        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
+    else {
+        let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
+/// Hold a response body pump as the event's own lifetime (upstream #275).
+///
+/// `__bridgeResponseStream` calls this instead of `waitUntil`, because a
+/// streamed body is response work: it lasts as long as the client stays
+/// connected and the body produces. The promise keeps the entry alive (and
+/// its native ops) exactly as the `waitUntil` aggregate did, but the driver
+/// keeps it outside the background budget, so `expire_background` ends
+/// leftover timers and `waitUntil` work without sealing the pump.
+fn op_response_stream_hold(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(promise) = args.get(0).try_cast::<v8::Promise>().ok() else {
+        return;
+    };
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    context.hold_response_stream(v8::Global::new(scope, promise));
+}
+
+fn op_response_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let bytes = args
+        .get(1)
+        .try_cast::<v8::ArrayBufferView>()
+        .ok()
+        .map(|view| {
+            let mut bytes = vec![0; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            bytes
+        });
+    // A response is gated once, when it is released, but a body that streams
+    // keeps producing after that. A later chunk can carry a commit that
+    // another event made after the release, and that chunk leaves the process
+    // as surely as the response head did. So each chunk takes its own ticket,
+    // sampled here while JS still runs, exactly as `fetch` does.
+    //
+    // The pump in `__bridgeResponseStream` awaits each write before it asks
+    // the producer for the next chunk, so one chunk is in flight at a time and
+    // a held chunk cannot overtake a released one. The ticket is taken before
+    // `response_stream_write` reserves the stream's write activity, so a long
+    // wait for a proof holds no lease on the stream. The stream's inactivity
+    // expiry still runs during the wait, so a proof that never lands ends the
+    // body with an error rather than releasing the chunk, which is the
+    // direction this gate exists to fail in.
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Response);
+    let service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        response_stream_write(service, stream_id, bytes).await?;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_response_stream_closed(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let (writer, mut finished) = http_stream_service()
+        .writer_close_watch(stream_id)
+        .map(|(writer, finished)| (Some(writer), Some(finished)))
+        .unwrap_or((None, None));
+    let id = asyncrt::enqueue(async move {
+        let cancelled = match (writer, finished.as_mut()) {
+            (Some(writer), Some(finished)) => crate::asyncrt::select_biased! {
+                "stream completion wins a tie so a completed response is not reported as cancelled";
+                result = finished.changed() => result.is_err(),
+                _ = writer.closed() => true,
+            },
+            _ => false,
+        };
+        Ok(String::from(if cancelled {
+            "cancelled"
+        } else {
+            "finished"
+        }))
+    });
+    rv.set(promise_for(scope, id));
+}
+
+fn op_response_stream_close(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let error = args.get(1).to_rust_string_lossy(scope);
+    let close = response_stream_close(http_stream_service(), stream_id, error);
+    let id = asyncrt::enqueue(async move {
+        close.await?;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__request_stream_create()`; open one host upload stream for a JavaScript
+/// request body and own it into the running entry, so the subrequest ops'
+/// ownership transfer accepts it as this request's body.
+///
+/// The entry mirrors a response pair: the pump the harness starts feeds
+/// chunks with `__request_stream_write` and ends the body with
+/// `__response_stream_close`, while the transferred receiver becomes the
+/// `reqwest` request body. Backpressure is the channel's: a write parks while
+/// the peer stalls, so a slow sink holds the producer instead of buffering
+/// the body. Throws while the stream service is closed.
+fn op_request_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    // Resolve like the subrequest ops (not the bare reaction lookup): a
+    // continuation woken by a live event of its own cell after its origin
+    // retired adopts that event, so creation, ownership and transfer share
+    // one context. A foreign cell still refuses to adopt, preserving the
+    // rejection.
+    let Some(context) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let (writer, receiver) = tokio::sync::mpsc::channel(1);
+    let (finished, _) = tokio::sync::watch::channel(false);
+    let Some(stream_id) = http_stream_service()
+        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
+    else {
+        let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    context.own_body_stream(stream_id);
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
+/// `__request_stream_own(streamId)`; adopt one host-backed body stream (a
+/// fetched response's body, an R2 object body, a forwarded cell stream) into
+/// the running entry's request-owned set, so a subrequest op's ownership
+/// transfer accepts it as this request's body. Best-effort: an unknown id is
+/// already transferred or expired, and the transfer then refuses it the way
+/// it refuses any stream this request does not own.
+fn op_request_stream_own(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if let Some(context) = event_context(scope) {
+        context.own_body_stream(stream_id);
+    }
+}
+
+/// `__request_stream_write(streamId, chunk)`; append one chunk to an upload
+/// stream `__request_stream_create` opened. The ticket trails the same
+/// request the fetch op charges: a chunk a later event's commit produced
+/// leaves only behind that commit, exactly as a response chunk does on the
+/// response channel.
+fn op_request_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let bytes = args
+        .get(1)
+        .try_cast::<v8::ArrayBufferView>()
+        .ok()
+        .map(|view| {
+            let mut bytes = vec![0; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            bytes
+        });
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Fetch);
+    let service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        if let Err(error) = await_egress_gate(gate).await {
+            // A rejected gate must end the upload stream: without it the
+            // origin waits for EOF while the fetch waits for the body.
+            let _ = response_stream_close(service, stream_id, error.clone()).await;
+            return Err(error);
+        }
+        response_stream_write(service, stream_id, bytes).await?;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// Timer op behind `setTimeout`: a promise resolving after `ms`.
+fn op_timer(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    let id = asyncrt::enqueue(async move {
+        crate::asyncrt::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+            _ = &mut cancel_rx => {}
+        }
+        timer_cancels().lock().unwrap().remove(&timer_id);
+        Ok(String::new())
+    });
+    let p = promise_for(scope, id);
+    rv.set(p);
+}
+
+/// Timer behind `AbortSignal.timeout`: `op_timer`'s wait, but enqueued
+/// unreferenced, so a pending timeout never keeps its event (or its admission
+/// slot) alive. It carries no timer id and registers no cancellation: the
+/// signal holds no handle by design, and matching workerd the timer fires or
+/// dies with the request, whichever comes first (upstream #306).
+fn op_timer_unrefed(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let id = asyncrt::enqueue_unrefed(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__io_context_id(operationDriver = false)` — return the live context id.
+///
+/// The default returns the resource origin. A true argument returns the
+/// operation driver, so a nested block can refuse a retained stale context.
+fn op_io_context_id(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let driver = args.get(0).boolean_value(scope);
+    let id = if driver {
+        operation_continuation_id(scope).filter(|id| {
+            actor_runtime_state(scope)
+                .io_context(*id)
+                .is_some_and(|context| context.accepts_handed_ops())
+        })
+    } else {
+        current_reaction_io_context(scope).and_then(|context| context.continuation_id())
+    };
+    let id = id.map(|id| id.to_string()).unwrap_or_default();
+    rv.set(v8::String::new(scope, &id).unwrap().into());
+}
+
+fn return_gate_acquisition(
+    scope: &mut v8::PinScope,
+    mut rv: v8::ReturnValue<v8::Value>,
+    event: cello_logic::gate::EventId,
+    owner: Option<u64>,
+    promise: v8::Local<v8::Value>,
+) {
+    let event = v8::String::new(scope, &event.to_string()).unwrap();
+    let owner =
+        v8::String::new(scope, &owner.map(|id| id.to_string()).unwrap_or_default()).unwrap();
+    let values = [event.into(), owner.into(), promise];
+    rv.set(v8::Array::new_with_elements(scope, &values).into());
+}
+
+/// The event that drives a block's operations and owns its gate, and the
+/// claim that keeps the event whose code started the block from ending while
+/// the block runs, when that is another event; `None` refuses the block.
+///
+/// Code whose event has ended, or has retired and takes no more claims,
+/// still runs for its cell, as background work that event started without
+/// `waitUntil()` does once a later event resumes it. workerd runs every
+/// event of an instance in one context, so such code takes the gate like
+/// any other (cellDST #59): the driver, a live event of the same cell, owns
+/// the acquisition alone. The same-cell rule is the one live-ambient
+/// adoption applies to the code's other operations (#299, #303).
+fn gate_parties(scope: &mut v8::PinScope) -> Option<(Arc<IoContext>, Option<CrossEntryGateClaim>)> {
+    let owner = actor_runtime_state(scope).io_context(operation_continuation_id(scope)?)?;
+    match current_reaction_io_context(scope) {
+        Some(context) if Arc::ptr_eq(&context, &owner) => Some((owner, None)),
+        Some(context) => match context.claim_cross_entry_gate() {
+            Some(claim) => Some((owner, Some(claim))),
+            None => {
+                let origin = current_cell_event(&context)?.storage;
+                rides_live_cell(&origin, &owner).then_some((owner, None))
+            }
+        },
+        None => {
+            let dead = reaction_continuation_id(scope)?;
+            rides_live_cell(&retired_cell_scope(dead)?, &owner).then_some((owner, None))
+        }
+    }
+}
+
+/// `__gate_may_ride()` — whether the running reaction may ride a block its
+/// cell already holds. The delivery gate is checked under one lock before an
+/// event takes a turn (`cell_gate_wait`), so a block this scope actually
+/// holds is the thing that shut the cell; riding it is only allowed when the
+/// reaction could have taken that gate itself, by the very rule
+/// `gate_parties` applies: its driver still takes operations, and its own
+/// event still takes claims or is the driver's live cell's.
+fn op_gate_may_ride(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let driver = operation_continuation_id(scope)
+        .and_then(|id| actor_runtime_state(scope).io_context(id))
+        .filter(|driver| driver.accepts_handed_ops());
+    let may = driver.is_some_and(|driver| match current_reaction_io_context(scope) {
+        Some(context) => {
+            Arc::ptr_eq(&context, &driver)
+                || context.accepts_cross_entry_gates()
+                || current_cell_event(&context)
+                    .is_some_and(|frame| rides_live_cell(&frame.storage, &driver))
+        }
+        None => reaction_continuation_id(scope).is_some_and(|dead| {
+            retired_cell_scope(dead).is_some_and(|origin| rides_live_cell(&origin, &driver))
+        }),
+    });
+    rv.set(v8::Boolean::new(scope, may).into());
+}
+
+/// `__gate_acquire(scope)` — take the cell's input gate for a
+/// `blockConcurrencyWhile`, waiting if another block holds it.
+///
+/// Answers a promise of the event id, not the id itself. It was synchronous,
+/// and that was right while a cell's events came off one channel: only one
+/// ran at a time, a delivery point had already found the gate open, and
+/// yielding even one microtask reopened a window in which a nested delivery
+/// could wait on a gate nothing would release. Neither half holds now —
+/// events are independent tasks, several run at once, and nothing nests —
+/// so two blocks can meet and the second must queue.
+fn op_gate_acquire(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
+    // A gate answers only for the executing cell's own scope, like the
+    // storage, alarm and container ops: a foreign scope would let one
+    // cell's code shut another cell's input gate. The check resolves a
+    // retired continuation to its same-cell adopter, so the work this op
+    // exists for keeps passing.
+    if let Err(error) = binding_policy::require_executing_cell(scope, &cell) {
+        let promise = rejected_promise(scope, &error);
+        return_gate_acquisition(scope, rv, event, None, promise);
+        return;
+    }
+    let Some((owner_context, mut origin)) = gate_parties(scope) else {
+        // A promise can retain user code after its event, and its cell, have
+        // ended. It must not borrow the context of whichever event happens to
+        // run the stale reaction's checkpoint.
+        let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+        return_gate_acquisition(scope, rv, event, None, promise);
+        return;
+    };
+    // The harness installs the driver before acquisition. A missing driver
+    // is rejected above instead of transferring a stale block to its origin.
+    let owner = owner_context.continuation_id();
+    // Queued until taken or refused, either way once: the guard counts the
+    // event out when the future ends, however it ends.
+    struct Queued {
+        cell: String,
+        owner: Option<u64>,
+    }
+    impl Queued {
+        fn new(cell: String, owner: Option<u64>) -> Self {
+            if let Some(owner) = owner {
+                *cell_gates()
+                    .lock()
+                    .unwrap()
+                    .entry(cell.clone())
+                    .or_default()
+                    .queued
+                    .entry(owner)
+                    .or_default() += 1;
+                GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
+            }
+            Self { cell, owner }
+        }
+    }
+    impl Drop for Queued {
+        fn drop(&mut self) {
+            let Some(owner) = self.owner else {
+                return;
+            };
+            let mut gates = cell_gates().lock().unwrap();
+            let remove = if let Some(gate) = gates.get_mut(&self.cell) {
+                if let Some(count) = gate.queued.get_mut(&owner) {
+                    *count -= 1;
+                    if *count == 0 {
+                        gate.queued.remove(&owner);
+                    }
+                }
+                gate.is_unused()
+            } else {
+                false
+            };
+            if remove {
+                gates.remove(&self.cell);
+            }
+            drop(gates);
+            GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let id = match acquire_cell_gate(&owner_context, &cell, event, owner, &mut origin) {
+        CellGateAcquisition::Acquired => {
+            asyncrt::enqueue_io_context(async move { Ok(String::new()) })
+        }
+        CellGateAcquisition::Waiting {
+            mut gate,
+            mut retirement,
+        } => {
+            let queued = Queued::new(cell.clone(), owner);
+            let context = Arc::downgrade(&owner_context);
+            asyncrt::enqueue_io_context(async move {
+                let _queued = queued;
+                loop {
+                    let outcome = crate::asyncrt::select_biased! {
+                        "a settled gate failure remains visible when its event retires at the same instant";
+                        outcome = &mut gate => Some(outcome),
+                        retired = retirement.wait_for(|retired| *retired) => {
+                            let _ = retired;
+                            None
+                        }
+                    };
+                    let Some(outcome) = outcome else {
+                        return Err(RETIRED_INPUT_GATE.to_string());
+                    };
+                    match outcome {
+                        Ok(Ok(())) => {}
+                        // The block ahead failed and reset the actor. This event
+                        // was sent to that old actor, so it cannot compete for the
+                        // fresh gate.
+                        Ok(Err(failure)) => return Err(failure),
+                        Err(_) => {
+                            return Err("cell stopped while waiting for its input gate".to_string())
+                        }
+                    }
+                    let Some(context) = context.upgrade() else {
+                        return Err(RETIRED_INPUT_GATE.to_string());
+                    };
+                    match acquire_cell_gate(&context, &cell, event, owner, &mut origin) {
+                        CellGateAcquisition::Acquired => {
+                            return Ok(String::new());
+                        }
+                        CellGateAcquisition::Waiting {
+                            gate: next_gate,
+                            retirement: next_retirement,
+                        } => {
+                            gate = next_gate;
+                            retirement = next_retirement;
+                        }
+                        CellGateAcquisition::Retired => return Err(RETIRED_INPUT_GATE.to_string()),
+                    }
+                }
+            })
+        }
+        CellGateAcquisition::Retired => {
+            let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+            return_gate_acquisition(scope, rv, event, None, promise);
+            return;
+        }
+    };
+    let promise = promise_for(scope, id);
+    return_gate_acquisition(scope, rv, event, owner, promise);
+}
+
+/// `__gate_wait(scope)` — settle when the cell's input gate is open.
+///
+/// The gate's other side. `op_gate_acquire` is for something that wants to
+/// *hold* the gate; this is for something that only has to arrive after it,
+/// which is every event the gate exists to hold back. A drive does this in
+/// Rust before it begins a turn; an RPC stub op does it here, because it is
+/// dispatched inside the isolate and never becomes a drive.
+///
+/// Rejecting matters as much as resolving: a critical section that failed
+/// reset the cell, so what waited behind it is refused with the reason
+/// rather than run against state that no longer exists.
+fn op_gate_wait(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let id = asyncrt::enqueue(async move {
+        loop {
+            match cell_gate_wait(&cell) {
+                None => return Ok(String::new()),
+                Some(open) => match open.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(failure)) => return Err(failure),
+                    Err(_) => {
+                        return Err("cell stopped while waiting for its input gate".to_string())
+                    }
+                },
+            }
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// Whether the deferred start of a nested `blockConcurrencyWhile` is
+/// cancelled at once (#267). A real cancellation needs a client disconnect
+/// to land inside the sub-turn window between the call and the turn's
+/// delivery, which no black-box test can hit deterministically, so the node
+/// rejects the turn outright when `CELLO_TEST_FAIL_BLOCK_TURN=1` is set --
+/// behind `CELLO_TEST_WAIT=1` like every other test-only knob, absent on a
+/// shipping node.
+fn block_turn_rejected_for_test() -> bool {
+    test_wait_enabled() && std::env::var("CELLO_TEST_FAIL_BLOCK_TURN").as_deref() == Ok("1")
+}
+/// `__block_turn()` — settle on a later turn of this event's driver.
+///
+/// A nested `blockConcurrencyWhile` opens its section at the call, but
+/// workerd invokes the callback on a later turn, after the calling body's
+/// turn has drained its microtasks (#261). The harness starts the body from
+/// a reaction to this promise, which is delivered like every other op the
+/// event owns: one turn later, once that drain is over.
+fn op_block_turn(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if block_turn_rejected_for_test() {
+        rv.set(rejected_promise(
+            scope,
+            "CELLO_TEST_FAIL_BLOCK_TURN rejected the deferred block turn",
+        ));
+        return;
+    }
+    let id = asyncrt::enqueue(async move { Ok(String::new()) });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__gate_release(scope, event, owner)` — the block is over. The next
+/// delivery point to run takes whatever queued behind it.
+fn op_gate_release(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    // Releasing is the mirror of acquiring: a forged or stale scope must
+    // not open (or fail) another cell's hold. The block's own release runs
+    // under the event that took it, or under its same-cell adopter.
+    if let Err(error) = binding_policy::require_executing_cell(scope, &cell) {
+        // A resetting context releases through `__retireInputGateContext`
+        // with no event of its own running: its frame is gone, the hold was
+        // already abandoned on the host, and the release is bookkeeping.
+        // Another cell's scope asking to release is not.
+        let executing = event_context(scope)
+            .and_then(|context| current_cell_event(&context))
+            .map(|frame| frame.storage);
+        match executing {
+            None => tracing::debug!(
+                event = "gate_release_without_event",
+                scope = %cell,
+                %error,
+                "refused a gate release outside any event context"
+            ),
+            Some(_) => tracing::warn!(
+                event = "gate_release_foreign_cell",
+                scope = %cell,
+                %error,
+                "refused a gate release for another cell"
+            ),
+        }
+        return;
+    }
+    let event = args.get(1).number_value(scope).unwrap_or_default() as cello_logic::gate::EventId;
+    let owner = args.get(2).to_rust_string_lossy(scope).parse::<u64>().ok();
+    // A fourth argument means the block failed and the actor was reset, so
+    // what queued behind it is refused with that reason rather than
+    // delivered to a cell whose state is gone.
+    let failure = args.get(3);
+    let outcome = if failure.is_null_or_undefined() {
+        Ok(())
+    } else {
+        Err(failure.to_rust_string_lossy(scope))
+    };
+    let Some(owner) = owner else {
+        return;
+    };
+    let active = current_context();
+    let context = if active.continuation_id() == Some(owner) {
+        Some(active)
+    } else {
+        actor_runtime_state(scope).io_context(owner)
+    };
+    let Some(context) = context else {
+        return;
+    };
+    if !context.release_input_gate(&cell, event) {
+        return;
+    }
+    release_cell_gate(&cell, event, outcome);
+}
+
+fn op_timer_alloc(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = v8::Number::new(scope, NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed) as f64);
+    rv.set(id.into());
+}
+
+fn op_timer_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer_id) {
+        let _ = cancel.send(());
+    }
+}
+
+fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+fn register_actor_name(
+    scope: &mut v8::PinScope,
+    actor_scope: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let cell = cell_state(scope)?;
+    let names_key = v8::String::new(scope, "idNames").unwrap();
+    let names = cell
+        .get(scope, names_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object name registry"))?;
+    let actor_scope_key = v8::String::new(scope, actor_scope).unwrap();
+    if let Some(existing) = names.get(scope, actor_scope_key.into()) {
+        if !existing.is_undefined() {
+            if existing.to_rust_string_lossy(scope) == name {
+                return Ok(());
+            }
+            anyhow::bail!("actor name conflicts with active identity for {actor_scope}");
+        }
+    }
+
+    let (class_name, id) = actor_scope
+        .split_once(':')
+        .ok_or_else(|| anyhow!("named Durable Object scope has no class separator"))?;
+    let namespace_keys_key = v8::String::new(scope, "namespaceKeys").unwrap();
+    let namespace_keys = cell
+        .get(scope, namespace_keys_key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("missing Durable Object namespace registry"))?;
+    let script_key = v8::String::new(scope, "script").unwrap();
+    let script = cell
+        .get(scope, script_key.into())
+        .map(|value| value.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let class_name = crate::deploy::own_class(&script, class_name).unwrap_or(class_name);
+    let class_name_key = v8::String::new(scope, class_name).unwrap();
+    let namespace_key = namespace_keys
+        .get(scope, class_name_key.into())
+        .filter(|value| value.is_string())
+        .ok_or_else(|| anyhow!("missing namespace key for Durable Object class {class_name}"))?
+        .to_rust_string_lossy(scope);
+    let expected = durable_object_id_hex(&durable_object_id_for_name(&namespace_key, name));
+    if id != expected {
+        anyhow::bail!("actor name does not match Durable Object ID for {actor_scope}");
+    }
+    storage::set_actor_name(actor_scope, name)?;
+
+    let name_value = v8::String::new(scope, name).unwrap();
+    if !names
+        .set(scope, actor_scope_key.into(), name_value.into())
+        .unwrap_or(false)
+    {
+        anyhow::bail!("could not register Durable Object name");
+    }
+    Ok(())
+}
+
+/// `__do_grant(scope)`: record a received stub's cell scope in this
+/// isolate's grant set. Only the harness calls this, from stub revive
+/// and from the queue cell's DLQ forward; user code cannot name the op.
+/// See [`binding_policy`].
+fn op_do_grant(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::grant_cell_scope(scope, &cell) {
+        loader_throw(scope, &error);
+    }
+}
+
+/// `__do_grant_name(namespaceKey, name)`: grant the cell scope that name
+/// resolves to, for a deployment-declared edge the harness addresses by
+/// name (the queue cell's DLQ forward). Only the harness calls this;
+/// user code cannot name the op. See [`binding_policy`].
+fn op_do_grant_name(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let namespace_key = args.get(0).to_rust_string_lossy(scope);
+    let name = args.get(1).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::grant_cell_name(scope, &namespace_key, &name) {
+        loader_throw(scope, &error);
+    }
+}
+
+/// `__do_release(scope)`: drop one revived-stub reference. Only the
+/// harness calls this, from the grant finalizer when a revived stub is
+/// collected. Never throws: unknown scopes are a silent no-op. See
+/// [`binding_policy`].
+fn op_do_release(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    binding_policy::release_cell_scope(scope, &cell);
+}
+
+/// `__do_check_lift(scope, name?)`: refuse a stub lift the sender could
+/// not dispatch, synchronously, before the harness mints a transfer
+/// marker. The same predicate dispatch answers, minus the grant write:
+/// only a stub its holder could already use may cross RPC or storage, so
+/// a forged stub object can never mint a grant at revive. Only the
+/// harness calls this, from the two lift sites; user code cannot name the
+/// op. See [`binding_policy`].
+fn op_do_check_lift(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let name_value = args.get(1);
+    let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
+    if let Err(error) = binding_policy::check_lift(scope, &cell, name.as_deref()) {
+        loader_throw(scope, &error);
+    }
+}
+
+fn op_do_id(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use hmac::Mac;
+
+    let namespace_key = args.get(0).to_rust_string_lossy(scope);
+    let operation = args.get(1).to_rust_string_lossy(scope);
+    let input = args.get(2).to_rust_string_lossy(scope);
+    if let Err(error) =
+        binding_policy::check_do_namespace(scope, &namespace_key, &operation, &input)
+    {
+        throw_durable_object_id_error(scope, &error);
+        return;
+    }
+    let key = durable_object_id_key(&namespace_key);
+    let mut id = [0_u8; 32];
+
+    match operation.as_str() {
+        "name" => {
+            id = durable_object_id_for_name(&namespace_key, &input);
+            rv.set(
+                v8::String::new(scope, &durable_object_id_hex(&id))
+                    .unwrap()
+                    .into(),
+            );
+            return;
+        }
+        "unique" => {
+            if getrandom::fill(&mut id[..16]).is_err() {
+                throw_durable_object_id_error(scope, "secure random generation failed");
+                return;
+            }
+        }
+        "validate" => {
+            let Some(decoded) = decode_durable_object_id(&input) else {
+                throw_durable_object_id_error(
+                    scope,
+                    "Invalid Durable Object ID: must be 64 hex digits",
+                );
+                return;
+            };
+            if durable_object_id_hmac(&key, &decoded[..16])
+                .verify_truncated_left(&decoded[16..])
+                .is_err()
+            {
+                throw_durable_object_id_error(
+                    scope,
+                    "Durable Object ID is not valid for this namespace.",
+                );
+                return;
+            }
+            rv.set(
+                v8::String::new(scope, &input.to_ascii_lowercase())
+                    .unwrap()
+                    .into(),
+            );
+            return;
+        }
+        _ => {
+            throw_durable_object_id_error(scope, "unknown Durable Object ID operation");
+            return;
+        }
+    }
+
+    let digest = durable_object_id_hmac(&key, &id[..16])
+        .finalize()
+        .into_bytes();
+    id[16..].copy_from_slice(&digest[..16]);
+    let hex = durable_object_id_hex(&id);
+    if operation == "unique" {
+        crate::ownership_store::note_minted_unique_id(&hex);
+    }
+    rv.set(v8::String::new(scope, &hex).unwrap().into());
+}
+
+fn view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
+    let mut bytes = vec![0_u8; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    Some(bytes)
+}
+
+fn webcrypto_return_bytes(
+    scope: &mut v8::PinScope,
+    mut rv: v8::ReturnValue<v8::Value>,
+    bytes: &[u8],
+) {
+    // One copy either way: the bytes move into a `Vec` the store owns
+    // instead of into a store V8 allocated. That matters beyond tidiness:
+    // `v8::ArrayBuffer::New` aborts the process when the allocator refuses
+    // (`FatalProcessOutOfMemory: v8::ArrayBuffer::New`), while a host store
+    // past the budget is refused here with a `RangeError` the guest catches.
+    let store = match host_backing_store(scope, bytes.to_vec()) {
+        Ok(store) => store,
+        // The op answers nothing: an empty view would read as a valid
+        // zero-length answer to bytes that were never delivered.
+        Err(refusal) => return throw_host_store_refusal(scope, &refusal),
+    };
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let view = v8::Uint8Array::new(scope, buffer, 0, bytes.len()).unwrap();
+    rv.set(view.into());
+}
+
+#[path = "ops/array_buffer_budget.rs"]
+mod array_buffer_budget;
+#[path = "ops/binding_policy.rs"]
+mod binding_policy;
+#[path = "ops/container.rs"]
+mod container;
+#[path = "ops/crypto.rs"]
+mod crypto;
+#[path = "ops/crypto_modern.rs"]
+mod crypto_modern;
+#[path = "ops/html_rewriter.rs"]
+mod html_rewriter;
+#[path = "ops/tcp.rs"]
+mod tcp;
+#[path = "ops/zlib.rs"]
+mod zlib;
+
+fn op_actor_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = current_reaction_io_context(scope) else {
+        return;
+    };
+    // The aborting cell is the executing cell, never a JS-passed scope: a
+    // mutated `ctx._scope` must not break another cell (H6).
+    let Some(event) = event_context(scope) else {
+        return;
+    };
+    let Some(frame) = current_cell_event(&event) else {
+        return;
+    };
+    let cell = frame.storage;
+    let reason = args.get(1).to_rust_string_lossy(scope);
+    let state = actor_runtime_state(scope);
+    state
+        .pending_puts
+        .lock()
+        .expect("pending puts lock poisoned")
+        .remove(&cell);
+    // Fail drives suspended on this cell with the abort's reason, as the
+    // block-failure path does: the termination below discards their queued
+    // continuations, so they would otherwise never answer (#284 review).
+    signal_cell_abort(
+        &cell,
+        &crate::engine_api::CellHandlerError {
+            kind: crate::engine_api::CellHandlerKind::Error,
+            name: "Error".to_string(),
+            message: reason.clone(),
+            value: None,
+        },
+    );
+    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
+        error: format!("__CELLO_ACTOR_ABORT__:{reason}"),
+        actor_scope: Some(cell),
+        context_id: context.continuation_id(),
+        handler: None,
+    });
+    scope.terminate_execution();
+}
+
+/// `__actor_fail(scope, error)` — a `blockConcurrencyWhile` body threw, or its
+/// limit expired (#267).
+///
+/// workerd does not hand the failure to the calling code: the block's
+/// rejection is never catchable, because the whole event is broken and the
+/// object reset. Every continuation in the cell stops, including a `catch`
+/// around the block, so terminating execution is the only faithful answer.
+///
+/// The value the block threw still crosses to the stub caller, which is what
+/// the termination's `handler` carries: `abort()` answers a host message here,
+/// but a block failure is a handler exception and workerd rethrows it whole.
+fn op_actor_fail(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(context) = current_reaction_io_context(scope) else {
+        return;
+    };
+    // The failing cell is the executing cell, never a JS-passed scope: a
+    // mutated `ctx._scope` must not break another cell (H6).
+    let Some(event) = event_context(scope) else {
+        return;
+    };
+    let Some(frame) = current_cell_event(&event) else {
+        return;
+    };
+    let cell = frame.storage;
+    let handler = rejection_value(scope, args.get(1));
+    let state = actor_runtime_state(scope);
+    state
+        .pending_puts
+        .lock()
+        .expect("pending puts lock poisoned")
+        .remove(&cell);
+    // The event dies below, so the transaction's own catch -- the code that
+    // would roll its still-open savepoint back -- never runs. Roll it back
+    // host-side first: a block that fails over an open transaction must
+    // still reset the object, and its uncommitted writes with it (#271 P1).
+    // A cell with no open savepoint answers `ROLLBACK` with a no-op, so the
+    // common path is unchanged.
+    let _ = crate::storage::transaction_control(&cell, "rollback", false, "");
+    // Fail drives suspended on this cell's previous incarnation — a held
+    // sleep whose continuation the termination below discards — with the
+    // same value, the way workerd answers them, instead of hanging.
+    signal_cell_abort(&cell, &handler);
+    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
+        error: handler.message.clone(),
+        actor_scope: Some(cell),
+        context_id: context.continuation_id(),
+        handler: Some(handler),
+    });
+    scope.terminate_execution();
+}
+
+fn op_process_exit(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let code = args.get(0).integer_value(scope).unwrap_or(0);
+    let Some(context) = current_reaction_or_untracked_io_context(scope) else {
+        tracing::warn!(
+            code,
+            "process.exit called without an active request; ignoring"
+        );
+        return;
+    };
+    if context.depth() == 0 {
+        tracing::warn!(
+            code,
+            "process.exit called without an active request; ignoring"
+        );
+        return;
+    }
+    // The exiting actor is the executing cell, never a JS-passed scope.
+    let actor_scope = event_context(scope)
+        .and_then(|event| current_cell_event(&event))
+        .map(|frame| frame.storage);
+    let state = actor_runtime_state(scope);
+    if let Some(actor_scope) = actor_scope.as_deref() {
+        state
+            .pending_puts
+            .lock()
+            .expect("pending puts lock poisoned")
+            .remove(actor_scope);
+    }
+    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
+        error: format!("__CELLO_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
+        actor_scope,
+        context_id: context.continuation_id(),
+        handler: None,
+    });
+    scope.terminate_execution();
+}
+
+fn op_log(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let mut msg: Vec<String> = (0..args.length())
+        .map(|i| args.get(i).to_rust_string_lossy(scope))
+        .collect();
+    let level = if msg.len() >= 2
+        && matches!(
+            msg.first().map(String::as_str),
+            Some("debug" | "error" | "info" | "log" | "warn")
+        ) {
+        msg.remove(0)
+    } else {
+        "log".to_string()
+    };
+    let body = msg.join(" ");
+    if let Some(context) = current_reaction_or_untracked_io_context(scope) {
+        context.record_tail_log(&level, &body);
+    }
+    // Correlated by CPED, so a continuation logging after an await — or
+    // another entry's continuation running in this turn's checkpoint —
+    // lands on the trace that owns it, not on whoever holds the isolate.
+    // The record carries the level as its severity, so its body omits the
+    // prefix that the console line needs.
+    if crate::telemetry::active() {
+        if let Some(ids) =
+            current_trace_context(scope).and_then(crate::telemetry::TraceContext::recording_ids)
+        {
+            crate::telemetry::record_log(crate::telemetry::Log {
+                trace_id: Some(ids.trace_id),
+                span_id: Some(ids.span_id),
+                time_unix_us: crate::telemetry::now_unix_us(),
+                severity: crate::telemetry::Severity::from_console_level(&level),
+                body: body.clone(),
+            });
+        }
+    }
+    let displayed = match level.as_str() {
+        "error" => format!("ERROR {body}"),
+        "warn" => format!("WARN {body}"),
+        _ => body,
+    };
+    tracing::info!(target: "cell_console", "{}", displayed);
+}
+
+/// `__detail_string(value)` -> V8's no-side-effects description of a value.
+///
+/// `Value::ToDetailString` is V8's `Object::NoSideEffectsToString`, run under
+/// V8's own no-script scope: it reads only data properties, never calls a
+/// getter or a `toString`, never enters a Proxy trap (V8's `GetDataProperty`
+/// answers `undefined` on a `JSPROXY` state), and caps a long
+/// `Symbol.toStringTag` at 1000 characters. It is what workerd's error
+/// reporting uses to build an `Uncaught …` message, so building the text here
+/// rather than in `harness.js` gives the same text without an emulation that
+/// would have to run guest code to look like V8. `undefined` if V8 produced no
+/// string (a detached context).
+fn op_detail_string(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(described) = args.get(0).to_detail_string(scope) {
+        rv.set(described.into());
+    }
+}
+/// `__isolate_condemn(reason)` -> whether this isolate will be replaced.
+///
+/// The guest's own verdict that it cannot run here again: the Python bundle
+/// calls it from Pyodide's fatal hook, where Cloudflare aborts the isolate.
+/// It condemns only the isolate running the call, so a guest can cost itself
+/// a cold start and nothing else. `false` for a Dynamic Worker, whose slot
+/// has no pool to replace it.
+fn op_isolate_condemn(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let mut reason = args.get(0).to_rust_string_lossy(scope);
+    // The reason is guest text bound for the node log.
+    if let Some((cut, _)) = reason.char_indices().nth(MAX_CONDEMN_REASON_CHARS) {
+        reason.truncate(cut);
+    }
+    let condemned = crate::pool::current_slot().is_some_and(|slot| slot.condemn(&reason));
+    rv.set(v8::Boolean::new(scope, condemned).into());
+}
+
+const MAX_CONDEMN_REASON_CHARS: usize = 256;
+
+fn op_heap_limit_excessively_exceeded(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    // Either guard: the heap limit or the backing-store budget. Both mean
+    // "this isolate may not take on more retained state".
+    let exceeded = scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .is_some_and(|state| state.condemned());
+    rv.set(v8::Boolean::new(scope, exceeded).into());
+}
+
+/// Whether the backing-store budget is what condemned this isolate, as
+/// opposed to the V8 heap limit. A guest-facing message names the knob to
+/// change, and the two knobs are different.
+fn op_heap_limit_external_exceeded(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let exceeded = scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .is_some_and(|state| state.external.exceeded());
+    rv.set(v8::Boolean::new(scope, exceeded).into());
+}
+
+/// Whether this isolate is too close to its heap limit to retain more state.
+fn op_heap_over_admission_share(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let state = scope.get_slot::<Arc<HeapLimitState>>().cloned();
+    let over = match state {
+        // A condemned isolate admits nothing, whatever the heap now reads.
+        Some(state) if state.condemned() || admission_refusal_forced(&state) => true,
+        Some(state) => heap_share(scope, state.limit) >= HEAP_ADMISSION_SHARE,
+        None => false,
+    };
+    rv.set(v8::Boolean::new(scope, over).into());
+}
+
+// `cello r2` writes an object a binding then reads, so the operator command
+// calls the very functions the ops call rather than a second implementation
+// of the object record.
+#[path = "ops/artifacts.rs"]
+mod artifacts_ops;
+#[path = "ops/cache_ops.rs"]
+mod cache_ops;
+#[path = "ops/oidc.rs"]
+mod oidc;
+#[path = "ops/r2_ops.rs"]
+pub(crate) mod r2_ops;
+#[path = "ops/storage_ops.rs"]
+mod storage_ops;
+use storage_ops::{actor_runtime_state, throw_storage_error};
+
+/// $$urlParse(input, base?) -> {protocol,username,password,host,port,pathname,search,hash,href}
+/// Backed by the WHATWG-conformant `url` crate.
+fn op_url_parse(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let base = args.get(1);
+    let parsed = if base.is_undefined() {
+        url::Url::parse(&input)
+    } else {
+        url::Url::options()
+            .base_url(
+                url::Url::parse(&base.to_rust_string_lossy(scope))
+                    .ok()
+                    .as_ref(),
+            )
+            .parse(&input)
+    };
+    let u = match parsed {
+        Ok(u) => u,
+        Err(_) => {
+            // Workerd reports one message for every parse failure (its
+            // `Invalid URL string.`); the underlying reason is not exposed
+            // to script, so a Worker that matches the text sees the same
+            // string on both runtimes (#184).
+            let msg = v8::String::new(scope, "Invalid URL string.").unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let o = v8::Object::new(scope);
+    // The nine keys are fixed, so they come from the constant table rather
+    // than from nine fresh `v8::String`s per `new URL(...)`.
+    //
+    // A set can still fail — a throwing setter on `Object.prototype` reaches
+    // this plain object — and a URL record missing a component is worse than
+    // no record at all, so the first refusal stops the build.
+    let port = u.port().map(|p| p.to_string()).unwrap_or_default();
+    let fields: [(&'static v8::OneByteConst, &str); 9] = [
+        (&v8_strings::URL_PROTOCOL, u.scheme()),
+        (&v8_strings::URL_USERNAME, u.username()),
+        (&v8_strings::URL_PASSWORD, u.password().unwrap_or("")),
+        (&v8_strings::URL_HOST, u.host_str().unwrap_or("")),
+        (&v8_strings::URL_PORT, &port),
+        (&v8_strings::URL_PATHNAME, u.path()),
+        (&v8_strings::URL_SEARCH, u.query().unwrap_or("")),
+        (&v8_strings::URL_HASH, u.fragment().unwrap_or("")),
+        (&v8_strings::URL_HREF, u.as_str()),
+    ];
+    for (k, v) in fields {
+        let key = static_key(scope, k);
+        let val = v8::String::new(scope, v).unwrap();
+        match o.set(scope, key.into(), val.into()) {
+            Some(true) => {}
+            // The setter threw. Its exception is already pending, and it names
+            // the real cause, so it propagates unchanged. Throwing a generic
+            // TypeError here would overwrite it and hide that cause.
+            None => return,
+            // A refusal that does not throw — a non-writable inherited data
+            // property, in sloppy mode — leaves no pending exception, so this
+            // path has to raise one of its own.
+            Some(false) => {
+                let name = key.to_rust_string_lossy(scope);
+                let msg = v8::String::new(
+                    scope,
+                    &format!("Invalid URL: the {name} property of the URL record was refused"),
+                )
+                .unwrap();
+                let exc = v8::Exception::type_error(scope, msg);
+                scope.throw_exception(exc);
+                return;
+            }
+        }
+    }
+    rv.set(o.into());
+}
+
+// URLPattern host seam, split like Deno's: pattern parsing and match-input
+// canonicalization run in Rust via the `urlpattern` crate; per-match regex
+// execution stays in JS `RegExp` (src/js/url_pattern.js). JSON is the
+// boundary — both ops run at construct/match-canonicalize time only.
+
+/// `$$urlPatternParse(inputJson, baseURL?, ignoreCase)` -> json. Input is a
+/// pattern string or an init object of string components. Returns
+/// per-component `{ patternString, regexpString, groupNameList }` plus
+/// `hasRegexpGroups`. Throws TypeError on an invalid pattern.
+fn op_urlpattern_parse(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use urlpattern::quirks;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let base = args.get(1);
+    let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
+    let options = urlpattern::UrlPatternOptions {
+        ignore_case: args.get(2).boolean_value(scope),
+        regex_syntax: urlpattern::RegexSyntax::EcmaScript,
+    };
+    let pattern = quirks::process_construct_pattern_input(input, base.as_deref())
+        .and_then(|init| quirks::parse_pattern::<quirks::EcmaRegexp>(init, options));
+    let p = match pattern {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let component = |c: &quirks::UrlPatternComponent| {
+        serde_json::json!({
+            "patternString": c.pattern_string,
+            "regexpString": c.regexp_string,
+            "groupNameList": c.group_name_list,
+        })
+    };
+    let out = serde_json::json!({
+        "protocol": component(&p.protocol),
+        "username": component(&p.username),
+        "password": component(&p.password),
+        "hostname": component(&p.hostname),
+        "port": component(&p.port),
+        "pathname": component(&p.pathname),
+        "search": component(&p.search),
+        "hash": component(&p.hash),
+        "hasRegexpGroups": p.has_regexp_groups,
+    });
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
+/// `$$urlPatternMatchInput(inputJson, baseURL?)` -> json `[8 strings]` in
+/// component order (protocol..hash), or `null` when the input does not parse
+/// as a URL. Throws TypeError for an init combined with a baseURL argument.
+fn op_urlpattern_match_input(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use urlpattern::quirks;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let base = args.get(1);
+    let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
+    let null = v8::null(scope).into();
+    let m = match quirks::process_match_input(input, base.as_deref()) {
+        Ok(Some((input_, _inputs))) => match quirks::parse_match_input(input_) {
+            Some(m) => m,
+            None => return rv.set(null),
+        },
+        Ok(None) => return rv.set(null),
+        Err(e) => {
+            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    let out = serde_json::json!([
+        m.protocol, m.username, m.password, m.hostname, m.port, m.pathname, m.search, m.hash,
+    ]);
+    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+}
+
+fn op_atob(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine;
+    let input = args.get(0).to_rust_string_lossy(scope);
+    // https://infra.spec.whatwg.org/#forgiving-base64-decode
+    //
+    // Only the five ASCII whitespace characters are ignored. `is_whitespace`
+    // covers the Unicode White_Space property, so it also stripped U+00A0 and
+    // U+3000 and made `atob("YQ==\u{a0}")` decode, which Workerd rejects.
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' '))
+        .collect();
+    let mut data = cleaned.as_slice();
+    if data.len().is_multiple_of(4) {
+        data = data
+            .strip_suffix(b"==")
+            .or_else(|| data.strip_suffix(b"="))
+            .unwrap_or(data);
+    }
+    // Padding is removed above, so the decoder must now reject every `=` that
+    // is left. `RequireNone` is the mode that does this; `Indifferent` would
+    // accept the malformed partial padding of `atob("YQ=")`, which Workerd
+    // rejects. `allow_trailing_bits` is what makes the decode forgiving: the
+    // spec discards the unused trailing bits of an unpadded group even when
+    // they are not zero, so `atob("YR==")` returns "a" instead of throwing.
+    const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    match FORGIVING.decode(data) {
+        Ok(bytes) => {
+            // The public `atob()` wrapper omits this argument and keeps the
+            // required binary-string result. The KV operator protocol asks
+            // for a typed view, so a 25 MiB value does not become 25 million
+            // JavaScript numbers before the cell can store it.
+            if args.get(1).boolean_value(scope) {
+                let Some(value) = bytes_value_or_throw(scope, bytes) else {
+                    return;
+                };
+                rv.set(value);
+                return;
+            }
+            // atob returns a binary string (latin1)
+            let s: String = bytes.iter().map(|&b| b as char).collect();
+            rv.set(v8::String::new(scope, &s).unwrap().into());
+        }
+        Err(_) => {
+            let msg = v8::String::new(scope, "Invalid base64").unwrap();
+            let exc = v8::Exception::error(scope, msg);
+            scope.throw_exception(exc);
+        }
+    }
+}
+
+// node:util introspection seam: V8-level queries that JS cannot perform,
+// mirroring Workerd's C++ `node-internal:util` builtin. Only the lazy
+// node:async_hooks prelude calls these. The value is V8's
+// continuation-preserved embedder data — the primitive Workerd's
+// AsyncContextFrame rides — which V8 itself captures and restores
+// around every promise reaction. No promise hooks are installed. A stateless
+// isolate that never touches AsyncLocalStorage leaves the frame absent; a cell
+// event still carries the separate native context token described below.
+
+#[derive(Default)]
+struct IoEventFrame {
+    wait_until: Vec<v8::Global<v8::Promise>>,
+    arm_gates: Vec<ArmGateRx>,
+}
+
+#[derive(Default)]
+struct IoEventState {
+    frames: Vec<IoEventFrame>,
+    /// Registrations made by active `waitUntil` work after the handler's
+    /// frame ended. The driver folds each batch into a new aggregate before
+    /// it retires the event, so one callback can extend the same lifetime.
+    late_wait_until: Vec<v8::Global<v8::Promise>>,
+    /// True from the top-level frame's first non-empty drain until the driver
+    /// observes that drain settled with no later registrations. Keeping this
+    /// state on the request prevents a foreign event in the same isolate from
+    /// lending or taking away registration authority.
+    wait_until_active: bool,
+    ended_arm_gates: Vec<ArmGateRx>,
+    arm_gates_sealed: bool,
+}
+
+/// The writable directory subset of Workerd's per-request virtual filesystem.
+///
+/// The first compatibility slice stores directories only. Keeping the tree on
+/// `IoContext` is the isolation mechanism: async continuations for one request
+/// share it, while a concurrent or later request receives a different tree.
+/// No path can escape into the host filesystem.
+struct RequestVfs {
+    nodes: HashMap<String, VfsNode>,
+    /// Live file bytes plus one entry charge per path. Directories and
+    /// zero-byte files cost an entry charge each: names and `HashMap` slots
+    /// are host memory too, and the cap must bound the whole tree.
+    total_bytes: usize,
+}
+
+/// Keep the node kind in the tree, even while the first slice can only create
+/// directories. Deno's VFS uses the same entry-typed shape; a path-only set
+/// would make a later file node indistinguishable from its parent directory.
+#[derive(Clone)]
+enum VfsNode {
+    Directory { writable: bool },
+    File { bytes: Vec<u8> },
+}
+
+/// Default per-request `/tmp` byte cap: 64 MiB, the same ceiling the loader
+/// places on dynamic worker code. A request that strays past it is buggy or
+/// hostile either way, and a multi-tenant node cannot let one request pin
+/// gigabytes of host memory. Raised with `CELLO_TMP_MAX_BYTES` (bytes).
+const DEFAULT_TMP_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Fixed per-entry overhead charged alongside the path itself: the
+/// `HashMap` slot, the key allocation, and the node. Entries never leave
+/// the tree — no delete, rename, or truncate op exists — so nothing ever
+/// releases this charge within a request.
+const ENTRY_OVERHEAD: usize = 64;
+
+/// The cap cost of creating `path`: its length plus the fixed overhead.
+fn entry_charge(path: &str) -> usize {
+    path.len().saturating_add(ENTRY_OVERHEAD)
+}
+
+fn tmp_max_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::env_vars::positive_or("CELLO_TMP_MAX_BYTES", DEFAULT_TMP_MAX_BYTES)
+            .expect("validated CELLO_TMP_MAX_BYTES")
+    })
+}
+
+/// The read-only `/bundle` projection of a worker's own modules.
+///
+/// This is deployment-generation state, not isolate or request state. The
+/// bytes are immutable and identical for every isolate built from one
+/// `Arc<WorkerConfig>`, so building the tree per isolate repeats the work
+/// and re-copies every module body. [`WorkerConfig::bundle_tree`] keeps one
+/// `Arc` per generation and hands a clone to each reader.
+struct BundleTree {
+    nodes: HashMap<String, BundleNode>,
+}
+
+/// A projected node. A file owns `Bytes` so a read is a refcount bump rather
+/// than a copy, and so a wasm module's bytes are shared with the config
+/// instead of duplicated.
+enum BundleNode {
+    Directory,
+    File(bytes::Bytes),
+}
+
+/// The bundle tree and the config it projects, materialized on first use.
+///
+/// Workerd builds `/bundle` through a lazy directory for the same reason (see
+/// `getBundleDirectory` in `src/workerd/io/bundle-fs.c++`): a worker that never
+/// calls `node:fs` must not pay to walk its module list or to copy a module
+/// body into the filesystem. Holding the `Arc<WorkerConfig>` keeps the source
+/// alive, so materialization does not need its own copy of a module name.
+/// The tree itself lives on the config, so every isolate of the generation
+/// shares one projection.
+struct BundleFs {
+    config: Arc<WorkerConfig>,
+}
+
+impl BundleFs {
+    /// Materialize once per generation, then share. Returns an `Arc` clone
+    /// so a caller can read without holding an isolate borrow across the
+    /// read.
+    fn tree(&self) -> Arc<BundleTree> {
+        self.config.bundle_tree()
+    }
+}
+
+struct ArcStrBytes(Arc<str>);
+
+impl AsRef<[u8]> for ArcStrBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl BundleTree {
+    /// Project every bundle module into `/bundle`, keyed by its name as a path.
+    ///
+    /// A module name is a path, not a flat key: workerd parses it against
+    /// `file:///`, so `a/esModule` becomes `/bundle/a/esModule` and creates the
+    /// intervening directory. The entry module is projected under the name it
+    /// compiles as, matching workerd's `mainScriptName` entry.
+    fn project(config: &WorkerConfig) -> Self {
+        let mut nodes = HashMap::new();
+        nodes.insert("/bundle".to_string(), BundleNode::Directory);
+        let entry = std::iter::once((
+            ENTRY_MODULE_NAME,
+            bytes::Bytes::from_owner(ArcStrBytes(Arc::clone(&config.src))),
+        ));
+        let modules = config.modules.iter().map(|(name, source)| {
+            let bytes = match source {
+                // Share the `Arc<str>` buffer zero-copy via `Bytes::from_owner`
+                // so projecting `/bundle` never duplicates multi-MB JS sources.
+                StoredModuleSource::Text(source)
+                | StoredModuleSource::EsModule(source)
+                | StoredModuleSource::Json(source)
+                | StoredModuleSource::CommonJs(source) => {
+                    bytes::Bytes::from_owner(ArcStrBytes(Arc::clone(source)))
+                }
+                StoredModuleSource::Data(bytes) | StoredModuleSource::Wasm(bytes) => bytes.clone(),
+            };
+            (name.as_str(), bytes)
+        });
+        for (name, bytes) in entry.chain(modules) {
+            // A leading or doubled separator would otherwise create an empty
+            // segment, which no path can address.
+            let segments: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
+            let Some((file, directories)) = segments.split_last() else {
+                continue;
+            };
+            let mut path = String::from("/bundle");
+            for directory in directories {
+                path.push('/');
+                path.push_str(directory);
+                nodes.entry(path.clone()).or_insert(BundleNode::Directory);
+            }
+            path.push('/');
+            path.push_str(file);
+            nodes.insert(path, BundleNode::File(bytes));
+        }
+        Self { nodes }
+    }
+}
+
+enum VfsMkdirResult {
+    Created(Option<String>),
+    Error(&'static str),
+}
+
+impl Default for RequestVfs {
+    fn default() -> Self {
+        Self {
+            nodes: [
+                ("/", false),
+                ("/bundle", false),
+                ("/dev", false),
+                ("/tmp", true),
+            ]
+            .into_iter()
+            .map(|(path, writable)| (path.to_string(), VfsNode::Directory { writable }))
+            .collect(),
+            total_bytes: 0,
+        }
+    }
+}
+
+struct InputGateClaims {
+    /// Set before the turn owner releases its final `IoContext` owner. The
+    /// watch wakes its pending gate acquisition even when the promise
+    /// reaction that requested the gate belongs to another event.
+    retired: bool,
+    held: HashMap<cello_logic::gate::EventId, String>,
+    retirement: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for InputGateClaims {
+    fn default() -> Self {
+        let (retirement, _) = tokio::sync::watch::channel(false);
+        Self {
+            retired: false,
+            held: HashMap::new(),
+            retirement,
+        }
+    }
+}
+
+impl RequestVfs {
+    /// The stat pair `op_vfs_stat` reports: kind 1 for a read-only directory,
+    /// 2 for a writable one, 3 for a read-only (bundle) file, and 4 for a
+    /// writable (request `/tmp`) file, each file with its byte size. `None`
+    /// means this tree claims nothing and the bundle projection is tried.
+    fn stat(&self, path: &str) -> Option<(u8, usize)> {
+        self.nodes.get(path).map(|node| match node {
+            VfsNode::Directory { writable } => (if *writable { 2 } else { 1 }, 0),
+            VfsNode::File { bytes } => (4, bytes.len()),
+        })
+    }
+
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        match self.nodes.get(path) {
+            Some(VfsNode::File { bytes }) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
+    fn mkdir(&mut self, path: &str, recursive: bool, cap: usize) -> VfsMkdirResult {
+        if path != "/tmp" && !path.starts_with("/tmp/") {
+            return VfsMkdirResult::Error("EPERM");
+        }
+        match self.nodes.get(path) {
+            // An existing directory is success, recursive or not; a file is
+            // not a directory, and Node reports it as EEXIST either way.
+            Some(VfsNode::Directory { .. }) => return VfsMkdirResult::Created(None),
+            Some(VfsNode::File { .. }) => return VfsMkdirResult::Error("EEXIST"),
+            None => {}
+        }
+        if recursive {
+            // Collect first, insert after: the cap check below must not
+            // leave a half-created prefix behind on `ENOSPC`.
+            let mut current = "/tmp".to_string();
+            let mut first_created = None;
+            let mut missing = Vec::new();
+            // Each missing prefix is charged as it is collected, so the
+            // retained `missing` list never outgrows the cap: a 100,000-deep
+            // path fails with `ENOSPC` after cap-sized retention instead of
+            // materializing every prefix first. Tree insertion still waits
+            // for the full walk, so a refusal leaves no half-created prefix.
+            let mut next = self.total_bytes;
+            for segment in path.trim_start_matches("/tmp/").split('/') {
+                current.push('/');
+                current.push_str(segment);
+                match self.nodes.get(&current) {
+                    // A file in the middle of the path is not a directory.
+                    Some(VfsNode::File { .. }) => {
+                        return VfsMkdirResult::Error("ENOTDIR");
+                    }
+                    Some(VfsNode::Directory { .. }) => {}
+                    None => {
+                        if first_created.is_none() {
+                            first_created = Some(current.clone());
+                        }
+                        next = match next.checked_add(entry_charge(&current)) {
+                            Some(sum) if sum <= cap => sum,
+                            _ => return VfsMkdirResult::Error("ENOSPC"),
+                        };
+                        missing.push(current.clone());
+                    }
+                }
+            }
+            self.total_bytes = next;
+            for pending in missing {
+                self.nodes
+                    .insert(pending, VfsNode::Directory { writable: true });
+            }
+            return VfsMkdirResult::Created(first_created);
+        }
+        let parent =
+            path.rsplit_once('/').map_or(
+                "/",
+                |(parent, _)| {
+                    if parent.is_empty() {
+                        "/"
+                    } else {
+                        parent
+                    }
+                },
+            );
+        match self.nodes.get(parent) {
+            Some(VfsNode::Directory { .. }) => {}
+            Some(VfsNode::File { .. }) => return VfsMkdirResult::Error("ENOTDIR"),
+            None => return VfsMkdirResult::Error("ENOENT"),
+        }
+        match self.total_bytes.checked_add(entry_charge(path)) {
+            Some(next) if next <= cap => self.total_bytes = next,
+            _ => return VfsMkdirResult::Error("ENOSPC"),
+        }
+        self.nodes
+            .insert(path.to_string(), VfsNode::Directory { writable: true });
+        VfsMkdirResult::Created(None)
+    }
+
+    /// The `total_bytes` a write of `len` bytes at `path` would leave
+    /// behind: an overwrite frees the replaced bytes first (`total_bytes`
+    /// always covers `old`), an append counts every byte, and a new path
+    /// costs its entry charge. `None` when the addition overflows.
+    /// `write_file` and the op's length pre-check share it, so the early
+    /// refusal fires exactly when the write itself would fail with
+    /// `ENOSPC` — never instead of another code.
+    fn write_next_total(
+        &self,
+        old: usize,
+        fresh: bool,
+        path: &str,
+        len: usize,
+        append: bool,
+    ) -> Option<usize> {
+        let base = if append {
+            self.total_bytes.checked_add(len)?
+        } else {
+            self.total_bytes.saturating_sub(old).checked_add(len)?
+        };
+        if fresh {
+            base.checked_add(entry_charge(path))
+        } else {
+            Some(base)
+        }
+    }
+
+    /// Store `bytes` at `path`, creating or replacing a file, or append them
+    /// when `append` is set. Only `/tmp` is writable, the parent must be a
+    /// directory that exists, and a directory is never overwritten by a file.
+    /// The request's live bytes plus entry charges must stay within `cap`:
+    /// an overwrite frees the replaced bytes first, so only the net growth
+    /// counts, while an append counts every byte and a new path costs its
+    /// entry charge. Over-cap writes fail with `ENOSPC`.
+    fn write_file(
+        &mut self,
+        path: &str,
+        bytes: Vec<u8>,
+        append: bool,
+        cap: usize,
+    ) -> Result<(), &'static str> {
+        if path == "/tmp" || !path.starts_with("/tmp/") {
+            return Err("EPERM");
+        }
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return Err("ENOENT");
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        match self.nodes.get(parent) {
+            Some(VfsNode::Directory { .. }) => {}
+            _ => return Err("ENOENT"),
+        }
+        if matches!(self.nodes.get(path), Some(VfsNode::Directory { .. })) {
+            return Err("EISDIR");
+        }
+        let old = match self.nodes.get(path) {
+            Some(VfsNode::File { bytes }) => bytes.len(),
+            _ => 0,
+        };
+        let fresh = !self.nodes.contains_key(path);
+        let next = self.write_next_total(old, fresh, path, bytes.len(), append);
+        let Some(next) = next else {
+            return Err("ENOSPC");
+        };
+        if next > cap {
+            return Err("ENOSPC");
+        }
+        if append {
+            match self.nodes.get_mut(path) {
+                Some(VfsNode::File { bytes: existing }) => existing.extend_from_slice(&bytes),
+                _ => {
+                    self.nodes.insert(path.to_string(), VfsNode::File { bytes });
+                }
+            }
+        } else {
+            self.nodes.insert(path.to_string(), VfsNode::File { bytes });
+        }
+        self.total_bytes = next;
+        Ok(())
+    }
+
+    /// True when `write_file` with these arguments would fail with
+    /// `ENOSPC`. Paths that would fail with another code answer false, so
+    /// the op's length pre-check preserves `write_file`'s error precedence
+    /// exactly and only skips the host copy for writes that are over the
+    /// cap however they are attempted.
+    fn would_exceed(&self, path: &str, len: usize, append: bool, cap: usize) -> bool {
+        if path == "/tmp" || !path.starts_with("/tmp/") {
+            return false;
+        }
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return false;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        match self.nodes.get(parent) {
+            Some(VfsNode::Directory { .. }) => {}
+            _ => return false,
+        }
+        if matches!(self.nodes.get(path), Some(VfsNode::Directory { .. })) {
+            return false;
+        }
+        let old = match self.nodes.get(path) {
+            Some(VfsNode::File { bytes }) => bytes.len(),
+            _ => 0,
+        };
+        let fresh = !self.nodes.contains_key(path);
+        match self.write_next_total(old, fresh, path, len, append) {
+            Some(next) => next > cap,
+            None => true,
+        }
+    }
+}
+
+/// The per-request context: everything a request owns while it is in flight.
+///
+/// Modelled on workerd's `IoContext`. The host owns it, not JS: a request's
+/// event frames and the `waitUntil` promises inside them live here, and JS
+/// reaches them only through ops that ask for the *current* context. That
+/// inversion is the point. While an isolate serves one request at a time,
+/// JS-side per-request state is indistinguishable from isolate-side state,
+/// and the two silently diverge the moment requests interleave — one
+/// request's `__endEvent` popping another's event, its `waitUntil` work
+/// attributed to a request that never asked for it.
+///
+/// `current()` is a thread-local the host installs for the duration of a
+/// turn and restores on the way out, exactly as `threadLocalRequest` is set
+/// in `IoContext::runInContextScope` and restored by `SuppressIoContextScope`.
+/// An op that needs a context and finds none is a bug in the host, not in
+/// the script, so it says so rather than inventing one.
+///
+/// **It is `Send + Sync`, and that is load-bearing.** Under D1 a request is
+/// a tokio task that suspends between turns and can resume on any worker, so
+/// the context it carries has to cross threads with it. `Rc` and `RefCell`
+/// would forbid that. The isolate keeps one narrow weak lookup from a CPED
+/// continuation token to this context, because a reaction can run during a
+/// different event's checkpoint. That lookup owns no context, operation, or
+/// resolver, and `IoContext::drop` removes it. It therefore attributes the
+/// running reaction without rebuilding the pump's lifetime-owning `idmap`.
+/// A cross-entry input gate is the narrow exception: it claims the originating
+/// context so the event and its resources stay active until the callback ends.
+/// The gate releases that claim when the block ends. The interiors are
+/// `Mutex`; only the isolate's holder reaches them.
+pub struct IoContext {
+    /// A process-wide identity captured by V8 with each promise reaction.
+    /// The process-wide cell-gate map also uses it, so another isolate must
+    /// not reuse it. The isolate registry holds only a `Weak`, so a
+    /// continuation does not extend the request lifetime by itself. A
+    /// cross-entry input gate adds an explicit claim that prevents this
+    /// context's `InFlight` from retiring while its callback still runs.
+    continuation: Option<(u64, Weak<ActorRuntimeState>)>,
+    /// This caller's delivery order for each cell it has called. See
+    /// `CallOrder` — it is here rather than in a process-wide map because
+    /// nothing outside this caller ever reads it.
+    pub call_chains: Mutex<CallChains>,
+    /// Event frames, innermost last. A frame collects the `waitUntil`
+    /// promises registered while it is the innermost one.
+    ///
+    /// Nesting is per-request and strictly LIFO — a service-binding
+    /// dispatch, an RPC entry, or a DO construction pushes its own frame so
+    /// its `waitUntil` binds to that dispatch, matching workerd.
+    events: Mutex<IoEventState>,
+    /// Workerd gives every request an empty, memory-backed `/tmp`. Directory
+    /// state belongs here so it follows the request across promise turns and
+    /// disappears with the request instead of leaking across isolate reuse.
+    /// The tree stays unallocated when the application does not use `node:fs`.
+    vfs: OnceLock<Mutex<RequestVfs>>,
+    /// Isolate-polled sockets this request opened. Dropping the request's
+    /// pending ops aborts everything the isolate is waiting on, but a socket
+    /// is a host-side resource that abort cannot reach: its connector task
+    /// exits only when the isolate stops reading. So the request closes its
+    /// own sockets, and [`IoContext::drop`] is what makes that unforgettable.
+    ///
+    /// Flat rather than a stack. Only sockets that belong to no cell land
+    /// here, and one `IoContext` is one request, so there is nothing to nest:
+    /// a service-binding dispatch or a Durable Object call gets a context of
+    /// its own rather than a frame inside this one.
+    sockets: Mutex<Vec<u64>>,
+    /// HTMLRewriter instances this request created. Each holds a parked
+    /// parser thread; freeing them at retirement is what reclaims the
+    /// thread when a transform is abandoned unread — nothing else can,
+    /// because the pending event promise roots the output stream.
+    rewriters: Mutex<Vec<u64>>,
+    /// Outbound TCP sockets this event opened. A socket cannot outlive
+    /// its event: retirement drops the registry entries, which closes
+    /// the connections.
+    tcp_sockets: Mutex<Vec<u64>>,
+    /// Input-gate holds and pending acquisitions for this event.
+    ///
+    /// The event owns the cell and host id together, and retirement wakes a
+    /// pending acquisition. A timeout or cancellation can therefore abandon
+    /// only its own hold and cannot resume after its event has gone away.
+    input_gates: Mutex<InputGateClaims>,
+    /// Blocks created by this event but run during another event's turn.
+    /// These claims keep this event's native operations and resources alive;
+    /// their watch wakes the drive when the final block ends.
+    cross_entry_gates: CrossEntryGateClaims,
+    /// Host-backed request bodies this handler owns. A subrequest transfers
+    /// an id out before its target takes ownership, so only one request can
+    /// reclaim an unread tail.
+    body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
+    /// Response body pumps this event started, as the JS promises that drive
+    /// them (upstream #275). A streamed body outlives the response head: it
+    /// is plain response work, not `waitUntil`, so it keeps the event and its
+    /// native ops alive until the body ends, the client disconnects, or the
+    /// runtime stops — and the background budget neither charges nor seals
+    /// it. Taken by the owning entry in `settle`, which retires each promise
+    /// once it settles.
+    response_streams: Mutex<Vec<v8::Global<v8::Promise>>>,
+    /// How many response body pumps the owning entry currently holds, so a
+    /// fetch body read can tell response work from background work without
+    /// reaching into that entry.
+    ///
+    /// A body the client is still reading is response work and must outlive
+    /// the background budget (#139); a body read only by `waitUntil` work is
+    /// background and must not (#141). The count is maintained by the entry
+    /// as it takes, retires and clears its pump promises. The vector above
+    /// covers the window before the entry takes them.
+    active_response_streams: AtomicUsize,
+    /// Absolute end of this event's post-response background phase in the
+    /// domain clock's milliseconds, once the driver has observed it. Zero
+    /// until then.
+    ///
+    /// A fetch body read issued while this is set is background work: the
+    /// HTTP stream registry ends its source at this instant, so an upstream
+    /// that drips one byte per idle window cannot refresh its way past the
+    /// budget (#141).
+    background_deadline_ms: AtomicU64,
+    /// The tee skew budget shared by every tee branch this request creates.
+    /// Lazily created on the first tee, so a request that never tees pays
+    /// nothing; per-request, so one request's tees can never amplify node
+    /// memory past the cap in total.
+    tee_skew: OnceLock<Arc<TeeSkewBudget>>,
+    /// Output-gate capture. While a `webSocketMessage` runs, the frames it
+    /// sends are collected here instead of reaching the wire, so the shell
+    /// can hold them until the message's write is durable. A stack, so a
+    /// nested dispatch keeps its frames apart from the outer one's.
+    ///
+    /// On the event and not on the thread, because an event outlives the
+    /// turn that began it: capture starts in one turn and is taken in a
+    /// later one, which tokio may run on a different worker.
+    ws_capture: Mutex<Vec<websocket::WsCapture>>,
+    /// What each running event's outbound effects gate against, innermost
+    /// last. An outbound effect raised during the event consults this: if the
+    /// handler has advanced the position, the effect waits for the output gate
+    /// before it leaves the process.
+    ///
+    /// Empty for stateless Worker code, which owns no cell and gates
+    /// nothing.
+    egress: Mutex<Vec<EgressFrame>>,
+    /// Child calls this event started that outlive their reply wait: Durable
+    /// Object, service-binding, and brokered-fetch dispatches, by the
+    /// callee-side request id their cancel channel is registered under.
+    /// Lazily allocated: most events make no child call. The purge drains
+    /// and publishes these (see `abort_ops`), so cancellation reaches a
+    /// child the entry's own teardown would otherwise leave running
+    /// detached: an unanswered caller keeps polling its child future,
+    /// whose guard only fires on future drop.
+    /// A completed call's id stays listed until this entry cancels or
+    /// drops; firing looks it up in the cancel registry and no-ops on a
+    /// miss, so a stale id can never abort unrelated work. Bounded like
+    /// the grant set: a stale entry cannot grow the set without limit.
+    child_cancels: OnceLock<Mutex<Vec<RequestId>>>,
+    /// Adopted child calls this entry drives but did not create (see
+    /// `record_adopted_child_cancel`). Drained and published when this
+    /// entry's background expires; drained with `child_cancels` on purge.
+    adopted_child_cancels: OnceLock<Mutex<Vec<RequestId>>>,
+    /// Ops another event's turn enqueued for this event, waiting for this
+    /// event's driver to take them. See `adopt`: a continuation that resumes
+    /// inside a foreign turn still enqueues through that turn, and only the
+    /// driver of the event it belongs to may poll and cancel its work.
+    ///
+    /// `None` once this event retired: the mailbox is closed, and a hand-off
+    /// that arrives after that is refused rather than parked. A parked op no
+    /// driver will ever take is a `Global<PromiseResolver>` held for the life
+    /// of the isolate, which is the leak `InFlight::abandon` exists to
+    /// prevent; refusing lets the handing turn drop the resolver instead,
+    /// while it still owns the isolate.
+    handed: Mutex<Option<Vec<HandedOp>>>,
+    /// How many ops `handed` holds, readable without taking its lock.
+    ///
+    /// Every pass of a driver's wake loop asks whether a foreign turn left it
+    /// an op, and for all but a few passes in a cell's life the answer is no.
+    /// The lock is uncontended, so this saves only the lock itself, but it
+    /// pays that back on a loop that turns once per operation the event
+    /// completes.
+    handed_len: AtomicUsize,
+    /// Wakes this event's driver when `handed` grows or a pending entrypoint
+    /// starts. Both changes can make the driver's current wait obsolete.
+    handed_wake: tokio::sync::Notify,
+    /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
+    /// driver consumes these IDs only when the request has no native work, so
+    /// it can reject the calls instead of timing out the enclosing event.
+    pending_events: Mutex<HashSet<u64>>,
+    /// The invocation-local subrequest budget. The count lives with the
+    /// request context, so two concurrent calls into one loaded isolate never
+    /// spend one another's allowance.
+    subrequest_limit: Option<u32>,
+    subrequests: AtomicUsize,
+    cpu_limit_nanos: Option<u64>,
+    cpu_used_nanos: AtomicU64,
+    cpu_turn: Mutex<Option<CpuTurnStart>>,
+    /// Whether this event records console calls for a Dynamic Worker tail.
+    tail_reporting: bool,
+    tail_logs: Mutex<TailLogCapture>,
+}
+
+/// An op enqueued by one event's continuation during another event's turn: the
+/// promise id, the work, and its complete lifetime classification.
+type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
+
+/// The outcome of an atomic exit take: either the mailbox was empty and
+/// is now closed, or it held work that stays open for another drive pass.
+pub(crate) enum HandedExit {
+    /// The queue was empty under the lock and is now closed: no handoff
+    /// can land between the take and the close, so anything arriving
+    /// after is refused loudly at the source.
+    Closed,
+    /// The queue held work, taken without closing: the driver keeps
+    /// driving it through the ordinary path.
+    Took(Vec<HandedOp>),
+}
+
+impl IoContext {
+    fn record_tail_log(&self, level: &str, body: &str) {
+        if !self.tail_reporting {
+            return;
+        }
+        let mut capture = self.tail_logs.lock().unwrap();
+        if capture.full {
+            return;
+        }
+        let separator = usize::from(!capture.records.is_empty());
+        // A serialized string cannot be shorter than its UTF-8 input. This
+        // rejects an obviously oversized call without allocating another
+        // buffer or scanning it for JSON escapes.
+        let minimum_bytes = capture
+            .serialized_bytes
+            .saturating_add(separator)
+            .saturating_add(body.len())
+            .saturating_add(2);
+        if minimum_bytes > TAIL_LOG_LIMIT_BYTES {
+            capture.full = true;
+            return;
+        }
+        let record = TailLog {
+            timestamp: crate::telemetry::now_unix_us() / 1_000,
+            level: level.to_string(),
+            message: vec![body.to_string()],
+        };
+        let record_bytes = serialized_json_bytes(&record);
+        let next_bytes = capture
+            .serialized_bytes
+            .saturating_add(separator)
+            .saturating_add(record_bytes);
+        if next_bytes.saturating_add(2) > TAIL_LOG_LIMIT_BYTES {
+            capture.full = true;
+            return;
+        }
+        capture.serialized_bytes = next_bytes;
+        capture.records.push(record);
+    }
+
+    fn take_tail_logs(&self) -> Vec<TailLog> {
+        std::mem::take(&mut *self.tail_logs.lock().unwrap()).records
+    }
+
+    /// The continuation id this context is registered under, which names
+    /// the event to the cell's gate. `None` for a context V8 never captures.
+    fn continuation_id(&self) -> Option<u64> {
+        self.continuation.as_ref().map(|(id, _)| *id)
+    }
+
+    fn cpu_limit_ms(&self) -> Option<u32> {
+        self.cpu_limit_nanos
+            .and_then(|limit| u32::try_from(limit / 1_000_000).ok())
+    }
+
+    /// Spend one subrequest from this invocation before the operation leaves
+    /// the isolate. The failed attempt is counted too, so repeated catches
+    /// cannot retry an operation that already exhausted the budget.
+    fn charge_subrequest(&self) -> Result<(), String> {
+        let Some(limit) = self.subrequest_limit else {
+            return Ok(());
+        };
+        let used = self.subrequests.fetch_add(1, Ordering::Relaxed) + 1;
+        if used > limit as usize {
+            return Err(format!("Worker exceeded subrequest limit of {limit}"));
+        }
+        Ok(())
+    }
+
+    /// Record a child call this event started, by the callee-side request
+    /// id its cancel channel is registered under. The entry drains these
+    /// on purge, publishing aborts for the calls still in flight (see
+    /// `abort_ops`); entries that keep their ops keep their children.
+    fn record_child_cancel(&self, id: RequestId) {
+        const CHILD_CANCEL_CAP: usize = 4096;
+        let cancels = self.child_cancels.get_or_init(|| Mutex::new(Vec::new()));
+        let mut cancels = cancels.lock().unwrap();
+        cancels.push(id);
+        // Stale ids accumulate on entries that never cancel: a completed
+        // call stays listed until this entry cancels or drops. Prune past
+        // the cap against the live registry. The registry lock nests
+        // inside this one here and nowhere else, so the order cannot
+        // invert: firing drains first and only then takes the registry.
+        if cancels.len() > CHILD_CANCEL_CAP {
+            let live = do_call_cancels().lock().unwrap();
+            cancels.retain(|id| live.contains_key(id));
+        }
+    }
+
+    /// Clone this event's recorded child calls without draining them, so a
+    /// shutdown cancel can mark them for teardown before the purge
+    /// publishes. Only still-registered calls are returned: a completed
+    /// call already disarmed its guard, and marking it would leave a stale
+    /// shutdown entry behind.
+    pub(crate) fn child_cancels(&self) -> Vec<RequestId> {
+        let live = do_call_cancels().lock().unwrap();
+        self.child_cancels
+            .get()
+            .map(|cancels| {
+                cancels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .filter(|id| live.contains_key(id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Take and clear this event's recorded child calls.
+    pub(crate) fn take_child_cancels(&self) -> Vec<RequestId> {
+        self.child_cancels
+            .get()
+            .map(|cancels| std::mem::take(&mut *cancels.lock().unwrap()))
+            .unwrap_or_default()
+    }
+
+    /// Record an adopted child call on the entry driving it. Called at
+    /// creation when the origin token cannot drive the call (dead or
+    /// already closed): settle will adopt it into the live turn owner's
+    /// drive, so the adopter owns the callee's abort at background
+    /// expiry. A live token drives its own call even from a nested turn,
+    /// so it never records here. Same cap discipline as `child_cancels`.
+    fn record_adopted_child_cancel(&self, id: RequestId) {
+        const ADOPTED_CHILD_CANCEL_CAP: usize = 4096;
+        let cancels = self
+            .adopted_child_cancels
+            .get_or_init(|| Mutex::new(Vec::new()));
+        let mut cancels = cancels.lock().unwrap();
+        cancels.push(id);
+        if cancels.len() > ADOPTED_CHILD_CANCEL_CAP {
+            let live = do_call_cancels().lock().unwrap();
+            cancels.retain(|id| live.contains_key(id));
+        }
+    }
+
+    /// Clone this event's recorded adopted child calls without draining
+    /// them; see `child_cancels`.
+    pub(crate) fn adopted_child_cancels(&self) -> Vec<RequestId> {
+        let live = do_call_cancels().lock().unwrap();
+        self.adopted_child_cancels
+            .get()
+            .map(|cancels| {
+                cancels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .filter(|id| live.contains_key(id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Take and clear this event's recorded adopted child calls.
+    pub(crate) fn take_adopted_child_cancels(&self) -> Vec<RequestId> {
+        self.adopted_child_cancels
+            .get()
+            .map(|cancels| std::mem::take(&mut *cancels.lock().unwrap()))
+            .unwrap_or_default()
+    }
+
+    /// Whether this event still drives adopted child calls, without
+    /// draining them. Only still-registered calls count: a completed call
+    /// already disarmed its guard, so its stale id must not arm the
+    /// backstop (a settled stream would hot-loop its elapsed deadline
+    /// instead of parking). The expiry backstop arms only while adopted
+    /// work — this list or `InFlight::adopted_ops` — is outstanding.
+    pub(crate) fn has_adopted_child_cancels(&self) -> bool {
+        let Some(cancels) = self.adopted_child_cancels.get() else {
+            return false;
+        };
+        let cancels = cancels.lock().unwrap();
+        if cancels.is_empty() {
+            return false;
+        }
+        let live = do_call_cancels().lock().unwrap();
+        cancels.iter().any(|id| live.contains_key(id))
+    }
+
+    /// Start charging this turn's CPU to the entry that owns the turn.
+    ///
+    /// Known imprecision: a turn that runs another entry's continuations
+    /// during its microtask checkpoint charges their CPU here, to the turn
+    /// owner rather than the reaction owner. Totals are still counted, and a
+    /// reaction cannot choose whose turn runs it without spending that turn's
+    /// budget — so this is budget noise under shared-promise concurrency,
+    /// never a bypass. Per-reaction timers would cost more than they save.
+    fn begin_cpu_turn(&self) {
+        if self.cpu_limit_nanos.is_none() {
+            return;
+        }
+        *self.cpu_turn.lock().unwrap() = Some(CpuTurnStart {
+            thread_nanos: thread_cpu_nanos(),
+            wall: Instant::now(),
+        });
+    }
+
+    fn remaining_cpu_budget(&self) -> Option<Duration> {
+        self.cpu_limit_nanos.map(|limit| {
+            Duration::from_nanos(limit.saturating_sub(self.cpu_used_nanos.load(Ordering::Relaxed)))
+        })
+    }
+
+    fn finish_cpu_turn(&self) -> Result<(), String> {
+        let Some(limit) = self.cpu_limit_nanos else {
+            return Ok(());
+        };
+        let Some(started) = self.cpu_turn.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let elapsed = started
+            .thread_nanos
+            .zip(thread_cpu_nanos())
+            .map(|(started, finished)| finished.saturating_sub(started))
+            .unwrap_or_else(|| started.wall.elapsed().as_nanos() as u64);
+        let used = self.cpu_used_nanos.fetch_add(elapsed, Ordering::Relaxed) + elapsed;
+        if used > limit {
+            return Err(format!(
+                "Worker exceeded CPU limit of {} ms",
+                limit / 1_000_000
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::new_ret_no_self, clippy::new_without_default)]
+    #[doc(hidden)]
+    pub fn new() -> Arc<Self> {
+        Self::with_resource_limits(None)
+    }
+
+    fn with_resource_limits(limits: Option<ResourceLimits>) -> Arc<Self> {
+        Self::with_options(limits, false)
+    }
+
+    fn with_options(limits: Option<ResourceLimits>, tail_reporting: bool) -> Arc<Self> {
+        Arc::new(Self {
+            continuation: None,
+            call_chains: Mutex::new(CallChains::default()),
+            events: Mutex::new(IoEventState::default()),
+            vfs: OnceLock::new(),
+            sockets: Mutex::new(Vec::new()),
+            rewriters: Mutex::new(Vec::new()),
+            tcp_sockets: Mutex::new(Vec::new()),
+            input_gates: Mutex::new(InputGateClaims::default()),
+            cross_entry_gates: CrossEntryGateClaims::default(),
+            body_streams: Mutex::new(HashMap::new()),
+            response_streams: Mutex::new(Vec::new()),
+            active_response_streams: AtomicUsize::new(0),
+            background_deadline_ms: AtomicU64::new(0),
+            tee_skew: OnceLock::new(),
+            ws_capture: Mutex::new(Vec::new()),
+            egress: Mutex::new(Vec::new()),
+            handed: Mutex::new(Some(Vec::new())),
+            handed_len: AtomicUsize::new(0),
+            handed_wake: tokio::sync::Notify::new(),
+            pending_events: Mutex::new(HashSet::new()),
+            subrequest_limit: limits.and_then(|limits| limits.sub_requests),
+            subrequests: AtomicUsize::new(0),
+            cpu_limit_nanos: limits
+                .and_then(|limits| limits.cpu_ms)
+                .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
+            cpu_used_nanos: AtomicU64::new(0),
+            cpu_turn: Mutex::new(None),
+            tail_reporting,
+            tail_logs: Mutex::new(TailLogCapture::default()),
+            child_cancels: OnceLock::new(),
+            adopted_child_cancels: OnceLock::new(),
+        })
+    }
+
+    fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+        let id = allocate_io_context_id();
+        let context = Arc::new(Self {
+            continuation: Some((id, Arc::downgrade(runtime_state))),
+            call_chains: Mutex::new(CallChains::default()),
+            events: Mutex::new(IoEventState::default()),
+            vfs: OnceLock::new(),
+            sockets: Mutex::new(Vec::new()),
+            rewriters: Mutex::new(Vec::new()),
+            tcp_sockets: Mutex::new(Vec::new()),
+            input_gates: Mutex::new(InputGateClaims::default()),
+            cross_entry_gates: CrossEntryGateClaims::default(),
+            body_streams: Mutex::new(HashMap::new()),
+            response_streams: Mutex::new(Vec::new()),
+            active_response_streams: AtomicUsize::new(0),
+            background_deadline_ms: AtomicU64::new(0),
+            tee_skew: OnceLock::new(),
+            ws_capture: Mutex::new(Vec::new()),
+            egress: Mutex::new(Vec::new()),
+            handed: Mutex::new(Some(Vec::new())),
+            handed_len: AtomicUsize::new(0),
+            handed_wake: tokio::sync::Notify::new(),
+            pending_events: Mutex::new(HashSet::new()),
+            subrequest_limit: runtime_state
+                .resource_limits
+                .and_then(|limits| limits.sub_requests),
+            subrequests: AtomicUsize::new(0),
+            cpu_limit_nanos: runtime_state
+                .resource_limits
+                .and_then(|limits| limits.cpu_ms)
+                .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
+            cpu_used_nanos: AtomicU64::new(0),
+            cpu_turn: Mutex::new(None),
+            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
+            // reports currently belong only to fetch jobs, whose context
+            // is constructed from the report sender in `begin`.
+            tail_reporting: false,
+            tail_logs: Mutex::new(TailLogCapture::default()),
+            child_cancels: OnceLock::new(),
+            adopted_child_cancels: OnceLock::new(),
+        });
+        runtime_state
+            .io_contexts
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&context));
+        context
+    }
+
+    /// A tracked context for a stateless event: invocation limits and tail
+    /// reporting like [`Self::with_options`], plus a continuation id so an
+    /// op a shared promise's continuation enqueues during another entry's
+    /// turn attributes to this entry and hands over instead of dying with
+    /// the turn owner.
+    fn tracked_with_options(
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+        runtime_state: &Arc<ActorRuntimeState>,
+    ) -> Arc<Self> {
+        let id = allocate_io_context_id();
+        let context = Arc::new(Self {
+            continuation: Some((id, Arc::downgrade(runtime_state))),
+            call_chains: Mutex::new(CallChains::default()),
+            events: Mutex::new(IoEventState::default()),
+            vfs: OnceLock::new(),
+            sockets: Mutex::new(Vec::new()),
+            rewriters: Mutex::new(Vec::new()),
+            tcp_sockets: Mutex::new(Vec::new()),
+            input_gates: Mutex::new(InputGateClaims::default()),
+            cross_entry_gates: CrossEntryGateClaims::default(),
+            body_streams: Mutex::new(HashMap::new()),
+            response_streams: Mutex::new(Vec::new()),
+            active_response_streams: AtomicUsize::new(0),
+            background_deadline_ms: AtomicU64::new(0),
+            tee_skew: OnceLock::new(),
+            ws_capture: Mutex::new(Vec::new()),
+            egress: Mutex::new(Vec::new()),
+            handed: Mutex::new(Some(Vec::new())),
+            handed_len: AtomicUsize::new(0),
+            handed_wake: tokio::sync::Notify::new(),
+            pending_events: Mutex::new(HashSet::new()),
+            subrequest_limit: limits.and_then(|limits| limits.sub_requests),
+            subrequests: AtomicUsize::new(0),
+            cpu_limit_nanos: limits
+                .and_then(|limits| limits.cpu_ms)
+                .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
+            cpu_used_nanos: AtomicU64::new(0),
+            cpu_turn: Mutex::new(None),
+            tail_reporting,
+            tail_logs: Mutex::new(TailLogCapture::default()),
+            child_cancels: OnceLock::new(),
+            adopted_child_cancels: OnceLock::new(),
+        });
+        runtime_state
+            .io_contexts
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&context));
+        context
+    }
+
+    /// Take an op that another event's turn enqueued for this event.
+    ///
+    /// Reports whether the mailbox accepted it. A closed mailbox refuses and
+    /// hands the op back, so the caller can adopt it into a live same-cell
+    /// ambient or drop the op's resolver: this event will never run
+    /// the continuation waiting on it.
+    fn hand_op(
+        &self,
+        id: u64,
+        future: asyncrt::OpFuture,
+        lifetime: asyncrt::OpLifetime,
+    ) -> Result<(), (asyncrt::OpFuture, asyncrt::OpLifetime)> {
+        let mut handed = self.handed.lock().unwrap();
+        let Some(queue) = handed.as_mut() else {
+            return Err((future, lifetime));
+        };
+        queue.push((id, future, lifetime));
+        // Published under the lock, so a reader that sees this count can take
+        // the lock and find the op there.
+        self.handed_len.store(queue.len(), Ordering::Release);
+        drop(handed);
+        self.handed_wake.notify_one();
+        Ok(())
+    }
+
+    /// Whether a foreign turn has left this event an op, without locking.
+    ///
+    /// A `false` answer is authoritative for the driver that asks it. Only
+    /// that driver empties the queue, so nothing it must see can appear and
+    /// vanish behind this read; a hand-off that lands immediately after it
+    /// wakes the driver through `handed_ready` instead.
+    fn has_handed_ops(&self) -> bool {
+        self.handed_len.load(Ordering::Acquire) != 0
+    }
+
+    fn accepts_handed_ops(&self) -> bool {
+        self.handed.lock().unwrap().is_some()
+    }
+
+    fn register_pending_event(&self, id: u64) {
+        self.pending_events.lock().unwrap().insert(id);
+        // The call can start during another event's microtask checkpoint,
+        // after this context's driver has already parked. Wake that driver so
+        // it can reject the call when no native operation can resume it.
+        self.handed_wake.notify_one();
+    }
+
+    fn finish_pending_event(&self, id: u64) {
+        self.pending_events.lock().unwrap().remove(&id);
+    }
+
+    fn has_pending_events(&self) -> bool {
+        !self.pending_events.lock().unwrap().is_empty()
+    }
+
+    fn take_pending_events(&self) -> Vec<u64> {
+        let mut pending = self.pending_events.lock().unwrap();
+        let mut ids = pending.drain().collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Resolve once another turn has handed this event an op or started a
+    /// pending entrypoint call.
+    ///
+    /// This can also resolve with nothing to take, and a caller must treat
+    /// an empty queue as ordinary. `notify_one` stores a permit when no
+    /// driver is parked, and the driver takes the op on its next pass
+    /// through `has_handed_ops` before it waits again, so the permit
+    /// outlives the op it announced and releases one later wait early. That
+    /// wait costs one atomic read and parks again, which is why the permit
+    /// is left alone: cancelling it needs a second piece of state, and that
+    /// state has to stay consistent with the queue.
+    pub(crate) async fn handed_ready(&self) {
+        self.handed_wake.notified().await;
+    }
+
+    /// Hand this event's driver everything a foreign turn left for it.
+    fn take_handed_ops(&self) -> Vec<HandedOp> {
+        let mut handed = self.handed.lock().unwrap();
+        self.handed_len.store(0, Ordering::Release);
+        handed.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Close the mailbox and return whatever no driver took.
+    ///
+    /// Called when the event retires. The caller drops the resolvers of the
+    /// ops that come back, and every later hand-off is refused at the source,
+    /// so no op can sit here waiting for a driver that will never run again.
+    #[must_use]
+    fn close_handed_ops(&self) -> Vec<HandedOp> {
+        let mut handed = self.handed.lock().unwrap();
+        self.handed_len.store(0, Ordering::Release);
+        handed.take().unwrap_or_default()
+    }
+
+    /// Close the mailbox if it is still empty, else take its work — under
+    /// one hold of the mailbox lock. A handoff landing between a separate
+    /// take and close would otherwise panic the debug assertion (or drop
+    /// an accepted future without settling its promise in release).
+    fn close_handed_ops_or_take(&self) -> HandedExit {
+        let mut handed = self.handed.lock().unwrap();
+        match handed.as_mut() {
+            None => {
+                self.handed_len.store(0, Ordering::Release);
+                HandedExit::Closed
+            }
+            Some(queue) if queue.is_empty() => {
+                *handed = None;
+                self.handed_len.store(0, Ordering::Release);
+                HandedExit::Closed
+            }
+            Some(queue) => {
+                let took = std::mem::take(queue);
+                self.handed_len.store(0, Ordering::Release);
+                HandedExit::Took(took)
+            }
+        }
+    }
+
+    fn begin_event(&self) {
+        self.events
+            .lock()
+            .unwrap()
+            .frames
+            .push(IoEventFrame::default());
+    }
+
+    fn release_input_gate(&self, cell: &str, event: cello_logic::gate::EventId) -> bool {
+        let mut claims = self.input_gates.lock().unwrap();
+        if !claims.held.get(&event).is_some_and(|owned| owned == cell) {
+            return false;
+        }
+        claims.held.remove(&event);
+        true
+    }
+
+    fn retire_input_gates(&self) -> Vec<(String, cello_logic::gate::EventId)> {
+        let mut claims = self.input_gates.lock().unwrap();
+        claims.retired = true;
+        claims.retirement.send_replace(true);
+        let mut held = claims
+            .held
+            .drain()
+            .map(|(event, cell)| (cell, event))
+            .collect::<Vec<_>>();
+        held.sort_unstable();
+        held
+    }
+
+    /// Pop the innermost frame and hand back what it collected. `None` when
+    /// there is no frame, which is a script calling `waitUntil` outside any
+    /// event; the harness turns that into workerd's global-scope error.
+    fn end_event(&self) -> Option<Vec<v8::Global<v8::Promise>>> {
+        let mut events = self.events.lock().unwrap();
+        let mut frame = events.frames.pop()?;
+        if events.arm_gates_sealed {
+            drop(frame.arm_gates);
+        } else if let Some(parent) = events.frames.last_mut() {
+            parent.arm_gates.append(&mut frame.arm_gates);
+        } else {
+            events.ended_arm_gates.append(&mut frame.arm_gates);
+        }
+        if events.frames.is_empty() && !frame.wait_until.is_empty() {
+            events.wait_until_active = true;
+        }
+        Some(frame.wait_until)
+    }
+
+    fn register_wait_until(&self, promise: v8::Global<v8::Promise>) {
+        let mut events = self.events.lock().unwrap();
+        if let Some(frame) = events.frames.last_mut() {
+            frame.wait_until.push(promise);
+        } else if events.wait_until_active {
+            events.late_wait_until.push(promise);
+        }
+    }
+
+    /// Whether imported `waitUntil()` has request-associated work to extend.
+    fn accepts_wait_until(&self) -> bool {
+        let events = self.events.lock().unwrap();
+        !events.frames.is_empty() || events.wait_until_active
+    }
+
+    /// Record a response body pump as this event's own lifetime (upstream
+    /// #275).
+    ///
+    /// A streamed body is response work, not `waitUntil` work: it must keep
+    /// streaming for as long as the client stays connected and the body
+    /// produces, which is longer than the post-response budget by design. The
+    /// entry holds these promises separately from its `waitUntil` aggregate,
+    /// so `expire_background` can end leftover timers and `waitUntil` work
+    /// without sealing the pump.
+    fn hold_response_stream(&self, promise: v8::Global<v8::Promise>) {
+        self.response_streams.lock().unwrap().push(promise);
+    }
+
+    /// Take the response body pumps registered since the last take, so the
+    /// owning entry can hold them and retire each one as it settles.
+    fn take_response_streams(&self) -> Vec<v8::Global<v8::Promise>> {
+        std::mem::take(&mut *self.response_streams.lock().unwrap())
+    }
+
+    /// Record how many response body pumps the owning entry holds.
+    fn set_active_response_streams(&self, streams: usize) {
+        self.active_response_streams
+            .store(streams, Ordering::Release);
+    }
+
+    /// Whether this event still streams a response body.
+    ///
+    /// A body the client is reading is response work, not background work:
+    /// its reads stay client-bound even when the event has also entered its
+    /// post-response `waitUntil` phase (#139).
+    fn response_work_active(&self) -> bool {
+        self.active_response_streams.load(Ordering::Acquire) != 0
+            || !self.response_streams.lock().unwrap().is_empty()
+    }
+
+    /// Publish the absolute end of this event's post-response background
+    /// phase. The first value wins, so a later observation cannot slide the
+    /// deadline forward.
+    fn set_background_deadline_ms(&self, deadline_ms: u64) {
+        let _ = self.background_deadline_ms.compare_exchange(
+            0,
+            deadline_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn background_deadline_ms(&self) -> Option<u64> {
+        match self.background_deadline_ms.load(Ordering::Acquire) {
+            0 => None,
+            deadline_ms => Some(deadline_ms),
+        }
+    }
+
+    /// The background deadline a fetch body read issued now must carry.
+    ///
+    /// `None` before the handler answers and while the event still streams a
+    /// response body: those reads are handler or response work, and the
+    /// background budget must not reach them.
+    fn fetch_body_read_deadline_ms(&self) -> Option<u64> {
+        if self.response_work_active() {
+            None
+        } else {
+            self.background_deadline_ms()
+        }
+    }
+
+    /// Take registrations made while the current background aggregate ran.
+    /// An empty batch seals the registration window together with the
+    /// driver's decision to retire that aggregate.
+    fn has_late_wait_until(&self) -> bool {
+        !self.events.lock().unwrap().late_wait_until.is_empty()
+    }
+
+    fn take_late_wait_until(&self) -> Vec<v8::Global<v8::Promise>> {
+        let mut events = self.events.lock().unwrap();
+        let late = std::mem::take(&mut events.late_wait_until);
+        if late.is_empty() {
+            events.wait_until_active = false;
+        }
+        late
+    }
+
+    fn seal_wait_until(&self) {
+        let mut events = self.events.lock().unwrap();
+        events.wait_until_active = false;
+        events.late_wait_until.clear();
+    }
+
+    /// Reopen the late `waitUntil` list. Used once, when a disconnect
+    /// harvests the event frame while the handler still runs: work after
+    /// the disconnect can then still register background work. Sealing
+    /// (retire, expiry, shutdown) still closes it.
+    pub(crate) fn set_wait_until_active(&self) {
+        self.events.lock().unwrap().wait_until_active = true;
+    }
+
+    fn register_arm_gate(&self, gate: ArmGateRx) -> Result<(), ArmGateRx> {
+        let mut events = self.events.lock().unwrap();
+        if events.arm_gates_sealed {
+            return Err(gate);
+        }
+        if let Some(frame) = events.frames.last_mut() {
+            frame.arm_gates.push(gate);
+        } else {
+            // `op_event_end` pops the final frame before `Promise.allSettled`
+            // can invoke a user-defined `then`. A gate created during that
+            // call still belongs to this event until `take_arm_gates` seals
+            // the response boundary.
+            events.ended_arm_gates.push(gate);
+        }
+        Ok(())
+    }
+
+    /// Take every response gate that this event owns.
+    ///
+    /// The normal path takes gates moved out by `end_event`. Active frames
+    /// cover failures that cannot run JavaScript again, such as a timeout or
+    /// an isolate termination.
+    fn take_arm_gates(&self) -> Vec<ArmGateRx> {
+        let mut events = self.events.lock().unwrap();
+        if events.arm_gates_sealed {
+            return Vec::new();
+        }
+        events.arm_gates_sealed = true;
+        let mut gates = std::mem::take(&mut events.ended_arm_gates);
+        for frame in &mut events.frames {
+            gates.append(&mut frame.arm_gates);
+        }
+        gates
+    }
+
+    fn depth(&self) -> usize {
+        self.events.lock().unwrap().frames.len()
+    }
+
+    /// Close every isolate-polled socket this request opened.
+    ///
+    /// Draining makes the operation idempotent. The drive loop calls it when
+    /// the request retires, and `drop` covers every earlier failure path.
+    fn close_sockets(&self) {
+        let opened = self.sockets.lock().unwrap().drain(..).collect();
+        let deferred = ws_close_request_sockets(self, opened);
+        if !deferred.is_empty() {
+            self.sockets.lock().unwrap().extend(deferred);
+        }
+        let rewriters: Vec<u64> = self.rewriters.lock().unwrap().drain(..).collect();
+        for id in rewriters {
+            html_rewriter::free(id);
+        }
+        let tcp: Vec<u64> = self.tcp_sockets.lock().unwrap().drain(..).collect();
+        for id in tcp {
+            tcp::free(id);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn own_body_stream(&self, stream_id: u64) {
+        let Some(claim) = claim_http_stream(stream_id) else {
+            return;
+        };
+        let replaced = self.body_streams.lock().unwrap().insert(stream_id, claim);
+        // Releasing a claim can drop an arbitrary source. Keep that work out
+        // of the request-ownership lock.
+        drop(replaced);
+    }
+
+    /// The tee skew budget shared by every tee branch this request creates.
+    /// Lazily created on the first tee; every tee of this request draws on
+    /// the same 32 MiB, so the request's tees can never amplify node memory
+    /// past the cap in total.
+    pub(crate) fn tee_skew_budget(&self) -> Arc<TeeSkewBudget> {
+        self.tee_skew
+            .get_or_init(|| Arc::new(TeeSkewBudget::new()))
+            .clone()
+    }
+
+    fn transfer_body_stream(&self, stream_id: u64) -> Option<RequestBodyGuard> {
+        let claim = self.body_streams.lock().unwrap().remove(&stream_id)?;
+        // Move the exact service claim into the guard. A later asynchronous
+        // drop cannot resolve through another ambient Domain.
+        Some(RequestBodyGuard::transferred(claim))
+    }
+
+    /// Replace one request-owned source with the two sources created by a
+    /// native tee. Response streams are not request-owned, so they keep the
+    /// registry's ordinary unowned lifecycle.
+    fn replace_body_stream(
+        &self,
+        stream_id: u64,
+        service: &Arc<HttpStreamService>,
+        branches: (u64, u64),
+    ) {
+        let original = self.body_streams.lock().unwrap().remove(&stream_id);
+        let Some(original) = original else {
+            return;
+        };
+        debug_assert!(Arc::ptr_eq(&original.service, service));
+        let mut branch_claims = Vec::new();
+        for branch in [branches.0, branches.1] {
+            if let Some(claim) = service.claim(branch) {
+                branch_claims.push((branch, claim));
+            }
+        }
+        let replaced = {
+            let mut owned = self.body_streams.lock().unwrap();
+            branch_claims
+                .into_iter()
+                .filter_map(|(branch, claim)| owned.insert(branch, claim))
+                .collect::<Vec<_>>()
+        };
+        // The original entry was consumed by tee, so releasing this claim is
+        // a no-op. Replaced claims still release through their bound service.
+        drop(original);
+        drop(replaced);
+    }
+}
+
+/// A Worker socket lives and dies with its request, exactly as it does on
+/// Cloudflare. Closing it here rather than at each of the drive loops' exits
+/// is the difference between a rule every exit path has to remember and one
+/// it cannot get wrong: a request that times out, that is abandoned as stuck,
+/// or whose client disconnects drops its context on a path of its own.
+impl Drop for IoContext {
+    fn drop(&mut self) {
+        let already_panicking = std::thread::panicking();
+        // The drive loop also abandons these while it still owns the isolate,
+        // because that path resets the JavaScript actor state. Drop is the
+        // final host-side invariant for an earlier exit: no request context
+        // can leave a process-wide input gate active after it is gone.
+        let _ = abandon_context_input_gates(self);
+        self.close_sockets();
+        let mut claims = self
+            .body_streams
+            .get_mut()
+            .unwrap()
+            .drain()
+            .collect::<Vec<_>>();
+        // A claim can drop an arbitrary source. Fix the first-panic order even
+        // when the request map uses a different randomized hash seed.
+        claims.sort_unstable_by_key(|(stream_id, _)| *stream_id);
+        let mut first_panic = None;
+        for (_, claim) in claims {
+            retain_first_http_cleanup_panic(
+                &mut first_panic,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(claim))),
+            );
+        }
+        // The token stops resolving here, so leave the cell scope behind
+        // for a continuation the next event of this cell may still wake.
+        // Only a context that ran a cell event records one; a stateless
+        // event has no scope to adopt into. The frame is read before
+        // anything is recorded so the two locks are never nested: adoption
+        // takes them in the opposite order but nests neither.
+        let retired_scope = self
+            .egress
+            .lock()
+            .unwrap()
+            .last()
+            .map(|frame| frame.storage.clone());
+        if let Some((id, runtime_state)) = &self.continuation {
+            // Record before removing: a checkpoint racing this drop must see
+            // the tombstone as soon as the token stops resolving. Brief
+            // overlap with a still-resolving token is safe — event_context
+            // prefers the live context and only adopts on a miss.
+            if let Some(scope) = retired_scope {
+                record_retired_cell_scope(*id, scope);
+            }
+            if let Some(runtime_state) = runtime_state.upgrade() {
+                runtime_state.io_contexts.lock().unwrap().remove(id);
+            }
+        }
+        if let Some(payload) = first_panic {
+            if already_panicking {
+                std::mem::forget(payload);
+            } else {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+/// What `OwnedIsolate::into_shared` demands of us: every slot value on a
+/// shared isolate is reachable, and droppable, from whichever thread holds
+/// the lock. The type system cannot check it at the call site, so it is
+/// checked here instead.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<HeapLimitState>();
+    assert_send_sync::<ActorRuntimeState>();
+    assert_send_sync::<ModuleRegistry>();
+    assert_send_sync::<LoaderOwner>();
+};
+
+/// A request must be able to carry its own context across a suspension. A
+/// compile-time check, because losing it would surface as an unrelated
+/// `Send` error wherever the request task is spawned.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Arc<IoContext>>();
+};
+
+thread_local! {
+    // The request whose turn is running on this thread, or none between
+    // turns. Never set by JS. A macro body takes ordinary comments, not
+    // doc comments.
+    static CURRENT: RefCell<Option<Arc<IoContext>>> =
+        const { RefCell::new(None) };
+}
+
+/// Install `context` for the duration of a turn, restoring whatever was
+/// current when the guard drops.
+///
+/// Restoring rather than clearing is what makes nested host dispatch safe: a
+/// service binding runs a second handler inside the first one's turn, and the
+/// outer request must still be current when it returns.
+pub struct CurrentGuard(Option<Arc<IoContext>>);
+
+impl CurrentGuard {
+    pub fn enter(context: Arc<IoContext>) -> Self {
+        CurrentGuard(CURRENT.with(|current| current.borrow_mut().replace(context)))
+    }
+}
+
+impl Drop for CurrentGuard {
+    fn drop(&mut self) {
+        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+    }
+}
+
+/// The context this turn belongs to.
+///
+/// A thread that has not had one installed gets a default: every path that
+/// runs JS without an explicit request context — a cell isolate, which the
+/// DO contract already serializes, an RPC entry, a DO constructor — keeps
+/// exactly the semantics it had when the stack lived in JS, one per isolate.
+/// Isolation is a property of *installing* a context, so it arrives with the
+/// paths that need it rather than being retrofitted to every caller at once.
+fn current_context() -> Arc<IoContext> {
+    CURRENT.with(|current| {
+        let mut current = current.borrow_mut();
+        current.get_or_insert_with(IoContext::new).clone()
+    })
+}
+
+/// The request whose turn runs on this thread, without creating one.
+///
+/// The creating read above is for code that must have a context; adoption
+/// only needs the one a guard installed, and a missing guard means there is
+/// no ambient turn to adopt into.
+fn turn_context() -> Option<Arc<IoContext>> {
+    CURRENT.with(|current| current.borrow().clone())
+}
+
+// The entry whose turn is running, set for the whole turn tail.
+//
+// `finish_turn` runs foreign reactions in its checkpoints with no
+// `CurrentGuard` held (the begin/deliver guards cover only their own
+// segments), so the adoption check cannot read the ambient turn owner from
+// `CURRENT` there. This guard names the entry for exactly that span and
+// nothing else reads it, so no existing `CURRENT` consumer changes meaning.
+// A macro body takes ordinary comments, not doc comments.
+thread_local! {
+    static TURN_OWNER: RefCell<Option<Arc<IoContext>>> =
+        const { RefCell::new(None) };
+}
+
+/// Install the turn owner for the duration of `finish_turn`, restoring
+/// whatever was installed when the guard drops. Turns never nest, so while
+/// this guard is held it always names the running entry.
+struct TurnOwnerGuard(Option<Arc<IoContext>>);
+
+impl TurnOwnerGuard {
+    fn enter(context: Arc<IoContext>) -> Self {
+        TurnOwnerGuard(TURN_OWNER.with(|owner| owner.borrow_mut().replace(context)))
+    }
+}
+
+impl Drop for TurnOwnerGuard {
+    fn drop(&mut self) {
+        TURN_OWNER.with(|owner| *owner.borrow_mut() = self.0.take());
+    }
+}
+
+/// The entry whose turn tail is running on this thread, if any.
+fn turn_owner() -> Option<Arc<IoContext>> {
+    TURN_OWNER.with(|owner| owner.borrow().clone())
+}
+
+fn op_event_begin(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.begin_event();
+    }
+}
+
+/// Pop the innermost event and return the aggregate of its `waitUntil`
+/// promises, or null when it collected none. The aggregate is built here
+/// rather than in JS because the promises live here: the host holds them for
+/// the request, and the request is what the frame belongs to.
+fn op_event_end<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    // The frame belongs to the entry whose code is running, exactly as its
+    // `waitUntil` does: ending a frame on the turn owner would pop a foreign
+    // request's frame when this continuation runs in its checkpoint, and the
+    // foreign request's `waitUntil` aggregate would drain into this one.
+    let Some(context) = reaction_or_current_context(scope) else {
+        rv.set_null();
+        return;
+    };
+    let Some(frame) = context.end_event() else {
+        rv.set_null();
+        return;
+    };
+    match wait_until_aggregate(scope, &frame) {
+        Some(aggregate) => rv.set(aggregate.into()),
+        None => rv.set_null(),
+    }
+}
+
+/// Resolve the request whose code is running, even when its reaction executes
+/// during another request's microtask checkpoint. A missing captured context
+/// is retired, so it must not fall back to the request driving this turn.
+fn reaction_or_current_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    match reaction_continuation_id(scope) {
+        Some(id) => actor_runtime_state(scope).io_context(id),
+        None => Some(current_context()),
+    }
+}
+/// Move a request-owned body stream into its transfer guard. Resolve like
+/// the subrequest ops: a live caller keeps its own context (a continuation
+/// resumed in a foreign checkpoint still forwards its own stream), while a
+/// caller whose event retired adopts the live event of its own cell, so
+/// creation, ownership and transfer share one context. A foreign cell
+/// refuses to adopt, preserving the rejection.
+fn transfer_own_body_stream(scope: &mut v8::PinScope, stream_id: u64) -> Option<RequestBodyGuard> {
+    event_context(scope).and_then(|context| context.transfer_body_stream(stream_id))
+}
+
+fn op_pending_event_begin(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(id) = args.get(0).integer_value(scope) else {
+        return;
+    };
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.register_pending_event(id as u64);
+    }
+}
+
+fn op_pending_event_end(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(id) = args.get(0).integer_value(scope) else {
+        return;
+    };
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.finish_pending_event(id as u64);
+    }
+}
+
+/// Create one directory in the current request's virtual `/tmp` tree.
+/// A created path starts with `/`, an error is a Node code, and an empty string
+/// means that no path must be returned. The disjoint representation keeps the
+/// result and its meaning together without allocating a JS object for each
+/// directory segment.
+fn op_vfs_mkdir(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let path = args.get(0).to_rust_string_lossy(scope);
+    let recursive = args.get(1).boolean_value(scope);
+    // The tree belongs to the entry whose code is running: a continuation
+    // resumed in a foreign checkpoint must see its own request's `/tmp`,
+    // never the turn owner's. A retired entry's tree is gone, so creating
+    // a directory in it fails the way a missing parent does.
+    let Some(context) = reaction_or_current_context(scope) else {
+        let code = v8::String::new(scope, "ENOENT").unwrap();
+        rv.set(code.into());
+        return;
+    };
+    let result = context
+        .vfs
+        .get_or_init(|| Mutex::new(RequestVfs::default()))
+        .lock()
+        .unwrap()
+        .mkdir(&path, recursive, tmp_max_bytes());
+    let result = match result {
+        VfsMkdirResult::Created(Some(path)) => path,
+        VfsMkdirResult::Created(None) => String::new(),
+        VfsMkdirResult::Error(code) => code.to_string(),
+    };
+    rv.set(v8::String::new(scope, &result).unwrap().into());
+}
+
+/// Return `[kind, size]`, where kind is 0 for a missing path, 1 for a
+/// read-only directory, 2 for a writable directory, 3 for a read-only
+/// (bundle) file, and 4 for a writable (request `/tmp`) file. Only a
+/// file has a size; a directory reports 0, matching workerd.
+///
+/// The pair travels together because a caller that knows a path is a file
+/// always needs its size to build `Stats`, and a second lookup could observe a
+/// different tree.
+fn op_vfs_stat(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let path = args.get(0).to_rust_string_lossy(scope);
+    // As for `mkdir`: the request tree is the running entry's own. A retired
+    // entry simply claims nothing, so the lookup falls through to the bundle
+    // below, which is isolate-scoped and outlives every request.
+    let vfs = reaction_or_current_context(scope).and_then(|context| {
+        context
+            .vfs
+            .get_or_init(|| Mutex::new(RequestVfs::default()))
+            .lock()
+            .unwrap()
+            .stat(&path)
+    });
+    let (kind, size) = match vfs {
+        Some(pair) => pair,
+        // Only a path the writable tree does not claim can be a bundle path,
+        // so the request tree stays authoritative for `/tmp`.
+        None => match bundle_node(scope, &path) {
+            Some(BundleStat::Directory) => (1, 0),
+            Some(BundleStat::File(size)) => (3, size),
+            None => (0, 0),
+        },
+    };
+    let pair = v8::Array::new(scope, 2);
+    let kind = v8::Integer::new(scope, i32::from(kind)).into();
+    let size = v8::Number::new(scope, size as f64).into();
+    pair.set_index(scope, 0, kind);
+    pair.set_index(scope, 1, size);
+    rv.set(pair.into());
+}
+
+/// What a bundle path is, without copying the bytes a stat does not need.
+enum BundleStat {
+    Directory,
+    File(usize),
+}
+
+/// Materializes `/bundle` on the first call that reaches it.
+fn bundle_node(scope: &mut v8::PinScope, path: &str) -> Option<BundleStat> {
+    let bundle = scope.get_slot::<Arc<BundleFs>>().cloned()?;
+    match bundle.tree().nodes.get(path)? {
+        BundleNode::Directory => Some(BundleStat::Directory),
+        BundleNode::File(bytes) => Some(BundleStat::File(bytes.len())),
+    }
+}
+
+/// Read a whole request-`/tmp` file, then a bundle file. Returns an
+/// `ArrayBuffer` of the file's bytes, or `null` when the path is neither, so
+/// the caller raises the `ENOENT` that names the syscall it was performing.
+/// A file the request wrote shadows the bundle, as the stat above does.
+fn op_vfs_read_file(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let path = args.get(0).to_rust_string_lossy(scope);
+    // As for `mkdir`: a continuation resumed in a foreign checkpoint reads
+    // its own request's `/tmp`, never the turn owner's.
+    if let Some(context) = reaction_or_current_context(scope) {
+        let bytes = context
+            .vfs
+            .get_or_init(|| Mutex::new(RequestVfs::default()))
+            .lock()
+            .unwrap()
+            .read_file(&path);
+        if let Some(bytes) = bytes {
+            let store = match host_backing_store(scope, bytes) {
+                Ok(store) => store,
+                // A read whose bytes do not fit throws and answers nothing:
+                // returning `null` would be indistinguishable from ENOENT,
+                // and an empty buffer would hand the guest wrong bytes.
+                Err(refusal) => return throw_host_store_refusal(scope, &refusal),
+            };
+            let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+            rv.set(buffer.into());
+            return;
+        }
+    }
+    let Some(bundle) = scope.get_slot::<Arc<BundleFs>>().cloned() else {
+        return;
+    };
+    let tree = bundle.tree();
+    let Some(BundleNode::File(bytes)) = tree.nodes.get(&path) else {
+        return;
+    };
+    // One copy into the V8 heap. The projected `Bytes` stays shared, so a
+    // second read of the same module does not re-copy the config's source.
+    let store = match host_backing_store(scope, bytes.to_vec()) {
+        Ok(store) => store,
+        Err(refusal) => return throw_host_store_refusal(scope, &refusal),
+    };
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    rv.set(buffer.into());
+}
+
+/// Store bytes at a request-`/tmp` path, or append them when the third
+/// argument is true. Answers `""` on success and a Node error code
+/// otherwise — the same disjoint representation `op_vfs_mkdir` uses, so no
+/// JS object is allocated per written file. A write that would push the
+/// request past `CELLO_TMP_MAX_BYTES` answers `ENOSPC`.
+fn op_vfs_write_file(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let path = args.get(0).to_rust_string_lossy(scope);
+    let append = args.get(2).boolean_value(scope);
+    // Refuse an oversize write before copying: `view_bytes` allocates the
+    // whole host `Vec` up front, transiently pinning exactly the memory the
+    // cap is meant to prevent. The check shares `write_file`'s accounting
+    // (and fires only for writes that would fail with `ENOSPC`), and a sync
+    // op cannot interleave between the two locked sections.
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(1)) {
+        let len = view.byte_length();
+        if let Some(context) = reaction_or_current_context(scope) {
+            let capped = context
+                .vfs
+                .get_or_init(|| Mutex::new(RequestVfs::default()))
+                .lock()
+                .unwrap()
+                .would_exceed(&path, len, append, tmp_max_bytes());
+            if capped {
+                let code = v8::String::new(scope, "ENOSPC").unwrap();
+                rv.set(code.into());
+                return;
+            }
+        }
+    }
+    let bytes = match view_bytes(args.get(1)) {
+        Some(bytes) => bytes,
+        None => {
+            let code = v8::String::new(scope, "EINVAL").unwrap();
+            rv.set(code.into());
+            return;
+        }
+    };
+    // As for `mkdir`: the tree belongs to the entry whose code is running.
+    let Some(context) = reaction_or_current_context(scope) else {
+        let code = v8::String::new(scope, "ENOENT").unwrap();
+        rv.set(code.into());
+        return;
+    };
+    let result = context
+        .vfs
+        .get_or_init(|| Mutex::new(RequestVfs::default()))
+        .lock()
+        .unwrap()
+        .write_file(&path, bytes, append, tmp_max_bytes());
+    let result = match result {
+        Ok(()) => String::new(),
+        Err(code) => code.to_string(),
+    };
+    rv.set(v8::String::new(scope, &result).unwrap().into());
+}
+
+fn op_wait_until<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let value = args.get(0);
+    let promise = match value.try_cast::<v8::Promise>() {
+        Ok(promise) => promise,
+        Err(_) => match resolved_promise(scope, value) {
+            Ok(promise) => promise,
+            Err(_) => return,
+        },
+    };
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.register_wait_until(v8::Global::new(scope, promise));
+    }
+}
+
+fn op_wait_until_active(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let active =
+        reaction_or_current_context(scope).is_some_and(|context| context.accepts_wait_until());
+    rv.set(v8::Boolean::new(scope, active).into());
+}
+
+/// How many event frames are open on the running entry's request.
+fn op_event_depth(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let depth = reaction_or_current_context(scope).map_or(0, |context| context.depth());
+    rv.set(v8::Integer::new(scope, depth as i32).into());
+}
+
+/// `Promise.allSettled(values)`, from the context's own realm.
+fn all_settled<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    values: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "Promise").unwrap();
+    let promise_ctor: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
+    let key = v8::String::new(scope, "allSettled").unwrap();
+    let all_settled: v8::Local<v8::Function> =
+        promise_ctor.get(scope, key.into())?.try_into().ok()?;
+    all_settled.call(scope, promise_ctor.into(), &[values])
+}
+
+fn op_als_get(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(cped_frame(scope));
+}
+
+fn op_als_set(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let trace = cped_trace(scope);
+    let io_context = cped_io_context(scope);
+    set_cped(scope, args.get(0), trace, io_context);
+}
+
+// node:util prelude calls these; registration is the sole per-isolate cost.
+
+/// Type-check bitmask. Bit order must match `T` in src/js/node_util.js.
+fn op_util_type_flags(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let v = args.get(0);
+    let checks: [bool; 27] = [
+        v.is_external(),
+        v.is_date(),
+        v.is_arguments_object(),
+        v.is_big_int_object(),
+        v.is_boolean_object(),
+        v.is_number_object(),
+        v.is_string_object(),
+        v.is_symbol_object(),
+        v.is_native_error(),
+        v.is_reg_exp(),
+        v.is_async_function(),
+        v.is_generator_function(),
+        v.is_generator_object(),
+        v.is_promise(),
+        v.is_map(),
+        v.is_set(),
+        v.is_map_iterator(),
+        v.is_set_iterator(),
+        v.is_weak_map(),
+        v.is_weak_set(),
+        v.is_array_buffer(),
+        v.is_data_view(),
+        v.is_shared_array_buffer(),
+        v.is_proxy(),
+        v.is_module_namespace_object(),
+        v.is_typed_array(),
+        v.is_array_buffer_view(),
+    ];
+    let mut flags: u32 = 0;
+    for (i, hit) in checks.iter().enumerate() {
+        if *hit {
+            flags |= 1 << i;
+        }
+    }
+    rv.set_uint32(flags);
+}
+
+fn op_util_constructor_name(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return; // undefined
+    };
+    rv.set(obj.get_constructor_name().into());
+}
+
+/// `[target, handler]` for a proxy, undefined otherwise.
+fn op_util_proxy_details(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(proxy) = v8::Local::<v8::Proxy>::try_from(args.get(0)) else {
+        return;
+    };
+    let target = proxy.get_target(scope);
+    let handler = proxy.get_handler(scope);
+    rv.set(v8::Array::new_with_elements(scope, &[target, handler]).into());
+}
+
+/// `[state]` for a pending promise, `[state, result]` otherwise,
+/// undefined for a non-promise. States: 0 pending, 1 fulfilled, 2 rejected.
+fn op_util_promise_details(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(args.get(0)) else {
+        return;
+    };
+    let state = match promise.state() {
+        v8::PromiseState::Pending => 0,
+        v8::PromiseState::Fulfilled => 1,
+        v8::PromiseState::Rejected => 2,
+    };
+    let pending = state == 0;
+    let state: v8::Local<v8::Value> = v8::Integer::new(scope, state).into();
+    let elements = if pending {
+        vec![state]
+    } else {
+        vec![state, promise.result(scope)]
+    };
+    rv.set(v8::Array::new_with_elements(scope, &elements).into());
+}
+
+/// `[entries, isKeyValue]` for collections and their iterators (V8's
+/// PreviewEntries), undefined when V8 has no preview.
+fn op_util_preview_entries(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let (entries, is_key_value) = obj.preview_entries(scope);
+    let Some(entries) = entries else { return };
+    let flag: v8::Local<v8::Value> = v8::Boolean::new(scope, is_key_value).into();
+    rv.set(v8::Array::new_with_elements(scope, &[entries.into(), flag]).into());
+}
+
+fn op_alarm_set(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &s) {
+        throw_storage_error(scope, "setAlarm", error);
+        return;
+    }
+    let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
+    let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
+        && s.split_once(':')
+            .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS))
+    .then(crate::asyncrt::mono_us);
+    let result = storage::set_alarm(&s, at);
+    if let Some(timing_started) = timing_started {
+        tracing::debug!(
+            target: "queue_timing",
+            event = "queue_alarm_write_timing",
+            total_us = crate::asyncrt::mono_us().saturating_sub(timing_started),
+            ok = result.is_ok(),
+            "Queue alarm write completed"
+        );
+    }
+    match result {
+        Err(error) => throw_storage_error(scope, "setAlarm", error),
+        // Committed immediately: register the wake-entry PUT against the
+        // current event's output gate. Inside an explicit transaction (`Ok(None)`)
+        // the gate registers at that transaction's commit instead.
+        Ok(Some(committed)) if committed >= 0 => {
+            spawn_arm_gate(&s, committed, current_reaction_io_context(scope))
+        }
+        Ok(_) => {}
+    }
+}
+
+/// Queue producer groups resolve promises from several cell events after one
+/// event rearms the broker. The ordinary event-local arm gate cannot migrate
+/// to those other events, so this internal variant awaits the wake-entry PUT
+/// before the shared promise resolves. The later output gate still proves the
+/// SQLite/LTX write; together they preserve the same acknowledgement boundary
+/// as an ungrouped `setAlarm` call.
+fn op_queue_alarm_set_wait(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &cell) {
+        throw_storage_error(scope, "Queue setAlarm", error);
+        return;
+    }
+    let at_ms = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
+    let committed = match storage::set_alarm(&cell, at_ms) {
+        Ok(committed) => committed,
+        Err(error) => {
+            throw_storage_error(scope, "Queue setAlarm", error);
+            return;
+        }
+    };
+    let Some(committed) = committed.filter(|committed| *committed >= 0) else {
+        return;
+    };
+    let Some(gate) = launch_arm_gate(&cell, observe_alarm(&cell, Some(committed))) else {
+        return;
+    };
+    let id = asyncrt::enqueue(async move {
+        match gate.await {
+            Ok(Ok(())) => Ok(String::new()),
+            Ok(Err(error)) => Err(format!("Queue wake-entry gate: {error}")),
+            Err(_) => Err("Queue wake-entry gate task dropped".to_string()),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+fn op_alarm_get(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &s) {
+        throw_storage_error(scope, "getAlarm", error);
+        return;
+    }
+    match storage::get_alarm(&s) {
+        Some(at) => rv.set(v8::Number::new(scope, at as f64).into()),
+        None => rv.set(v8::null(scope).into()),
+    }
+}
+fn op_alarm_delete(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let s = args.get(0).to_rust_string_lossy(scope);
+    if let Err(error) = binding_policy::require_executing_cell(scope, &s) {
+        throw_storage_error(scope, "deleteAlarm", error);
+        return;
+    }
+    if let Err(error) = storage::delete_alarm(&s) {
+        throw_storage_error(scope, "deleteAlarm", error);
+    }
+}
+
+/// The reserved cron cell's whole schedule decision, in one call so the policy
+/// has one home in `cello_logic::cron` rather than a JavaScript copy that can
+/// drift from it.
+///
+/// `firedMs` is the occurrence being handled, or negative when the cell is
+/// only arming. Returns `{ matching, armAt, armIsRetry }`: which expressions
+/// the occurrence belongs to, by index into the list passed in, when to arm
+/// next — `null` when the schedule is exhausted and the cell should retire —
+/// and whether that deadline is the failure backoff rather than the next
+/// occurrence.
+fn op_cron_plan(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(0)) else {
+        return;
+    };
+    let mut crons = Vec::with_capacity(list.length() as usize);
+    // Where each parsed expression sits in the list the caller passed. A
+    // malformed expression is already refused by `cello deploy`, but the
+    // control plane checks only the field count, so one can still arrive here.
+    // Skipping it keeps one bad entry from silencing a script's other crons,
+    // and this map is what keeps the skip from renumbering them: the caller
+    // reports `controller.cron` by index, so a shifted index names the wrong
+    // expression for every entry after the bad one.
+    let mut positions = Vec::with_capacity(list.length() as usize);
+    for index in 0..list.length() {
+        let Some(value) = list.get_index(scope, index) else {
+            continue;
+        };
+        if let Ok(cron) = cello_logic::cron::parse(&value.to_rust_string_lossy(scope)) {
+            crons.push(cron);
+            positions.push(index as usize);
+        }
+    }
+    let fired_ms = args.get(1).number_value(scope).unwrap_or(-1.0) as i64;
+    let now_ms = args.get(2).number_value(scope).unwrap_or(0.0) as i64;
+    let retry = args.get(3).number_value(scope).unwrap_or(0.0) as i64;
+    let failed = args.get(4).boolean_value(scope);
+
+    let cello_logic::cron::Plan {
+        matching,
+        arm_at,
+        arm_is_retry,
+    } = cello_logic::cron::plan(
+        &crons,
+        (fired_ms >= 0).then_some(fired_ms),
+        now_ms,
+        retry,
+        failed,
+    );
+
+    let indices = v8::Array::new(scope, matching.len() as i32);
+    for (slot, index) in matching.iter().enumerate() {
+        let value = v8::Number::new(scope, positions[*index] as f64);
+        indices.set_index(scope, slot as u32, value.into());
+    }
+    let result = v8::Object::new(scope);
+    let key = v8::String::new(scope, "matching").unwrap();
+    result.set(scope, key.into(), indices.into());
+    let key = v8::String::new(scope, "armAt").unwrap();
+    let value: v8::Local<v8::Value> = match arm_at {
+        Some(at) => v8::Number::new(scope, at as f64).into(),
+        None => v8::null(scope).into(),
+    };
+    result.set(scope, key.into(), value);
+    let key = v8::String::new(scope, "armIsRetry").unwrap();
+    let value = v8::Boolean::new(scope, arm_is_retry);
+    result.set(scope, key.into(), value.into());
+    rv.set(result.into());
+}
+
+fn op_btoa(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    use base64::Engine;
+    // The public `btoa()` wrapper always supplies a string. The KV operator
+    // protocol supplies a typed view directly, which avoids constructing a
+    // second 25 MiB binary string only to encode it here.
+    let bytes = view_bytes(args.get(0)).unwrap_or_else(|| {
+        args.get(0)
+            .to_rust_string_lossy(scope)
+            .chars()
+            .map(|c| c as u8)
+            .collect()
+    });
+    let s = base64::engine::general_purpose::STANDARD.encode(bytes);
+    rv.set(v8::String::new(scope, &s).unwrap().into());
+}
+
+// ---- WHATWG text decoders (encoding_rs) ----
+//
+// These ops back every TextDecoder decode. src/js/text_encoding.js
+// resolves the label and owns the decoder's lifetime, and encoding_rs
+// does the decoding — for utf-8 and utf-16 as much as for every other
+// WHATWG label (windows-1252, Big5, GBK/GB18030, ISO-2022-JP,
+// x-user-defined, …). Previous utf-8 and utf-16 JS decoders were slower
+// than these ops at every measured size.
+// Streaming decoders live in a per-isolate table keyed by id; JS frees
+// one on the final decode (last=true), on a fatal error (encoding_rs
+// poisons an errored decoder), or via FinalizationRegistry when a
+// mid-stream decoder is abandoned. Ids are never reused, so a late
+// finalizer free of an already-closed id is a no-op.
+
+/// Live streaming decoders for one isolate, keyed by an id JS holds across
+/// awaits.
+///
+/// An isolate slot rather than a process-wide `Mutex<HashMap<..>>`; the
+/// compression streams in `zlib.rs` follow the same rule. A `TextDecoder`
+/// in streaming mode outlives the turn that made it, and the next turn can
+/// run on a different tokio worker — but that argues against a
+/// *thread-local*, not against this. A `TextDecoder` is a JS object, so it
+/// never leaves the isolate that made it, and every op that touches its
+/// decoder runs under that isolate's `v8::Locker`. The lock the embedder
+/// already holds is what makes the access exclusive, which `&mut Isolate`
+/// on the slot then proves. A second lock inside it buys nothing.
+///
+/// This removes a ceiling rather than a measured regression, and the
+/// difference matters. In isolation the pattern does collapse: replayed on
+/// its own — remove, decode outside the lock, insert — 256-byte chunks
+/// peaked at two threads and then went *backwards*, 8 threads serving
+/// 0.46x what 1 thread served against 6.7x for the same decoding with no
+/// table. But cello end to end shows no difference between the two, at any
+/// concurrency this hardware can drive, because a chunk costs about 42us
+/// of stream and turn machinery around a lock held for about 100ns. So the
+/// mutex was not what any cell was waiting on. It was a process-wide
+/// serialisation point on a path that every stream now takes, and it went
+/// because it does not need to exist, not because it was costing anything
+/// yet.
+///
+/// Dropping the isolate drops the table, so a decoder abandoned by a cell
+/// that goes away needs no finalizer to run. Bounded per isolate by refusing
+/// admission past `MAX_TEXT_DECODERS` so a guest cannot leak unbounded native
+/// decoders without corrupting already-active streaming decoders.
+#[derive(Default)]
+struct TextDecoders {
+    map: HashMap<u64, encoding_rs::Decoder>,
+}
+
+const MAX_TEXT_DECODERS: usize = 4096;
+
+impl TextDecoders {
+    fn try_admit(&mut self, id: u64, dec: encoding_rs::Decoder) -> bool {
+        if self.map.len() >= MAX_TEXT_DECODERS && !self.map.contains_key(&id) {
+            return false;
+        }
+        self.map.insert(id, dec);
+        true
+    }
+
+    fn reinsert(&mut self, id: u64, dec: encoding_rs::Decoder) {
+        self.map.insert(id, dec);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<encoding_rs::Decoder> {
+        let removed = self.map.remove(&id);
+        if self.map.is_empty() && self.map.capacity() > 256 {
+            self.map.shrink_to(64);
+        }
+        removed
+    }
+}
+
+static TEXT_DECODER_NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// The calling isolate's decoder table, created on first use.
+fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut TextDecoders {
+    if scope.get_slot::<TextDecoders>().is_none() {
+        scope.set_slot(TextDecoders::default());
+    }
+    scope.get_slot_mut::<TextDecoders>().expect("just set")
+}
+
+/// `$$textDecoderLabel(label)` -> canonical lowercase name, or undefined
+/// for unknown labels and the replacement encoding (RangeError in JS).
+fn op_text_decoder_label(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let label = args.get(0).to_rust_string_lossy(scope);
+    if let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
+        let name = enc.name().to_ascii_lowercase();
+        rv.set(v8::String::new(scope, &name).unwrap().into());
+    }
+}
+
+/// `$$textDecoderNew(name, ignoreBOM)` -> id.
+fn op_text_decoder_new(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let ignore_bom = args.get(1).boolean_value(scope);
+    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let dec = if ignore_bom {
+        enc.new_decoder_without_bom_handling()
+    } else {
+        enc.new_decoder_with_bom_removal()
+    };
+    let id = TEXT_DECODER_NEXT.fetch_add(1, Ordering::Relaxed);
+    if !text_decoders(scope).try_admit(id, dec) {
+        let msg = v8::String::new(
+            scope,
+            "TextDecoder: too many concurrent active streaming decoders in isolate",
+        )
+        .unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    }
+    rv.set(v8::Number::new(scope, id as f64).into());
+}
+
+/// `$$textDecoderDecode(id, view, fatal, last)` -> string. Frees the
+/// decoder when `last` is true or on a fatal malformed sequence
+/// (TypeError).
+fn op_text_decoder_decode(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let fatal = args.get(2).boolean_value(scope);
+    let last = args.get(3).boolean_value(scope);
+    // Per spec an empty streaming chunk is a no-op, but encoding_rs
+    // 0.8 flushes a pending multibyte lead when fed an empty non-last
+    // slice (e.g. Shift_JIS 0x82, "", 0xA0 would yield U+FFFD instead
+    // of あ). Skip the decoder entirely.
+    if bytes.is_empty() && !last {
+        rv.set(v8::String::empty(scope).into());
+        return;
+    }
+    let Some(mut dec) = text_decoders(scope).remove(id) else {
+        throw_invalid_encoded_data(scope);
+        return;
+    };
+    let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
+        throw_invalid_encoded_data(scope);
+        return;
+    };
+    if !last {
+        text_decoders(scope).reinsert(id, dec);
+    }
+    rv.set(v8::String::new(scope, &out).unwrap().into());
+}
+
+/// `$$textDecoderDecodeOnce(name, view, fatal, ignoreBOM)` -> string, for
+/// a complete buffer.
+///
+/// The whole decode is one call, so the decoder never outlives it and
+/// never reaches [`text_decoders`]. That saves an insert and a remove,
+/// and it keeps every non-streaming decode on the node off a table that
+/// is one mutex for the whole process — which is most decodes, because
+/// `request.text()` and `response.text()` are not streams. A stream
+/// still takes that lock twice per chunk, which is a cost per chunk
+/// rather than per byte, and it has not been measured under load;
+/// sharding the table is the answer if it ever shows.
+fn op_text_decoder_decode_once(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let fatal = args.get(2).boolean_value(scope);
+    let ignore_bom = args.get(3).boolean_value(scope);
+    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let mut dec = if ignore_bom {
+        enc.new_decoder_without_bom_handling()
+    } else {
+        enc.new_decoder_with_bom_removal()
+    };
+    match run_decoder(&mut dec, &bytes, fatal, true) {
+        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
+        Err(()) => throw_invalid_encoded_data(scope),
+    }
+}
+
+/// Feeds `bytes` to `dec` and answers the text. `Err` means `fatal` was
+/// set and the input was malformed.
+fn run_decoder(
+    dec: &mut encoding_rs::Decoder,
+    bytes: &[u8],
+    fatal: bool,
+    last: bool,
+) -> Result<String, ()> {
+    let mut out = String::new();
+    if fatal {
+        let cap = dec
+            .max_utf8_buffer_length_without_replacement(bytes.len())
+            .unwrap();
+        out.reserve(cap);
+        if !matches!(
+            dec.decode_to_string_without_replacement(bytes, &mut out, last),
+            (encoding_rs::DecoderResult::InputEmpty, _),
+        ) {
+            return Err(());
+        }
+    } else {
+        let cap = dec.max_utf8_buffer_length(bytes.len()).unwrap();
+        out.reserve(cap);
+        let _ = dec.decode_to_string(bytes, &mut out, last);
+    }
+    Ok(out)
+}
+
+fn throw_invalid_encoded_data(scope: &mut v8::PinScope) {
+    // Workerd's message for a fatal malformed sequence.
+    let msg = v8::String::new(scope, "Failed to decode input.").unwrap();
+    let exc = v8::Exception::type_error(scope, msg);
+    scope.throw_exception(exc);
+}
+
+/// `$$textDecoderFree(id)` — FinalizationRegistry cleanup for a decoder
+/// abandoned mid-stream.
+fn op_text_decoder_free(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    text_decoders(scope).remove(id);
+}
+
+// ---- the JS harness: Web API + the DO object model ----
+
+#[doc(hidden)]
+#[path = "ops/bootstrap.rs"]
+pub mod bootstrap;
+#[path = "ops/modules.rs"]
+pub mod modules;
+#[path = "ops/v8_strings.rs"]
+mod v8_strings;
+use bootstrap::{
+    adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
+    harness_env, inject_compatibility_flags, inject_containers, inject_crons, inject_kv_limits,
+    inject_namespace_keys, inject_queue_config, inject_reserved_classes, inject_routing,
+    inject_storage_compatibility, inject_storage_compatibility_with, inject_workflows,
+    install_event_hooks, install_harness, install_harness_scripts,
+    install_performance_observer_property, install_prelude, populate_cf_exports,
+    populate_loader_process_env, populate_process_env, register_class, register_entrypoints,
+    validate_workflow_classes, EmbeddedStartup,
+};
+pub(crate) use modules::clear_module_code_cache;
+use modules::{
+    compile_bundle_module, host_import_module_dynamically, initialize_import_meta,
+    install_lazy_globals, op_builtin_module, register_loader_modules, register_stubs,
+    register_wasm_modules, resolve_external, ModuleRegistry,
+};
+use v8_strings::key as static_key;
+/// Like `make_request`, but marks the request as incoming. Its signal is
+/// registered only if the handler actually suspends, preserving the
+/// synchronous request path.
+fn make_incoming_request<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    url: &str,
+    method: &str,
+    body: RequestBody,
+    headers: &[(String, String)],
+) -> Result<v8::Local<'s, v8::Value>> {
+    let f = event_hook(tc, |hooks| &hooks.make_incoming_request)?;
+    let url = v8::String::new(tc, url).unwrap();
+    let method = v8::String::new(tc, method).unwrap();
+    let headers = v8::String::new(
+        tc,
+        &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into()),
+    )
+    .unwrap();
+    // A streamed body passes its id, and the harness builds the body stream
+    // around that id. A held body passes the bytes. An absent body passes
+    // null, which keeps `request.body === null` (#142); an empty body stays a
+    // real zero-length typed array.
+    let (body, stream_id): (v8::Local<v8::Value>, v8::Local<v8::Value>) = match body {
+        RequestBody::Absent => (v8::null(tc).into(), v8::undefined(tc).into()),
+        RequestBody::Bytes(bytes) => (bytes_value(tc, bytes.into())?, v8::undefined(tc).into()),
+        RequestBody::Stream(id) => (
+            v8::undefined(tc).into(),
+            v8::Number::new(tc, id as f64).into(),
+        ),
+    };
+    let recv = v8::undefined(tc).into();
+    f.call(
+        tc,
+        recv,
+        &[url.into(), method.into(), body, headers.into(), stream_id],
+    )
+    .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
+}
+
+fn register_incoming_request(
+    tc: &mut v8::PinScope,
+    request_id: RequestId,
+    request: v8::Local<v8::Value>,
+) -> Result<()> {
+    let function = internal_function(tc, "__registerIncomingRequest")?;
+    let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
+    let recv = v8::undefined(tc).into();
+    function
+        .call(tc, recv, &[id.into(), request])
+        .ok_or_else(|| anyhow!("__registerIncomingRequest threw"))?;
+    Ok(())
+}
+
+fn finish_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) {
+    let Ok(function) = internal_function(tc, "__finishIncomingRequest") else {
+        return;
+    };
+    let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
+    let recv = v8::undefined(tc).into();
+    let _ = function.call(tc, recv, &[id.into()]);
+}
+
+fn make_request<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    url: &str,
+    method: &str,
+    body: RequestBody,
+    headers: &[(String, String)],
+) -> Result<v8::Local<'s, v8::Value>> {
+    let f = event_hook(tc, |hooks| &hooks.make_request)?;
+    let u = v8::String::new(tc, url).unwrap();
+    let m = v8::String::new(tc, method).unwrap();
+    // `__makeRequest` has no stream slot, so a streamed body reaches it as an
+    // empty body (unchanged). An absent body is null: the harness then leaves
+    // `request.body === null` (#142).
+    let b: v8::Local<v8::Value> = match body {
+        RequestBody::Absent => v8::null(tc).into(),
+        RequestBody::Bytes(bytes) => bytes_value(tc, bytes.into())?,
+        RequestBody::Stream(_) => bytes_value(tc, Vec::new())?,
+    };
+    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+    let recv = v8::undefined(tc).into();
+    f.call(tc, recv, &[u.into(), m.into(), b, h.into()])
+        .ok_or_else(|| anyhow!("makeRequest threw"))
+}
+
+fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<HttpResponse> {
+    let f = event_hook(scope, |hooks| &hooks.read_response)?;
+    let recv = v8::undefined(scope).into();
+    let out = f
+        .call(scope, recv, &[ret])
+        .ok_or_else(|| anyhow!("readResponse threw"))?;
+    // The harness response reader is synchronous. Keeping this assertion at
+    // the native boundary prevents a future harness change from quietly
+    // reintroducing a nested async runtime while an isolate is entered.
+    if out.is_promise() {
+        return Err(anyhow!("__readResponse returned a promise"));
+    }
+    let out = out.to_object(scope).ok_or_else(|| anyhow!("not object"))?;
+    let ek = v8::String::new(scope, "error").unwrap();
+    if let Some(error) = out.get(scope, ek.into()).filter(|value| value.is_string()) {
+        return Err(anyhow!(error.to_rust_string_lossy(scope)));
+    }
+    let sk = v8::String::new(scope, "status").unwrap();
+    let bk = v8::String::new(scope, "bodyBytes").unwrap();
+    let tk = v8::String::new(scope, "bodyStreamId").unwrap();
+    let hk = v8::String::new(scope, "headers").unwrap();
+    let wk = v8::String::new(scope, "wsTargetJson").unwrap();
+    let worker_wk = v8::String::new(scope, "workerSocketId").unwrap();
+    let status = out
+        .get(scope, sk.into())
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(200) as u16;
+    // Body bytes cross as a Uint8Array copied directly out of V8 — no JSON
+    // number array (which was ~4x the bytes to serialize + parse per response).
+    let body = out
+        .get(scope, bk.into())
+        .and_then(|v| v8::Local::<v8::ArrayBufferView>::try_from(v).ok())
+        .map(|view| {
+            let mut buf = vec![0u8; view.byte_length()];
+            view.copy_contents(&mut buf);
+            buf
+        })
+        .unwrap_or_default();
+    let stream_id = out
+        .get(scope, tk.into())
+        .and_then(|value| value.integer_value(scope))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let stream = if stream_id == 0 {
+        None
+    } else {
+        http_stream_service()
+            .checkout_transfer(stream_id, None)
+            .ok()
+            .map(|source| Box::pin(source) as HttpChunkStream)
+    };
+    if stream_id != 0 && stream.is_none() {
+        return Err(anyhow!(
+            "response stream {stream_id} is no longer available"
+        ));
+    }
+    let headers = match out.get(scope, hk.into()) {
+        Some(v) => match v8::Local::<v8::Array>::try_from(v) {
+            Ok(array) => {
+                let len = array.length();
+                let mut pairs = Vec::with_capacity(len as usize);
+                for i in 0..len {
+                    if let Some(pair) = array
+                        .get_index(scope, i)
+                        .and_then(|item| v8::Local::<v8::Array>::try_from(item).ok())
+                    {
+                        if let (Some(k), Some(val)) =
+                            (pair.get_index(scope, 0), pair.get_index(scope, 1))
+                        {
+                            pairs.push((
+                                k.to_rust_string_lossy(scope),
+                                val.to_rust_string_lossy(scope),
+                            ));
+                        }
+                    }
+                }
+                pairs
+            }
+            Err(_) => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let ws: Option<WsTarget> = out
+        .get(scope, wk.into())
+        .filter(|v| v.is_string())
+        .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok());
+    let worker_id = out
+        .get(scope, worker_wk.into())
+        .and_then(|value| value.integer_value(scope))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let worker_ws = if worker_id == 0 {
+        None
+    } else {
+        Some(
+            websocket::transfer_worker_websocket_handoff(scope, worker_id)
+                .ok_or_else(|| anyhow!("Worker WebSocket {worker_id} has no frame handoff"))?,
+        )
+    };
+    if status == 101 {
+        tracing::info!(
+            has_target = ws.is_some(),
+            worker_id,
+            "JS WebSocket response"
+        );
+    }
+    let websocket = match (ws, worker_ws) {
+        // A loaded worker's 101 passed straight through its caller: the
+        // target still names the loaded socket, and the stash still holds
+        // its handoff. Rebuild the Worker variant so the normal top-level
+        // upgrade owns it. The single-use bind token authorizes the take,
+        // exactly as a caller-side bind is authorized, so a forged target
+        // cannot steal another upgrade's socket; a target with no stash —
+        // notably a cell target carried through — is untouched, and its
+        // token stays minted for the response verifier below.
+        (Some(target), None) => {
+            let handoff = websocket::ws_take_join_handoff(target.id);
+            match (handoff, target.bind) {
+                (Some(worker), Some(token))
+                    if websocket::ws_consume_bind_token(target.id, token) =>
+                {
+                    Some(HttpResponseWebSocket::Worker(worker))
+                }
+                (Some(worker), _) => {
+                    websocket::ws_stash_join_handoff(worker);
+                    Some(HttpResponseWebSocket::Cell(target))
+                }
+                (None, _) => Some(HttpResponseWebSocket::Cell(target)),
+            }
+        }
+        (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(anyhow!("Worker response has two WebSocket targets")),
+    };
+    Ok(HttpResponse {
+        status,
+        body,
+        stream,
+        headers,
+        websocket,
+        write_position: None,
+        observed_position: None,
+    })
+}
+
+#[cfg(test)]
+mod bundle_tree_tests {
+    use super::*;
+
+    fn test_config(src: &str) -> Arc<WorkerConfig> {
+        Arc::new(WorkerConfig::new(WorkerConfigOptions {
+            src: src.to_string(),
+            script_name: "worker.js".to_string(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
+            invocation_limits: None,
+            vars: Vec::new(),
+            node: String::new(),
+            modules: vec![(
+                "helper".to_string(),
+                ModuleSource::Text("export const x = 1;".to_string()),
+            )],
+            compat: Compat::default(),
+        }))
+    }
+
+    /// Two isolates built from one config share one projection: the first
+    /// `/bundle` use projects, the second reuses. A distinct config
+    /// projects again. Sharing is pinned by pointer identity, not by a
+    /// process-global projection count: parallel tests project their own
+    /// configs on other threads, so an exact global count would race.
+    #[test]
+    fn bundle_tree_is_shared_per_config() {
+        let config = test_config("export default { fetch() { return new Response('hi'); } }");
+        // One `BundleFs` per isolate, as `load_config` installs: two
+        // isolates, one generation.
+        let first = BundleFs {
+            config: config.clone(),
+        }
+        .tree();
+        let second = BundleFs {
+            config: config.clone(),
+        }
+        .tree();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.nodes.contains_key("/bundle/worker.js"));
+        assert!(first.nodes.contains_key("/bundle/helper"));
+        let other = BundleFs {
+            config: test_config("export default { fetch() { return new Response('bye'); } }"),
+        }
+        .tree();
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+}
+
+#[cfg(test)]
+mod vfs_cap_tests {
+    use super::*;
+
+    #[test]
+    fn overwrite_frees_replaced_bytes() {
+        // The default tree carries no file bytes, so every assertion below
+        // measures exactly what the test wrote, plus a 70-byte entry charge
+        // per new `/tmp/x` path.
+        let mut vfs = RequestVfs::default();
+        assert_eq!(vfs.total_bytes, 0);
+        assert!(vfs.write_file("/tmp/a", vec![0; 48], false, 256).is_ok());
+        // 48 replaced bytes are freed: the rewrite bills the same total.
+        assert!(vfs.write_file("/tmp/a", vec![1; 48], false, 256).is_ok());
+        assert_eq!(vfs.total_bytes, 118);
+        // A smaller overwrite shrinks the total; growth past the cap fails.
+        assert!(vfs.write_file("/tmp/a", vec![2; 16], false, 256).is_ok());
+        assert_eq!(vfs.total_bytes, 86);
+        assert_eq!(
+            vfs.write_file("/tmp/b", vec![3; 200], false, 256),
+            Err("ENOSPC")
+        );
+        assert_eq!(vfs.total_bytes, 86);
+    }
+
+    #[test]
+    fn append_counts_every_byte() {
+        let mut vfs = RequestVfs::default();
+        assert!(vfs.write_file("/tmp/a", vec![0; 40], false, 256).is_ok());
+        assert!(vfs.write_file("/tmp/a", vec![1; 24], true, 256).is_ok());
+        assert_eq!(vfs.total_bytes, 134);
+        assert_eq!(
+            vfs.write_file("/tmp/a", vec![2; 200], true, 256),
+            Err("ENOSPC")
+        );
+        // A failed append leaves the file and the total untouched.
+        assert_eq!(vfs.total_bytes, 134);
+        assert_eq!(vfs.read_file("/tmp/a").map(|b| b.len()), Some(64));
+        // Appends create a missing file like a write does, entry charge
+        // included.
+        assert!(vfs.write_file("/tmp/b", vec![3; 0], true, 256).is_ok());
+        assert_eq!(vfs.total_bytes, 204);
+    }
+
+    #[test]
+    fn cap_errors_keep_their_codes() {
+        let mut vfs = RequestVfs::default();
+        assert_eq!(
+            vfs.write_file("/bundle/x", vec![0; 1], false, 8),
+            Err("EPERM")
+        );
+        assert_eq!(
+            vfs.write_file("/tmp/no/such", vec![0; 1], false, 8),
+            Err("ENOENT")
+        );
+        vfs.mkdir("/tmp/dir", false, 1024);
+        assert_eq!(
+            vfs.write_file("/tmp/dir", vec![0; 1], false, 8),
+            Err("EISDIR")
+        );
+        assert_eq!(vfs.total_bytes, 72);
+    }
+
+    #[test]
+    fn entries_cost_path_plus_overhead() {
+        // Each `/tmp/eN` costs 71 (7 path bytes + 64 overhead): three fit
+        // 256, the fourth does not, and the refused file is never created.
+        let mut vfs = RequestVfs::default();
+        for name in ["e0", "e1", "e2"] {
+            let path = format!("/tmp/{name}");
+            assert!(vfs.write_file(&path, Vec::new(), false, 256).is_ok());
+        }
+        assert_eq!(vfs.total_bytes, 213);
+        assert_eq!(
+            vfs.write_file("/tmp/e3", Vec::new(), false, 256),
+            Err("ENOSPC")
+        );
+        assert!(vfs.stat("/tmp/e3").is_none());
+        assert_eq!(vfs.total_bytes, 213);
+        // A single path whose charge alone exceeds the cap fails outright.
+        let long = format!("/tmp/{}", "p".repeat(300));
+        assert_eq!(vfs.write_file(&long, Vec::new(), false, 256), Err("ENOSPC"));
+        assert_eq!(vfs.total_bytes, 213);
+    }
+
+    #[test]
+    fn mkdir_bills_new_directories() {
+        let mut vfs = RequestVfs::default();
+        for name in ["d0", "d1", "d2"] {
+            let path = format!("/tmp/{name}");
+            assert!(matches!(
+                vfs.mkdir(&path, false, 256),
+                VfsMkdirResult::Created(None)
+            ));
+        }
+        assert_eq!(vfs.total_bytes, 213);
+        assert!(matches!(
+            vfs.mkdir("/tmp/d3", false, 256),
+            VfsMkdirResult::Error("ENOSPC")
+        ));
+        assert!(vfs.stat("/tmp/d3").is_none());
+        // Recursive creation checks the whole prefix before inserting: an
+        // over-cap prefix creates nothing, not a billed half-tree.
+        assert!(matches!(
+            vfs.mkdir("/tmp/r/a/b", true, 200),
+            VfsMkdirResult::Error("ENOSPC")
+        ));
+        assert!(vfs.stat("/tmp/r").is_none());
+        assert!(vfs.stat("/tmp/r/a").is_none());
+        assert!(vfs.stat("/tmp/r/a/b").is_none());
+        assert_eq!(vfs.total_bytes, 213);
+        // The same prefix fits a 216 cap and reports the first new entry.
+        assert!(matches!(
+            vfs.mkdir("/tmp/r/a/b", true, 429),
+            VfsMkdirResult::Created(Some(_))
+        ));
+        assert_eq!(vfs.total_bytes, 213 + 216);
+    }
+
+    #[test]
+    fn deep_recursive_mkdir_refuses_without_partial_tree() {
+        // A path deeper than the cap can fund fails outright: each missing
+        // prefix is charged as collected, so the refusal needs only
+        // cap-sized retention however deep the path runs, and a refusal
+        // still inserts nothing.
+        let mut vfs = RequestVfs::default();
+        let deep = (0..2000)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let path = format!("/tmp/{deep}");
+        assert!(matches!(
+            vfs.mkdir(&path, true, 256),
+            VfsMkdirResult::Error("ENOSPC")
+        ));
+        assert_eq!(vfs.total_bytes, 0);
+        assert!(vfs.stat("/tmp/d0").is_none());
+        // The same tree fits a generous cap and reports its first entry.
+        assert!(matches!(
+            vfs.mkdir(&path, true, usize::MAX),
+            VfsMkdirResult::Created(Some(_))
+        ));
+        assert!(vfs.stat(&path).is_some());
+    }
+
+    #[test]
+    fn would_exceed_agrees_with_write_file() {
+        // The op's length pre-check must fire exactly when `write_file`
+        // would fail with `ENOSPC` — never instead of another code.
+        let mut vfs = RequestVfs::default();
+        vfs.write_file("/tmp/e", vec![0; 10], false, usize::MAX)
+            .expect("setup write");
+        vfs.mkdir("/tmp/d", false, usize::MAX);
+        let cases = [
+            ("/tmp/n", 0, false),
+            ("/tmp/n", 1, false),
+            ("/tmp/n", 100, true),
+            ("/tmp/e", 0, false),
+            ("/tmp/e", 5, false),
+            ("/tmp/e", 100, false),
+            ("/tmp/e", 100, true),
+            ("/tmp/d", 10, false),
+            ("/tmp", 10, false),
+            ("/bundle/x", 10, false),
+            ("/tmp/no/such", 10, false),
+        ];
+        for cap in [0, 50, 150, 500, usize::MAX] {
+            for (path, len, append) in cases {
+                let mut probe = RequestVfs {
+                    nodes: vfs.nodes.clone(),
+                    total_bytes: vfs.total_bytes,
+                };
+                let predicted = vfs.would_exceed(path, len, append, cap);
+                let actual = probe.write_file(path, vec![0; len], append, cap);
+                assert_eq!(
+                    predicted,
+                    matches!(actual, Err("ENOSPC")),
+                    "path={path} len={len} append={append} cap={cap}: {actual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_mkdir_on_a_file_is_eexist() {
+        // A file leaf is not a directory, recursive or not: Node reports
+        // EEXIST either way, while an existing directory still no-ops.
+        let mut vfs = RequestVfs::default();
+        vfs.write_file("/tmp/leaf", vec![0; 1], false, usize::MAX)
+            .expect("setup write");
+        assert!(matches!(
+            vfs.mkdir("/tmp/leaf", true, usize::MAX),
+            VfsMkdirResult::Error("EEXIST")
+        ));
+        assert!(matches!(
+            vfs.mkdir("/tmp/leaf", false, usize::MAX),
+            VfsMkdirResult::Error("EEXIST")
+        ));
+        assert_eq!(vfs.read_file("/tmp/leaf").map(|b| b.len()), Some(1));
+        assert!(matches!(
+            vfs.mkdir("/tmp", true, usize::MAX),
+            VfsMkdirResult::Created(None)
+        ));
+    }
+
+    #[test]
+    fn stat_marks_request_files_writable() {
+        // Request `/tmp` files stat as kind 4 (writable file), distinct
+        // from kind 3 bundle files and kind 2 writable directories.
+        let mut vfs = RequestVfs::default();
+        vfs.write_file("/tmp/a", vec![0; 3], false, usize::MAX)
+            .expect("setup write");
+        assert_eq!(vfs.stat("/tmp/a"), Some((4, 3)));
+        assert_eq!(vfs.stat("/tmp"), Some((2, 0)));
+        assert_eq!(vfs.stat("/"), Some((1, 0)));
+    }
+}
+
+#[cfg(test)]
+mod code_generation_tests {
+    //! A Worker isolate has no code generator: `eval`, `Function`, and a wasm
+    //! compile from JavaScript bytes throw as on workerd (#194), while a
+    //! `.wasm` module the embedder compiled ahead of time still instantiates.
+
+    use crate::js::{Compat, ModuleSource, RequestBody, Worker, WorkerConfig, WorkerConfigOptions};
+    use crate::WorkerJob;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// (module (func (export "run") (result i32) i32.const 42))
+    const ANSWER_WASM: [u8; 36] = [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, 0x0a, 0x06,
+        0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+    ];
+
+    fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    fn load(src: &str, modules: Vec<(String, ModuleSource)>) -> Worker {
+        load_with(src, modules, Compat::default())
+    }
+
+    fn load_with(src: &str, modules: Vec<(String, ModuleSource)>, compat: Compat) -> Worker {
+        try_load_with(src, modules, compat).expect("load worker")
+    }
+
+    fn try_load_with(
+        src: &str,
+        modules: Vec<(String, ModuleSource)>,
+        compat: Compat,
+    ) -> Result<Worker, String> {
+        let config = WorkerConfig::new(WorkerConfigOptions {
+            src: src.to_string(),
+            script_name: "code-generation".to_string(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
+            invocation_limits: None,
+            vars: Vec::new(),
+            node: String::new(),
+            modules,
+            compat,
+        });
+        Worker::load_config(Arc::new(config)).map_err(|error| format!("{error}"))
+    }
+
+    /// One request whose handler settles without awaiting I/O, so its first
+    /// turn is the whole request.
+    fn fetch(worker: &mut Worker, path: &str) -> serde_json::Value {
+        let (reply, mut receive) = tokio::sync::oneshot::channel();
+        let job = WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            entrypoint: None,
+            invocation_limits: None,
+            url: format!("http://test{path}"),
+            method: "GET".to_string(),
+            body: RequestBody::Bytes(bytes::Bytes::new()),
+            headers: Vec::new(),
+            request_id: None,
+            tail_report: None,
+            reply,
+        };
+        let (entry, started) = worker.turn_begin(job, None);
+        drop(started);
+        let mut entry = entry.expect("request starts");
+        entry.abandon();
+        drop(entry);
+        let response = receive
+            .try_recv()
+            .unwrap_or_else(|error| panic!("{path} did not answer in one turn: {error:?}"))
+            .unwrap_or_else(|error| panic!("{path} was rejected: {error}"));
+        assert_eq!(response.status, 200, "{path} answered {}", response.status);
+        serde_json::from_slice(&response.body).expect("json body")
+    }
+
+    const EVAL_PROBE: &str = r#"
+const record = (error) => ({ name: error.name, message: error.message });
+export default {
+  fetch() {
+    const out = {};
+    try { out.eval = eval("1 + 1"); } catch (error) { out.eval = record(error); }
+    try { out.newFunction = new Function("return 7")(); } catch (error) { out.newFunction = record(error); }
+    try { out.functionCtor = Function("return 8")(); } catch (error) { out.functionCtor = record(error); }
+    return Response.json(out);
+  },
+};
+"#;
+
+    #[test]
+    fn eval_and_function_throw_eval_error() {
+        on_engine_thread(|| {
+            let mut worker = load(EVAL_PROBE, Vec::new());
+            let body = fetch(&mut worker, "/");
+            let expected = serde_json::json!({
+                "name": "EvalError",
+                "message": "Code generation from strings disallowed for this context",
+            });
+            assert_eq!(body["eval"], expected);
+            assert_eq!(body["newFunction"], expected);
+            assert_eq!(body["functionCtor"], expected);
+        });
+    }
+
+    const WASM_PROBE: &str = r#"
+const record = (error) => ({ name: error.name, message: error.message });
+export default {
+  fetch() {
+    const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const out = {};
+    try { out.module = String(new WebAssembly.Module(bytes)); } catch (error) { out.module = record(error); }
+    // Validation inspects the bytes without compiling them.
+    out.validate = WebAssembly.validate(bytes);
+    return Response.json(out);
+  },
+};
+"#;
+
+    #[test]
+    fn runtime_wasm_compilation_is_refused() {
+        on_engine_thread(|| {
+            let mut worker = load(WASM_PROBE, Vec::new());
+            let body = fetch(&mut worker, "/");
+            assert_eq!(
+                body["module"],
+                serde_json::json!({
+                    "name": "CompileError",
+                    "message": "WebAssembly.Module(): Wasm code generation disallowed by embedder",
+                })
+            );
+            assert_eq!(body["validate"], serde_json::json!(true));
+        });
+    }
+
+    const WASM_IMPORT_PROBE: &str = r#"
+import answer from "./answer.wasm";
+export default {
+  fetch() {
+    const instance = new WebAssembly.Instance(answer, {});
+    return Response.json({
+      isModule: answer instanceof WebAssembly.Module,
+      run: instance.exports.run(),
+    });
+  },
+};
+"#;
+
+    #[test]
+    fn precompiled_wasm_module_still_instantiates() {
+        on_engine_thread(|| {
+            let modules = vec![(
+                "answer.wasm".to_string(),
+                ModuleSource::Wasm(ANSWER_WASM.to_vec().into()),
+            )];
+            let mut worker = load(WASM_IMPORT_PROBE, modules);
+            let body = fetch(&mut worker, "/");
+            assert_eq!(body["isModule"], serde_json::json!(true));
+            assert_eq!(body["run"], serde_json::json!(42));
+        });
+    }
+
+    /// (module (func (export "boom") unreachable))
+    const TRAP_WASM: [u8; 35] = [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x62, 0x6f, 0x6f, 0x6d, 0x00, 0x00, 0x0a, 0x05,
+        0x01, 0x03, 0x00, 0x00, 0x0b,
+    ];
+
+    const WASM_TRAP_PROBE: &str = r#"
+import trap from "./trap.wasm";
+export default {
+  fetch() {
+    try {
+      new WebAssembly.Instance(trap, {}).exports.boom();
+    } catch (error) {
+      return Response.json({ stack: error.stack });
+    }
+    return Response.json({ stack: null });
+  },
+};
+"#;
+
+    const TWO_WASM_PROBE: &str = r#"
+import a from "./a.wasm";
+import b from "./b.wasm";
+const frame = (module) => {
+  try {
+    new WebAssembly.Instance(module, {}).exports.boom();
+  } catch (error) {
+    return String(error.stack).split("\n").find((line) => line.includes("wasm-function"));
+  }
+  return null;
+};
+export default { fetch() { return Response.json({ a: frame(a), b: frame(b) }); } };
+"#;
+
+    #[test]
+    fn more_than_32_bundled_wasm_modules_stay_usable() {
+        on_engine_thread(|| {
+            let count = 40usize;
+            let mut source = String::new();
+            for index in 0..count {
+                source.push_str(&format!("import w{index} from \"./m{index}.wasm\";\n"));
+            }
+            source.push_str("export default { fetch() { const out = [");
+            for index in 0..count {
+                source.push_str(&format!("w{index} instanceof WebAssembly.Module,"));
+            }
+            source.push_str(
+                "]; try { new WebAssembly.Instance(w0, {}).exports.boom(); out.push(\"no-trap\"); } \
+                 catch (e) { out.push(e instanceof WebAssembly.RuntimeError ? \"trap\" : e?.name); } \
+                 return Response.json(out); } };",
+            );
+            let modules = (0..count)
+                .map(|index| {
+                    (
+                        format!("m{index}.wasm"),
+                        ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                    )
+                })
+                .collect();
+            let compat = Compat {
+                wasm_source_url_support: true,
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(&source, modules, compat);
+            let answer = fetch(&mut worker, "/");
+            let mut expected: Vec<serde_json::Value> =
+                (0..count).map(|_| serde_json::json!(true)).collect();
+            expected.push(serde_json::json!("trap"));
+            assert_eq!(answer, serde_json::Value::Array(expected));
+        });
+    }
+
+    #[test]
+    fn bundled_wasm_frames_use_each_module_name_for_same_bytes() {
+        on_engine_thread(|| {
+            // Identical wire bytes under two module names compile to separate
+            // scripts; V8's bytes-only native-module cache would otherwise give
+            // both the first module's source URL.
+            let modules = vec![
+                (
+                    "a.wasm".to_string(),
+                    ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                ),
+                (
+                    "b.wasm".to_string(),
+                    ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                ),
+            ];
+            let enabled = Compat {
+                wasm_source_url_support: true,
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(TWO_WASM_PROBE, modules, enabled);
+            let answer = fetch(&mut worker, "/");
+            let a = answer["a"].as_str().expect("a frame");
+            let b = answer["b"].as_str().expect("b frame");
+            assert!(
+                a.contains("at file:///bundle/a.wasm:wasm-function[0]:"),
+                "{a}"
+            );
+            assert!(
+                b.contains("at file:///bundle/b.wasm:wasm-function[0]:"),
+                "{b}"
+            );
+        });
+    }
+
+    #[test]
+    fn bundled_wasm_frames_follow_source_url_flag() {
+        on_engine_thread(|| {
+            let modules = || {
+                vec![(
+                    "trap.wasm".to_string(),
+                    ModuleSource::Wasm(TRAP_WASM.to_vec().into()),
+                )]
+            };
+            // Without the flag V8 names the module after its bytes.
+            let disabled = Compat::default();
+            let mut worker = load_with(WASM_TRAP_PROBE, modules(), disabled);
+            let stack = fetch(&mut worker, "/")["stack"]
+                .as_str()
+                .expect("stack")
+                .to_string();
+            assert!(stack.contains("at wasm://wasm/"), "{stack}");
+            assert!(!stack.contains("trap.wasm:wasm-function"), "{stack}");
+
+            // With the flag the module's name is its source URL. Loading the
+            // same bytes after the disabled worker also proves the process
+            // cache separates the two settings.
+            let enabled = Compat {
+                wasm_source_url_support: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(WASM_TRAP_PROBE, modules(), enabled);
+            let stack = fetch(&mut worker, "/")["stack"]
+                .as_str()
+                .expect("stack")
+                .to_string();
+            assert!(stack.contains("at trap.wasm:wasm-function[0]:"), "{stack}");
+            assert!(!stack.contains("wasm://wasm/"), "{stack}");
+        });
+    }
+
+    const INVALID_WASM_PROBE: &str = r#"
+import "./bad.wasm";
+export default { fetch() { return Response.json({ ok: true }); } };
+"#;
+
+    #[test]
+    fn invalid_bundled_wasm_fails_with_source_url_support() {
+        on_engine_thread(|| {
+            let mut errors = Vec::new();
+            for enabled in [false, true] {
+                let modules = vec![(
+                    "bad.wasm".to_string(),
+                    ModuleSource::Wasm(vec![0, 97, 115, 109].into()),
+                )];
+                let compat = Compat {
+                    wasm_source_url_support: enabled,
+                    ..Compat::default()
+                };
+                let error = try_load_with(INVALID_WASM_PROBE, modules, compat)
+                    .err()
+                    .expect("invalid wasm must fail to load");
+                assert!(
+                    error.contains("bad.wasm failed to compile"),
+                    "enabled={enabled}: {error}"
+                );
+                assert!(
+                    error.contains("CompileError: WasmModuleObject::Compile(): "),
+                    "enabled={enabled}: {error}"
+                );
+                errors.push(error);
+            }
+            assert_eq!(
+                errors[0], errors[1],
+                "compile paths must report the same error"
+            );
+        });
+    }
+
+    const MODULE_REGISTRY_NESTED: &str = r#"
+export function probe() {
+  let stack = null;
+  try { throw new Error("nested boom"); } catch (error) { stack = error.stack; }
+  const meta = import.meta;
+  return {
+    url: meta.url === undefined ? "<undefined>" : meta.url,
+    main: meta.main === undefined ? "<undefined>" : meta.main,
+    filename: meta.filename === undefined ? "<undefined>" : meta.filename,
+    dirname: meta.dirname === undefined ? "<undefined>" : meta.dirname,
+    keys: Object.keys(meta).sort(),
+    stack,
+  };
+}
+export async function loadDeep() {
+  const mod = await import("./deep.js");
+  return mod.deep();
+}
+export async function loadBare() {
+  const mod = await import("deep.js");
+  return mod.deep();
+}
+"#;
+
+    const MODULE_REGISTRY_DEEP: &str = r#"
+export function deep() {
+  let stack = null;
+  try { throw new Error("deep boom"); } catch (error) { stack = error.stack; }
+  const m = import.meta;
+  return { url: m.url === undefined ? "<undefined>" : m.url, stack };
+}
+"#;
+
+    const MODULE_REGISTRY_DYNAMIC: &str = r#"
+export function probe() {
+  let stack = null;
+  try { throw new Error("dynamic boom"); } catch (error) { stack = error.stack; }
+  const m = import.meta;
+  return {
+    url: m.url === undefined ? "<undefined>" : m.url,
+    main: m.main === undefined ? "<undefined>" : m.main,
+    stack,
+  };
+}
+"#;
+
+    const MODULE_REGISTRY_PROBE: &str = r#"
+import { probe, loadDeep, loadBare } from "./lib/nested.js";
+const mainMeta = () => {
+  let stack = null;
+  try { throw new Error("main boom"); } catch (error) { stack = error.stack; }
+  const meta = import.meta;
+  return {
+    url: meta.url === undefined ? "<undefined>" : meta.url,
+    main: meta.main === undefined ? "<undefined>" : meta.main,
+    filename: meta.filename === undefined ? "<undefined>" : meta.filename,
+    dirname: meta.dirname === undefined ? "<undefined>" : meta.dirname,
+    resolve: typeof meta.resolve,
+    keys: Object.keys(meta).sort(),
+    stack,
+  };
+};
+export default {
+  async fetch() {
+    const out = { main: mainMeta(), nested: probe(), deep: await loadDeep() };
+    const first = await import("./lib/dynamic.js");
+    out.dynamic = first.probe();
+    if (typeof import.meta.resolve === "function") {
+      out.bare = await loadBare();
+      const second = await import("./lib/dynamic.js?q=1");
+      out.resolved = import.meta.resolve("./lib/nested.js?x#y");
+      out.resolveBare = import.meta.resolve("fs");
+      out.query = second.probe();
+      out.distinct = first !== second;
+    }
+    return Response.json(out);
+  },
+};
+"#;
+
+    fn module_registry_modules() -> Vec<(String, ModuleSource)> {
+        vec![
+            (
+                "lib/nested.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_NESTED.to_string()),
+            ),
+            (
+                "lib/deep.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_DEEP.to_string()),
+            ),
+            (
+                "lib/dynamic.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_DYNAMIC.to_string()),
+            ),
+        ]
+    }
+
+    fn name_of(value: &serde_json::Value) -> &str {
+        value.as_str().expect("string")
+    }
+
+    #[test]
+    fn module_urls_follow_the_new_module_registry() {
+        on_engine_thread(|| {
+            let enabled = Compat {
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let mut worker = load_with(MODULE_REGISTRY_PROBE, module_registry_modules(), enabled);
+            let answer = fetch(&mut worker, "/");
+            let main = &answer["main"];
+            assert_eq!(name_of(&main["url"]), "file:///bundle/worker.js");
+            assert_eq!(main["main"], serde_json::json!(true));
+            assert_eq!(name_of(&main["filename"]), "/bundle/worker.js");
+            assert_eq!(name_of(&main["dirname"]), "/bundle");
+            assert_eq!(name_of(&main["resolve"]), "function");
+            assert_eq!(
+                main["keys"],
+                serde_json::json!(["dirname", "filename", "main", "resolve", "url"])
+            );
+            let main_stack = name_of(&main["stack"]);
+            assert!(
+                main_stack.contains("(file:///bundle/worker.js:"),
+                "{main_stack}"
+            );
+
+            let nested = &answer["nested"];
+            assert_eq!(name_of(&nested["url"]), "file:///bundle/lib/nested.js");
+            assert_eq!(nested["main"], serde_json::json!(false));
+            assert_eq!(name_of(&nested["filename"]), "/bundle/lib/nested.js");
+            assert_eq!(name_of(&nested["dirname"]), "/bundle/lib");
+            let nested_stack = name_of(&nested["stack"]);
+            assert!(
+                nested_stack.contains("(file:///bundle/lib/nested.js:"),
+                "{nested_stack}"
+            );
+
+            // Bare and relative specifiers resolve against the importer URL.
+            let deep = &answer["deep"];
+            assert_eq!(name_of(&deep["url"]), "file:///bundle/lib/deep.js");
+            let deep_stack = name_of(&deep["stack"]);
+            assert!(
+                deep_stack.contains("(file:///bundle/lib/deep.js:"),
+                "{deep_stack}"
+            );
+
+            let bare = &answer["bare"];
+            assert_eq!(name_of(&bare["url"]), "file:///bundle/lib/deep.js");
+            let bare_stack = name_of(&bare["stack"]);
+            assert!(
+                bare_stack.contains("(file:///bundle/lib/deep.js:"),
+                "{bare_stack}"
+            );
+
+            let dynamic = &answer["dynamic"];
+            assert_eq!(name_of(&dynamic["url"]), "file:///bundle/lib/dynamic.js");
+            assert_eq!(dynamic["main"], serde_json::json!(false));
+            let dynamic_stack = name_of(&dynamic["stack"]);
+            assert!(
+                dynamic_stack.contains("(file:///bundle/lib/dynamic.js:"),
+                "{dynamic_stack}"
+            );
+
+            // A query creates a distinct instance whose import.meta.url keeps
+            // it while its stack frames use the canonical definition URL.
+            let query = &answer["query"];
+            assert_eq!(name_of(&query["url"]), "file:///bundle/lib/dynamic.js?q=1");
+            assert_eq!(answer["distinct"], serde_json::json!(true));
+            assert_eq!(
+                name_of(&answer["resolved"]),
+                "file:///bundle/lib/nested.js?x#y"
+            );
+            assert_eq!(name_of(&answer["resolveBare"]), "node:fs");
+        });
+    }
+
+    #[test]
+    fn module_urls_stay_legacy_without_the_new_module_registry() {
+        on_engine_thread(|| {
+            for compat in [
+                Compat::default(),
+                Compat {
+                    new_module_registry: false,
+                    ..Compat::default()
+                },
+                // Python workers force the legacy registry at runtime even
+                // when new_module_registry is configured on.
+                Compat {
+                    new_module_registry: true,
+                    python_workers: true,
+                    ..Compat::default()
+                },
+            ] {
+                let mut worker =
+                    load_with(MODULE_REGISTRY_PROBE, module_registry_modules(), compat);
+                let answer = fetch(&mut worker, "/");
+                let main = &answer["main"];
+                assert_eq!(name_of(&main["url"]), "<undefined>");
+                assert_eq!(name_of(&main["main"]), "<undefined>");
+                assert_eq!(main["keys"], serde_json::json!([]));
+                assert_eq!(name_of(&main["resolve"]), "undefined");
+                let main_stack = name_of(&main["stack"]);
+                assert!(main_stack.contains("(worker.js:"), "{main_stack}");
+
+                let nested = &answer["nested"];
+                assert_eq!(name_of(&nested["url"]), "<undefined>");
+                assert_eq!(nested["keys"], serde_json::json!([]));
+                let nested_stack = name_of(&nested["stack"]);
+                assert!(nested_stack.contains("(lib/nested.js:"), "{nested_stack}");
+
+                let deep = &answer["deep"];
+                assert_eq!(name_of(&deep["url"]), "<undefined>");
+                let deep_stack = name_of(&deep["stack"]);
+                assert!(deep_stack.contains("(lib/deep.js:"), "{deep_stack}");
+
+                let dynamic = &answer["dynamic"];
+                assert_eq!(name_of(&dynamic["url"]), "<undefined>");
+                let dynamic_stack = name_of(&dynamic["stack"]);
+                assert!(
+                    dynamic_stack.contains("(lib/dynamic.js:"),
+                    "{dynamic_stack}"
+                );
+            }
+        });
+    }
+
+    const MODULE_REGISTRY_MISSING_PROBE: &str = r#"
+import { meta as queried } from "./lib/static.js?v=1";
+export default {
+  async fetch() {
+    const out = { queried: queried() };
+    try { await import("./missing.js"); } catch (e) { out.missing = String(e.message ?? e); }
+    try { await import("https://[bad"); } catch (e) { out.invalid = { name: e.name, message: e.message }; }
+    try { import.meta.resolve(); } catch (e) { out.noArg = { name: e.name, message: e.message }; }
+    try { import.meta.resolve("https://[bad"); } catch (e) { out.invalidResolve = { name: e.name, message: e.message }; }
+    out.resolvePercent = import.meta.resolve("./%66oo.js");
+    return Response.json(out);
+  },
+};
+"#;
+
+    const MODULE_REGISTRY_STATIC: &str = r#"
+export function meta() {
+  let stack = null;
+  try { throw new Error("static boom"); } catch (error) { stack = error.stack; }
+  const m = import.meta;
+  return { url: m.url, main: m.main, stack };
+}
+"#;
+
+    #[test]
+    fn new_module_registry_reports_missing_and_invalid_specifiers() {
+        on_engine_thread(|| {
+            let compat = Compat {
+                new_module_registry: true,
+                ..Compat::default()
+            };
+            let modules = vec![(
+                "lib/static.js".to_string(),
+                ModuleSource::EsModule(MODULE_REGISTRY_STATIC.to_string()),
+            )];
+            let mut worker = load_with(MODULE_REGISTRY_MISSING_PROBE, modules, compat);
+            let answer = fetch(&mut worker, "/");
+            let queried = &answer["queried"];
+            assert_eq!(name_of(&queried["url"]), "file:///bundle/lib/static.js?v=1");
+            assert_eq!(queried["main"], serde_json::json!(false));
+            let stack = name_of(&queried["stack"]);
+            assert!(stack.contains("(file:///bundle/lib/static.js:"), "{stack}");
+            assert_eq!(
+                name_of(&answer["missing"]),
+                "Module not found: file:///bundle/missing.js"
+            );
+            assert_eq!(
+                answer["invalid"],
+                serde_json::json!({
+                    "name": "TypeError",
+                    "message": "Invalid module specifier: https://[bad",
+                })
+            );
+            assert_eq!(
+                answer["noArg"],
+                serde_json::json!({
+                    "name": "TypeError",
+                    "message": "import.meta.resolve requires a specifier argument",
+                })
+            );
+            assert_eq!(
+                answer["invalidResolve"],
+                serde_json::json!({
+                    "name": "TypeError",
+                    "message": "Invalid module specifier: https://[bad",
+                })
+            );
+            assert_eq!(
+                name_of(&answer["resolvePercent"]),
+                "file:///bundle/%66oo.js"
+            );
+        });
+    }
+
+    #[test]
+    fn top_level_spin_is_stopped_by_the_startup_cpu_watchdog() {
+        on_engine_thread(|| {
+            for attempt in 0..2 {
+                let config = WorkerConfig::new(WorkerConfigOptions {
+                    src:
+                        "while (true) {} export default { fetch() { return new Response('ok'); } };"
+                            .to_string(),
+                    script_name: "startup-spin".to_string(),
+                    do_classes: Vec::new(),
+                    bindings: Vec::new(),
+                    r2_bindings: Vec::new(),
+                    d1_bindings: Vec::new(),
+                    kv_bindings: Vec::new(),
+                    artifacts_bindings: Vec::new(),
+                    queue_bindings: Vec::new(),
+                    queue_consumers: Vec::new(),
+                    workflow_bindings: Vec::new(),
+                    ai_binding: None,
+                    send_email_bindings: Vec::new(),
+                    version_metadata: None,
+                    oidc_tokens: Vec::new(),
+                    federated_credentials: Vec::new(),
+                    version: String::new(),
+                    invocation_limits: None,
+                    vars: Vec::new(),
+                    node: String::new(),
+                    modules: Vec::new(),
+                    compat: Compat::default(),
+                })
+                .with_cpu_limit(100);
+                let error = match Worker::load_config(Arc::new(config)) {
+                    Ok(_) => panic!("top-level spin must fail activation"),
+                    Err(error) => format!("{error:#}"),
+                };
+                assert!(
+                    error.contains("startup exceeded CPU time limit of 1000 ms"),
+                    "attempt {attempt}: startup spin must end via the startup CPU watchdog, \
+                     floored at one second: {error}"
+                );
+            }
+        });
+    }
+
+    /// A start that makes progress under the CPU limit (even with wall-clock
+    /// scheduling delays) still loads; the watchdog measures CPU time, not
+    /// wall time.
+    #[test]
+    fn progressing_start_completes_under_the_startup_cpu_watchdog() {
+        on_engine_thread(|| {
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src:
+                    "const x = Array.from({ length: 4000 }, (_, i) => i).reduce((a, b) => a + b, 0);
+                      export default { fetch() { return new Response(String(x)); } };"
+                        .to_string(),
+                script_name: "startup-progress".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
+                invocation_limits: None,
+                vars: Vec::new(),
+                node: String::new(),
+                modules: Vec::new(),
+                compat: Compat::default(),
+            })
+            .with_cpu_limit(1000);
+            Worker::load_config(Arc::new(config)).expect("progressing start loads under the limit");
+        });
+    }
+
+    /// A tiny per-request `cpu_ms` does not shrink the startup budget below
+    /// Cloudflare's separate one-second global-scope allowance.
+    #[test]
+    fn startup_budget_is_floored_above_a_small_request_cpu_limit() {
+        on_engine_thread(|| {
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src: "let n = 0;
+                      for (let i = 0; i < 3e7; i++) n += i;
+                      export default { fetch() { return new Response(String(n)); } };"
+                    .to_string(),
+                script_name: "startup-floor".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
+                invocation_limits: None,
+                vars: Vec::new(),
+                node: String::new(),
+                modules: Vec::new(),
+                compat: Compat::default(),
+            })
+            .with_cpu_limit(10);
+            Worker::load_config(Arc::new(config))
+                .expect("startup work beyond a 10 ms request budget still loads");
+        });
+    }
+
+    #[test]
+    fn wasm_importing_builtin_namespace_fails_at_load() {
+        on_engine_thread(|| {
+            let modules = vec![(
+                "builtin.wasm".to_string(),
+                ModuleSource::Wasm(crate::wasm_builtins::wasm_importing_builtin().into()),
+            )];
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src: "export default { fetch() { return new Response('ok'); } }".to_string(),
+                script_name: "wasm-builtin".to_string(),
+                do_classes: Vec::new(),
+                bindings: Vec::new(),
+                r2_bindings: Vec::new(),
+                d1_bindings: Vec::new(),
+                kv_bindings: Vec::new(),
+                artifacts_bindings: Vec::new(),
+                queue_bindings: Vec::new(),
+                queue_consumers: Vec::new(),
+                workflow_bindings: Vec::new(),
+                ai_binding: None,
+                send_email_bindings: Vec::new(),
+                version_metadata: None,
+                oidc_tokens: Vec::new(),
+                federated_credentials: Vec::new(),
+                version: String::new(),
+                invocation_limits: None,
+                vars: Vec::new(),
+                node: String::new(),
+                modules,
+                compat: Compat::default(),
+            });
+            let error = match Worker::load_config(Arc::new(config)) {
+                Ok(_) => panic!("wasm builtin imports must fail at compile/link"),
+                Err(error) => error,
+            };
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("wasm:js-string") && text.contains("wasm_esm_integration_builtins"),
+                "{text}"
+            );
+        });
+    }
+
+    #[test]
+    fn release_rpc_signals_for_heap_purges_only_retired_owner_and_wakes_subscribers() {
+        let retired = cello_logic::isolate::HeapId::new(9_000_001);
+        let survivor = cello_logic::isolate::HeapId::new(9_000_002);
+        let retired_signal = super::next_request_id();
+        let survivor_signal = super::next_request_id();
+        let sub_id = super::next_request_id();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let mut live_subs = std::collections::HashMap::new();
+            live_subs.insert(sub_id, tx);
+            let mut signals = super::rpc_signals().lock().unwrap();
+            signals.insert(
+                retired_signal,
+                super::RpcSignalEntry {
+                    owner: Some(retired),
+                    state: super::RpcSignalState::Live(live_subs),
+                },
+            );
+            signals.insert(
+                survivor_signal,
+                super::RpcSignalEntry {
+                    owner: Some(survivor),
+                    state: super::RpcSignalState::Live(std::collections::HashMap::new()),
+                },
+            );
+        }
+
+        super::release_rpc_signals_for_heap(retired);
+
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(None),
+            "live subscriber receives None when owning isolate retires"
+        );
+        let mut signals = super::rpc_signals().lock().unwrap();
+        assert!(!signals.contains_key(&retired_signal));
+        assert!(signals.contains_key(&survivor_signal));
+        signals.remove(&survivor_signal);
+    }
+
+    #[test]
+    fn text_decoders_refuse_admission_past_cap_without_evicting_active_streams() {
+        let mut decoders = super::TextDecoders::default();
+        for id in 1..=(super::MAX_TEXT_DECODERS as u64) {
+            assert!(decoders.try_admit(id, encoding_rs::UTF_8.new_decoder()));
+        }
+        // Admission past the cap is refused and does NOT evict decoder #1.
+        assert!(!decoders.try_admit(
+            (super::MAX_TEXT_DECODERS as u64) + 1,
+            encoding_rs::UTF_8.new_decoder()
+        ));
+        assert!(
+            decoders.remove(1).is_some(),
+            "existing active streaming decoder #1 must remain intact"
+        );
+        // After freeing one slot, a new decoder is admitted cleanly.
+        assert!(decoders.try_admit(
+            (super::MAX_TEXT_DECODERS as u64) + 1,
+            encoding_rs::UTF_8.new_decoder()
+        ));
+    }
+}

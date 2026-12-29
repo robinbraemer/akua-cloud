@@ -1,0 +1,115 @@
+---
+title: Containers
+description: Run OCI containers alongside Durable Objects using Docker or Podman, with nftables egress fencing and optional gVisor/Kata isolation.
+---
+
+{/* Modified by Ryuz Corp (Cello): ctx.container.images; fence node-netns exception; exec kill delivery; keep_on_restart, guest_root, sizes of their own. */}
+
+:::warning[Experimental]
+Containers are experimental in Cello. Configuration keys, `ctx.container` methods, and defaults may change between releases. Container disks are ephemeral—store persistent state in the Durable Object or another binding.
+:::
+
+A Durable Object can start, call over TCP/HTTP/WebSocket, and stop one OCI container on the node that owns the cell. Both `@cloudflare/containers` and `@cloudflare/sandbox` run as published.
+
+## Minimal example
+
+Full source: [`examples/container`](https://github.com/ryuzcorp/cello/tree/main/examples/container) (also see [`examples/sandbox`](https://github.com/ryuzcorp/cello/tree/main/examples/sandbox)).
+
+{/* cello-example: container */}
+
+```jsonc
+// wrangler.jsonc
+{
+  "containers": [
+    { "class_name": "MyContainer", "image": "./Dockerfile", "instance_type": "basic" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "MY_CONTAINER", "class_name": "MyContainer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MyContainer"] }]
+}
+```
+
+```js
+// index.js
+import { Container, getContainer } from "@cloudflare/containers";
+
+export class MyContainer extends Container {
+  defaultPort = 8080;
+  sleepAfter = "2m";
+}
+
+export default {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    if (pathname.startsWith("/container/")) {
+      return getContainer(env.MY_CONTAINER, pathname).fetch(request);
+    }
+    return new Response("Try /container/<name>\n");
+  },
+};
+```
+
+## Supported `ctx.container` API
+
+- **`start({ entrypoint, env, enableInternet, labels, image })`** — starts the container (`images.default` is the single deployed image per class).
+- **`running` / `monitor()`** — checks engine state and awaits container exit.
+- **`destroy()` / `signal(sig)`** — stops or signals the container.
+- **`getTcpPort(port).fetch()` / `.connect()`** — sends HTTP/WebSocket (`101`) or raw TCP requests to any container port. An object may return the `101` as its own response: the client is then connected to the container.
+- **`exec()`** — runs a command inside the container (`kill()` and abort signals match the whole `CELLO_EXEC_ID` environ entry via `tr`+`grep -x`, requiring `sh`, `tr`, `grep`, and `/proc`; a kill that signals nothing is an error logged as `container_exec_kill_failed`, never a silent no-op). On Podman with host AppArmor the containers run under the `cello-default` profile (loaded at fence install), because the stock `containers-default` profile denies the scan and the signals.
+- **`setInactivityTimeout(ms)`** — sets the idle window (default `10` minutes).
+
+## Building and running images
+
+- **Deploy:** `cello deploy` builds Dockerfiles or pulls images using `docker` on `PATH` (or `CELLO_DOCKER`; Podman works) for `linux/amd64` (`CELLO_CONTAINER_PLATFORM` overrides). Images upload deduplicated to `deploy/images/<key>.tar` alongside `cello-fence`; nodes load them from the bucket and never contact a registry.
+- **Host engine:** Each node serving a container class needs a Docker or Podman daemon on a `unix://` socket (`DOCKER_HOST` or default socket). Nodes without a daemon skip container classes and serve all other classes normally.
+
+## The isolation boundary
+
+By default, containers share the host kernel with all Linux capabilities dropped, `no-new-privileges`, default seccomp, a 1,024-process limit, an orphan-reaping PID 1 init, and no container-to-container networking.
+
+- **Network fence (`cello-fence`):** Before starting any container, Cello installs nftables rules blocking access to the host node, peers, RFC 1918 private networks, CGNAT (`100.64/10`), and IPv4/IPv6 link-local & ULA ranges. `enableInternet: false` attaches to an internal no-egress bridge.
+- **Node-in-container setups:** If `cello` itself runs in a container on a private bridge sharing the host daemon, set `CELLO_FENCE_NODE_NETNS=auto` (plus `CELLO_FENCE_NODE_ADDRS` if IPs are not auto-discovered) to allow `established,related` reply packets back to the node.
+- **Stronger kernel isolation:** Set `CELLO_CONTAINER_RUNTIME` (or per-class `runtime` in `wrangler.jsonc`) to `runsc` (gVisor) or `kata`. Named runtimes write `/etc/resolv.conf` with `1.1.1.1`/`1.0.0.1` (override via `CELLO_CONTAINER_DNS`).
+
+- **Root inside a virtual machine (`guest_root`):** A container that runs containers of its own, such as a Kubernetes node, can set `"guest_root": true` on its `containers` entry. It then gets all capabilities, no seccomp or AppArmor filter, no masked or read-only kernel paths, and no process ceiling. It is never `Privileged`, so it gets no host devices. Cello starts such a class only under a runtime listed in `CELLO_CONTAINER_VM_RUNTIMES` (default `kata,io.containerd.kata.v2`), because on a shared kernel these rights would be the host's. The list is the operator's statement that a runtime boots a virtual machine per container; Cello does not verify it.
+
+## Resources, sleep, and limits
+
+- **`instance_type`:** Supports `lite`/`dev` (default: 1/16 CPU, 256 MiB), `basic`, `standard-1`/`standard`, `standard-2`, `standard-3`, and `standard-4` (matching [Cloudflare's CPU/RAM tiers](https://developers.cloudflare.com/containers/platform/limits/); disk caps are not enforced). Or state the size: `{ "vcpu": 2, "memory_mib": 8192, "disk_mb": 20000 }`, without Cloudflare's bounds and with `disk_mb` not enforced.
+- **Memory accounting:** Running container caps count against the node's committed memory—size the node memory limit above your largest instance type plus headroom. `reserved_memory_mib` in a stated size sets aside less than the cap and overcommits the difference.
+- **Volumes:** A Dockerfile's `VOLUME` paths get a disk of their own that ends with the container.
+- **Idle & migration:** Idle cell eviction keeps the container alive until `inactivityTimeout`; moving the cell to another node destroys the container, and so does restarting the node unless the class sets `keep_on_restart`.
+- **`max_instances`:** Enforced across the fleet via shared capacity samples (converges within one refresh; not enforced in `cello dev`).
+
+## Keep containers across a node restart
+
+`"keep_on_restart": true` on a `containers` entry leaves the class's containers running while the `cello` process of the same node restarts, whether it stopped with `handoff=preserve`, crashed, or fenced itself. The next process reads each object's owner record in the bucket:
+
+- The object is still this node's: the container is adopted, counts against the node's memory at once, and `ctx.container.running` is `true` when the object wakes.
+- Another node owns the object, or nobody does: the container is destroyed.
+- The record cannot be read: the container stays and the record is read again every 5 seconds.
+
+Until its object wakes, a kept container lives for the inactivity window (10 minutes after a restart), so an object that nobody calls needs an alarm. Sockets and `exec()` processes the object held end with the old process; open them again when the object wakes.
+
+For a planned restart, ask the other nodes to wait. Without `hold_ms` they take the objects over as soon as the lease of the stopped node expires, and the kept containers are destroyed:
+
+```sh
+curl -X POST 'http://127.0.0.1:9877/shutdown?handoff=preserve&hold_ms=30000'
+```
+
+:::warning[A kept container runs unsupervised while the node is down]
+If another node takes the object over meanwhile, it starts a second container, and the first one runs until the stopped node is back and reads the record. If the bucket stays unreachable after the restart, it runs until the end of the inactivity window. A workload that must never run twice needs its own deadline inside the container.
+:::
+
+`SIGTERM` is a handoff: the objects move to other nodes and their containers are destroyed, kept or not. Without a bucket, as in `cello dev`, a restart always starts clean.
+
+## Differences from Cloudflare
+
+| Area | Cello behavior |
+| --- | --- |
+| Config keys | Accepts `class_name`, `image`, `name`, `instance_type`, `max_instances`, and Cello-specific `runtime`, `keep_on_restart`, `guest_root`. |
+| Placement | Always co-located on the cell's owning node. |
+| Unavailable | `inspect()`, `snapshotDirectory()`, `snapshotContainer()`, outbound interception, and `hardTimeout` enforcement (validated `> 0`, then ignored). |
+| macOS dev | Uses published `EXPOSE` ports; `enableInternet: false` has no effect on macOS. |
+| Logging | Watch node logs for `container_start_failed` and `container_exec_kill_failed`. |

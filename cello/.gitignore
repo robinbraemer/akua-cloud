@@ -1,0 +1,10 @@
+.DS_Store
+.cello/
+/target/
+.dev.vars
+node_modules/
+
+__pycache__/
+.blume/
+dist/
+.env.local

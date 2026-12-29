@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" aria-labelledby="t d">
+<title id="t">What happens when a server dies</title>
+<desc id="d">First, server 1 owns an object and server 2 keeps a copy of its writes. Then server 1 dies and its lease runs out. After about six seconds server 2 owns the object and continues with every confirmed write.</desc>
+<style>
+svg{--ink:#e6edf3;--soft:#9198a1;--line:#6e7681;--fill:#161b22;--paper:#0d1117;--go:#4cc3cc;--gofill:#0f2b2e;--bad:#ff8b73}
+text{font:14px ui-sans-serif,-apple-system,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink)}
+.b{font-weight:600}.s{fill:var(--soft);font-size:12.5px}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.g{fill:var(--go)}.r{fill:var(--bad)}.c{text-anchor:middle}.e{text-anchor:end}
+.box{fill:var(--fill);stroke:var(--line);stroke-width:1.2}.in{fill:var(--paper);stroke:var(--line);stroke-width:1.2}
+.ak{fill:var(--gofill);stroke:var(--go);stroke-width:1.2}
+.o{fill:var(--go)}.k{fill:none;stroke:var(--go);stroke-width:1.6}
+.w{fill:none;stroke:var(--line);stroke-width:1.4}.t{fill:none;stroke:var(--go);stroke-width:1.8}
+.d{stroke-dasharray:5 4}.x{fill:none;stroke:var(--bad);stroke-width:2.4;stroke-linecap:round}.off{fill:none;stroke:var(--line);stroke-width:1.2;stroke-dasharray:4 4}
+.hw{fill:var(--line)}.ht{fill:var(--go)}
+</style>
+<defs>
+<marker id="w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path class="hw" d="M0 0 8 4 0 8z"/></marker>
+<marker id="g" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path class="ht" d="M0 0 8 4 0 8z"/></marker>
+</defs>
+<text class="b" x="20" y="26">Both run</text><text class="s" x="20" y="46">0 s</text>
+<text class="b" x="320" y="26">Server 1 loses power</text><text class="s" x="320" y="46">the next 5 s</text>
+<text class="b" x="620" y="26">Server 2 takes over</text><text class="s" x="620" y="46">after about 6 s</text>
+<rect class="box" x="20" y="62" width="110" height="104" rx="8"/><text class="s" x="34" y="84">Server 1</text><rect class="o" x="60" y="104" width="30" height="30" rx="6"/>
+<rect class="box" x="150" y="62" width="110" height="104" rx="8"/><text class="s" x="164" y="84">Server 2</text><rect class="k" x="191" y="105" width="28" height="28" rx="6"/>
+<path class="t" d="M92 119H188" marker-end="url(#g)"/>
+<rect class="off" x="320" y="62" width="110" height="104" rx="8"/><text class="s" x="334" y="84">Server 1</text><path class="x" d="M362 106l26 26m0-26-26 26"/>
+<rect class="box" x="450" y="62" width="110" height="104" rx="8"/><text class="s" x="464" y="84">Server 2</text><rect class="k" x="491" y="105" width="28" height="28" rx="6"/>
+<rect class="off" x="620" y="62" width="110" height="104" rx="8"/><text class="s" x="634" y="84">Server 1</text>
+<rect class="box" x="750" y="62" width="110" height="104" rx="8"/><text class="s" x="764" y="84">Server 2</text><rect class="o" x="790" y="104" width="30" height="30" rx="6"/>
+<path class="w" d="M75 166V206" marker-end="url(#w)"/><path class="w d" d="M505 166V206"  marker-end="url(#w)"/><path class="w" d="M805 166V206" marker-end="url(#w)"/>
+<rect class="box" x="20" y="208" width="240" height="34" rx="8"/><text class="s" x="34" y="230">bucket: owner is Server 1</text>
+<rect class="box" x="320" y="208" width="240" height="34" rx="8"/><text class="s" x="334" y="230">bucket: the lease runs out</text>
+<rect class="box" x="620" y="208" width="240" height="34" rx="8"/><text class="s" x="634" y="230">bucket: owner is Server 2</text>
+<text class="s" x="20" y="268">Every write is on two disks</text><text class="s" x="20" y="285">before it is confirmed.</text>
+<text class="s" x="320" y="268">Requests to this object wait.</text><text class="s" x="320" y="285">No write is confirmed meanwhile.</text>
+<text class="s" x="620" y="268">All confirmed writes are there.</text><text class="s" x="620" y="285">Server 1 may come back any time.</text>
+</svg>

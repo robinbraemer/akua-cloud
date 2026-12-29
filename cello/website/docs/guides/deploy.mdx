@@ -1,0 +1,141 @@
+---
+title: Deploy an application
+description: Bundle and upload a Wrangler project to your fleet bucket, roll out live traffic, and stage versions.
+---
+
+Deploy any Wrangler project directly to your fleet bucket with `cello deploy`. Running nodes adopt the new release in place without restarting.
+
+**Prerequisite:** Make sure the self-contained `esbuild` binary is on `PATH` (or use the official Docker image, which ships it at `/usr/local/bin/esbuild`). Asset-only projects need no bundler.
+
+## Deploy to the fleet bucket
+
+```sh
+cello deploy . \
+  --bucket "$CELLO_BUCKET" \
+  --endpoint "$S3_ENDPOINT" \
+  --region "$AWS_REGION"
+```
+
+`cello deploy` supports module Workers, Durable Object bindings, service bindings, variables, deploy-time secrets, cron triggers, D1, KV, queues, R2, workflows, OIDC tokens and federated credentials, WebAssembly modules, and static assets. Unknown Wrangler keys stop the deploy. Every node verifies each module's SHA-256 digest before building. See [Cloudflare compatibility](/reference/cloudflare-compat) for the full list.
+
+### Deploy-time secrets
+
+Pass `--secrets-file PATH` to upload secrets without committing them to your Wrangler config. The file is either a JSON object of string values or a dotenv file matching Wrangler's dotenv parser:
+
+```sh
+cello deploy . --secrets-file .secrets.json --bucket "$CELLO_BUCKET"
+```
+
+Each entry becomes a `secret_text` binding readable as `env.NAME`, exactly like a variable. An entry overrides a config `vars` entry of the same name; a collision with any other binding stops the deploy. Missing or unreadable files, malformed JSON, files with no parseable dotenv entries, non-string non-null JSON values, invalid binding names, and `CELLO_NODE` stop the deploy with an error that names only the path, key, or line number. JSON `null` entries are dropped, matching Wrangler.
+
+Dotenv files accept `export`, `KEY=value` or `KEY: value`, quoted values, inline comments, and `$VAR`/`${VAR}` expansion (including `:-`/`-`/`:+`/`+` defaults) from earlier entries and the process environment. The process environment overrides same-named file entries, so only pass a trusted dotenv file and prefer JSON when values must stay literal.
+
+Secrets of the currently active deployment that the file does not mention are inherited, matching Wrangler's `keep_secrets` behavior: deploying without `--secrets-file` keeps existing secrets, and a binding your config now declares owns its name. Values are never printed: `--dry-run`, `--json`, progress reports, and error messages show secret binding names only. `--dry-run` includes inherited secrets in the printed version only when a bucket is supplied (`--bucket` or `CELLO_BUCKET`); without one it computes the version from explicit `--secrets-file` entries only.
+
+Asset-only projects ignore deploy-time secrets as they do `vars`, and an asset-only deployment carries no `secret_text` bindings. In a worker → asset-only → worker sequence, the next worker deploy inherits from the currently active asset-only deployment, so earlier secrets are dropped instead of being resurrected; redeploy them with `--secrets-file` or activate an older worker version.
+
+### Manage and remove secrets
+
+`cello secret` edits the script's active deployment in the fleet bucket (the same resolution serving uses). Select the script with `--name SCRIPT` or `--script SCRIPT`, else from `--config PATH` or the Wrangler config in the working directory:
+
+```sh
+cello secret list --name app --bucket "$CELLO_BUCKET"
+printf %s "$TOKEN" | cello secret put TOKEN --name app --bucket "$CELLO_BUCKET"
+cello secret delete TOKEN --name app --bucket "$CELLO_BUCKET"
+```
+
+- `list` prints secret names only, never values. It accepts an optional positional `SCRIPT`, `--format json|pretty`, and `--json`.
+- `put KEY` reads the value from stdin, never from an argument; trailing whitespace is trimmed as in Wrangler. It creates and activates a new immutable version with the value updated or added. `put` replaces a `plain_text` config var of the same name, and refuses collisions with any other binding kind.
+- `delete KEY` creates and activates a new version identical to the active deployment except that the `secret_text` binding is removed. Deleting an unknown name, an asset-only deployment, or a script with no active deployment fails cleanly. The next deploy no longer inherits the deleted secret.
+
+:::warning[Secret values are stored in plaintext in the fleet bucket]
+Cello stores each secret value in plaintext in the `secret_text` binding's `text` field of the version manifest: `deploy/<script>/<version>/manifest.json` (`raw_metadata.bindings`). Anyone with bucket read access — including every serving node's deployment credential — can read those values. Cello adds no separate encryption: configure bucket encryption, access policy, logging, replication, and backups as secret-bearing infrastructure.
+
+Immutable versions are never rewritten. `cello secret put` and `cello secret delete` create new versions, and **old versions still contain the old value** until discarded. To purge a value from the fleet bucket, delete it from the serving version and discard every retained version whose manifest contains it:
+
+```sh
+# 1. Activate a serving version without the value.
+cello secret delete TOKEN --name app --bucket "$CELLO_BUCKET"
+
+# 2. List retained versions, including older ones that still contain TOKEN.
+cello versions app --bucket "$CELLO_BUCKET"
+
+# 3. Discard every older version that contained the value (repeat per VERSION).
+cello discard app=VERSION --bucket "$CELLO_BUCKET"
+```
+
+`cello discard` refuses a version any pointer still names. If it refuses an older version, first activate the clean version (`cello activate app=<clean-version> --bucket "$CELLO_BUCKET"`), let nodes adopt it, then discard and re-check. Bucket-provider versioning, replication, backups, and copies outside Cello are not scrubbed by `cello discard`.
+:::
+
+`cello activate app=<older-version>` serves exactly that immutable version, including its snapshot of secret values — rollback re-exposes deleted or rotated secrets from the older manifest. `cello secret list` shows the names in the active deployment; review version history before rolling back.
+
+:::warning[Upgrade every node before deploying secrets]
+A deployment carrying `secret_text` bindings requires the `secret-text-v1` feature (Cello `0.4.3+`). Upgrade every fleet node first.
+:::
+
+### Read confinement and monorepos
+
+On Linux, `cello deploy` runs `esbuild` under Landlock so reads stay confined to the project directory. Imports, source maps, or `tsconfig.json` `extends` outside the project fail as missing files.
+
+If your project lives inside a monorepo (for example, `node_modules` sits in a parent directory), pass `--read-root` on the command line (repeatable):
+
+```sh
+cello deploy ./apps/api --read-root . --bucket "$CELLO_BUCKET"
+```
+
+:::warning[Watch Dockerfile contexts with `--read-root`]
+A container Dockerfile uses its own directory as the build context. Do not place a Dockerfile directly at a broad `--read-root` directory, or the entire root is sent to the container builder.
+:::
+
+If the host kernel lacks Landlock, Cello warns and runs `esbuild` unconfined while still checking bundled files against the project and read roots.
+
+### Export source maps
+
+Pass `--sourcemap PATH` to save the Worker's external source map locally for stack-trace symbolication (either the `esbuild` output map or a `no_bundle` sibling `<entry>.map`):
+
+```sh
+cello deploy . --sourcemap dist/worker.js.map --bucket "$CELLO_BUCKET"
+```
+
+The uploaded deployment bytes are identical with or without `--sourcemap`. Asset-only and Python projects warn and write nothing. Sibling maps that are symlinks, larger than 64 MiB, outside the project root, or not valid v3 source maps are skipped with a warning.
+
+## How nodes adopt a release
+
+Running nodes do not restart on deploy. Each node polls `deploy/current.json` every `CELLO_DEPLOY_POLL_S` seconds (default `30`) and adopts the new deployment in place. To trigger adoption immediately, send `POST /reload` to the node's internal listener.
+
+- **In-flight requests** finish on the previous deployment.
+- **Broken deployments** are rejected; the previous deployment continues serving and the error appears in node logs and the `/reload` response.
+- **Inactive Durable Objects** run the new code on their next activation.
+- **Resident Durable Objects** swap to the new code once active requests, alarms, and non-hibernatable WebSockets finish, preserving storage and hibernatable WebSockets.
+- **Force cutoff:** After `CELLO_DEPLOY_MAX_AGE_S` seconds (default `60`; `0` forces immediately), Cello cancels remaining work and closes regular WebSockets with code `1012` to complete the cutover.
+
+:::tip[Keep adjacent versions compatible]
+During a cutover, a Worker on one version can call a Durable Object still on the previous version. Ensure adjacent versions accept each other's RPC and fetch payloads.
+:::
+
+Check which deployment each resident object is running via `GET /state` on the internal listener.
+
+## Stage, inspect, and activate versions
+
+Upload a version without sending live traffic to it by passing `--no-activate`. This lets you run schema migrations against real data before activating the new code:
+
+```sh
+# 1. Upload without activating (prints VERSION)
+cello deploy . --bucket "$CELLO_BUCKET" --no-activate
+
+# 2. Run a migration endpoint on the staged code
+cello invoke app=VERSION --path /migrate --method POST --bucket "$CELLO_BUCKET"
+
+# 3. Switch live traffic to the new version
+cello activate app=VERSION --bucket "$CELLO_BUCKET"
+```
+
+Useful version management commands:
+
+| Command | What it does |
+| --- | --- |
+| `cello versions [SCRIPT]` | Lists deployed versions (marking `current`) and reports what each node is serving (`stale` or `unknown`). |
+| `cello activate SCRIPT=VERSION` | Points the fleet at the named version(s). |
+| `cello discard SCRIPT=VERSION` | Deletes an unreferenced staged version from the bucket. |
+
+See [Stage versions](/guides/staged-versions) for the full `cello invoke` contract and the [CLI reference](/reference/cli) for all flags.

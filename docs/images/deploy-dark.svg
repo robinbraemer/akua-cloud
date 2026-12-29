@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 290" width="880" height="290" role="img" aria-labelledby="t d">
+<title id="t">How a deploy works</title>
+<desc id="d">The laptop packs the app and sends it to any server. That server uploads it to the bucket, where it does not count yet, and rehearses it. If it does not start, nothing has changed. If it does, a single write in the bucket makes it count for all servers.</desc>
+<style>
+svg{--ink:#e6edf3;--soft:#9198a1;--line:#6e7681;--fill:#161b22;--paper:#0d1117;--go:#4cc3cc;--gofill:#0f2b2e;--bad:#ff8b73}
+text{font:14px ui-sans-serif,-apple-system,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink)}
+.b{font-weight:600}.s{fill:var(--soft);font-size:12.5px}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.g{fill:var(--go)}.r{fill:var(--bad)}.c{text-anchor:middle}.e{text-anchor:end}
+.box{fill:var(--fill);stroke:var(--line);stroke-width:1.2}.in{fill:var(--paper);stroke:var(--line);stroke-width:1.2}
+.ak{fill:var(--gofill);stroke:var(--go);stroke-width:1.2}
+.o{fill:var(--go)}.k{fill:none;stroke:var(--go);stroke-width:1.6}
+.w{fill:none;stroke:var(--line);stroke-width:1.4}.t{fill:none;stroke:var(--go);stroke-width:1.8}
+.d{stroke-dasharray:5 4}.x{fill:none;stroke:var(--bad);stroke-width:2.4;stroke-linecap:round}.off{fill:none;stroke:var(--line);stroke-width:1.2;stroke-dasharray:4 4}
+.hw{fill:var(--line)}.ht{fill:var(--go)}
+</style>
+<defs>
+<marker id="w" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path class="hw" d="M0 0 8 4 0 8z"/></marker>
+<marker id="g" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path class="ht" d="M0 0 8 4 0 8z"/></marker>
+<marker id="r" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" orient="auto" markerUnits="userSpaceOnUse"><path class="r" d="M0 0 8 4 0 8z"/></marker>
+</defs>
+<rect class="ak" x="20" y="40" width="150" height="84" rx="8"/><text class="b" x="36" y="68">1  Pack</text><text class="s" x="36" y="90">your laptop builds</text><text class="s" x="36" y="107">and sends the app</text>
+<rect class="box" x="220" y="40" width="150" height="84" rx="8"/><text class="b" x="236" y="68">2  Upload</text><text class="s" x="236" y="90">to the bucket, but it</text><text class="s" x="236" y="107">does not count yet</text>
+<rect class="box" x="420" y="40" width="170" height="84" rx="8"/><text class="b" x="436" y="68">3  Rehearse</text><text class="s" x="436" y="90">start it with all others,</text><text class="s" x="436" y="107">no visitor sees it</text>
+<rect class="ak" x="690" y="40" width="170" height="84" rx="8"/><text class="b" x="706" y="68">4  Count</text><text class="s" x="706" y="90">one write in the bucket,</text><text class="s" x="706" y="107">for all servers</text>
+<path class="t" d="M170 82H218" marker-end="url(#g)"/><path class="t" d="M370 82H418" marker-end="url(#g)"/><path class="t" d="M590 82H688" marker-end="url(#g)"/><text class="s c g" x="638" y="72">it starts</text>
+<path class="x" style="stroke-width:1.6;stroke-linecap:butt" marker-end="url(#r)" d="M505 124V174"/><text class="s r" x="517" y="154">it does not start</text>
+<rect class="box" x="420" y="176" width="170" height="64" rx="8"/><text class="b" x="436" y="203">Nothing changed</text><text class="s" x="436" y="223">the old version runs on</text>
+<path class="w" d="M775 124V174" marker-end="url(#w)"/><rect class="box" x="690" y="176" width="170" height="64" rx="8"/><text class="b" x="706" y="203">All servers switch</text><text class="s" x="706" y="223">other apps do not restart</text>
+<text class="s" x="20" y="198">Any server can do this, several at once.</text><text class="s" x="20" y="216">If somebody was faster in step 4,</text><text class="s" x="20" y="234">it starts again at step 3, with both.</text>
+<text class="s" x="20" y="274">There is no leading server, and never anything to roll back.</text>
+</svg>

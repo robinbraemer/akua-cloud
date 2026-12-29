@@ -1,0 +1,155 @@
+---
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { tabsList, tabsTab } from "coatx/tabs";
+import { PIPELINE_STAGES } from "./copy";
+import { join, s, sx } from "./styles";
+
+const INSTALL_METHODS = [
+  {
+    id: "mise",
+    label: "mise",
+    command: "mise use -g github:ryuzcorp/cello",
+  },
+  {
+    id: "docker",
+    label: "docker",
+    command: "docker run --rm ghcr.io/ryuzcorp/cello:latest --version",
+  },
+  {
+    id: "binary",
+    label: "binary",
+    command: "curl -fsSL https://cello.ryuzcorp.com/install.sh | sh",
+  },
+] as const;
+---
+
+<section class={sx(s.heroSection)} aria-labelledby="cl-hero-title">
+  <div class={sx(s.wrap)}>
+    <div class={sx(s.heroHead)}>
+      <span class={join(badge({ variant: "outline" }), sx(s.eyebrowPill))}>
+        v0.8.0 · Apache-2.0 · Zero control plane
+      </span>
+
+      <h1 id="cl-hero-title" class={sx(s.h1)}>
+        Durable Objects on your own Linux fleet.
+      </h1>
+
+      <p class={sx(s.heroLede)}>
+        Run the Cloudflare Workers application you already have from your
+        existing <code class={sx(s.inlineCode)}>wrangler.json</code>. Each
+        Durable Object becomes a single-writer SQLite cell backed by your own
+        S3, R2, GCS, or Azure bucket — no Cloudflare account, no etcd, no Raft.
+      </p>
+
+      <div class={sx(s.heroActions)}>
+        <a
+          href="/quickstart"
+          class={join(button({ variant: "default" }), sx(s.btnBrand))}
+        >
+          Start 15-min quickstart →
+        </a>
+        <a
+          href="/install"
+          class={join(button({ variant: "outline" }), sx(s.btnOutline))}
+        >
+          Read the docs
+        </a>
+      </div>
+
+      <div class={sx(s.installStrip)} data-install-strip>
+        <div class={sx(s.installTabs)}>
+          <div
+            role="tablist"
+            aria-label="Install method"
+            class={tabsList()}
+          >
+            {
+              INSTALL_METHODS.map((method, index) => (
+                <button
+                  type="button"
+                  role="tab"
+                  id={`install-tab-${method.id}`}
+                  aria-selected={index === 0 ? "true" : "false"}
+                  aria-controls="install-command"
+                  tabindex={index === 0 ? 0 : -1}
+                  data-install-tab={method.id}
+                  data-install-command={method.command}
+                  class={tabsTab()}
+                >
+                  {method.label}
+                </button>
+              ))
+            }
+          </div>
+        </div>
+        <pre
+          id="install-command"
+          role="tabpanel"
+          aria-labelledby="install-tab-mise"
+          class={sx(s.installPre)}
+          data-install-panel
+          tabindex="0"
+        ><span class={sx(s.installDollar)}>$</span><code data-install-cmd>{INSTALL_METHODS[0].command}</code></pre>
+        <button
+          type="button"
+          class={sx(s.installCopyBtn)}
+          data-install-copy
+        >
+          Copy
+        </button>
+      </div>
+
+      <p class={sx(s.heroFootNote)}>
+        Linux amd64 &amp; arm64 · Signed SLSA provenance · mise default, Docker
+        or binary
+      </p>
+    </div>
+
+    <div class={sx(s.pipelineCard)} aria-label="How a request flows through a Cello fleet">
+      <div class={sx(s.pipelineBar)}>
+        <p class={sx(s.pipelineTitle)}>
+          REQUEST LIFECYCLE · ONE CELL, ONE WRITER, ONE BUCKET
+        </p>
+        <span class={sx(s.pipelineBadge)}>
+          No consensus service · Conditional object-store writes only
+        </span>
+      </div>
+
+      <div class={sx(s.pipelineGrid)}>
+        {
+          PIPELINE_STAGES.map((stage) => (
+            <div class={sx(s.pipelineStage)}>
+              <div class={sx(s.stageHead)}>
+                <span class={sx(s.stageStep)}>{stage.step}</span>
+                <span class={sx(s.stageMetric)}>{stage.metric}</span>
+              </div>
+              <h2 class={sx(s.stageTitle)}>{stage.title}</h2>
+              <p class={sx(s.stageDesc)}>{stage.desc}</p>
+              <code class={sx(s.stageCode)}>{stage.code}</code>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class={sx(s.pipelineFooter)}>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>5,073 / s</strong>
+          <span class={sx(s.statLbl)}>DO SQLite writes (3.3× celld)</span>
+        </span>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>62 MB</strong>
+          <span class={sx(s.statLbl)}>idle RSS (~0.38 MB / cell)</span>
+        </span>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>~$0.02</strong>
+          <span class={sx(s.statLbl)}>/ resident cell-mo (2,500 / 8 GB)</span>
+        </span>
+        <span class={sx(s.pipelineStat)}>
+          <strong class={sx(s.statVal)}>420 / 420</strong>
+          <span class={sx(s.statLbl)}>workerd-diff cases</span>
+        </span>
+      </div>
+    </div>
+  </div>
+</section>

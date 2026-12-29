@@ -1,0 +1,6 @@
+# The tests of cello contain made-up keys and a certificate for localhost, all published by its authors.
+[extend]
+useDefault = true
+
+[[allowlists]]
+paths = ['''^cello/crates/cello/tests/''', '''^cello/tools/workerd-diff/''']

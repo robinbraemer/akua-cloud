@@ -1,0 +1,82 @@
+# Operations
+
+`akua` on the laptop is the place to look. It asks whichever server answers first.
+
+```sh
+akua            # what runs, may a server fail, what is there to do
+akua --json     # the same for programs and agents
+```
+
+The JSON has `state`, `summary`, `apps`, `may_lose_a_server`, `servers` and `todo`. Each entry in `todo` has a text and, where there is one, the command. `state` is one of `no-cloud`, `no-server-answers`, `no-app`, `app-starting`, `app-running`.
+
+## Commands
+
+| Command | Where | What it does |
+| --- | --- | --- |
+| `akua` | laptop | Shows the state |
+| `akua up` | Mac | Starts the cloud on this Mac |
+| `akua down` | Mac | Stops it, keeps the data |
+| `sudo akua up …` | server | Makes the server part of the cloud. Safe to repeat |
+| `akua deploy [--env NAME] [FOLDER]` | laptop | Brings an app online |
+| `akua open [APP] [--port N] [--no-browser]` | laptop | Opens an app through an encrypted connection |
+| `akua invite` | laptop | Prints the command for one more server |
+
+`AKUA_HOME` chooses the folder for keys and data on the laptop. The default is `~/.config/akua`.
+
+## Servers
+
+**Add one:** `akua invite` on the laptop, then `sudo ./akua up INVITATION` on the new server. It takes its share of the objects by itself.
+
+**Lose one:** do nothing, or repair it. With two servers, the other one continues after about six seconds. When the lost one returns, it joins again. While only one is left, nothing else may fail. `akua` says so.
+
+**Lose all at once:** when servers come back, everything in the bucket is there. One gap is known: if two servers go down in the same moment and only one returns, the last writes before that, about two seconds, can be missing. They were on the two disks but not yet in the bucket.
+
+**Remove one for good:** there is no command yet. Switch it off, and it stays in the list as gone. It still knows the keys of your bucket, so replace them at your provider and give every remaining server the new ones:
+
+```sh
+sudo AKUA_BUCKET=… S3_ENDPOINT=… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… akua up
+```
+
+**Change the bucket:** not possible yet once apps are online.
+
+**Remove an app:** there is no command yet either.
+
+## Updates
+
+Run the new `akua` on each server with `sudo ./akua up`, one after another. It restarts only what has changed. Wait until `akua` on the laptop says again that a server may fail before you take the next one. Requests wait or fail for a moment and WebSockets reconnect while cello restarts. We have not measured updates under load yet, and updates that run by themselves are planned.
+
+On the Mac, run `akua up` with the new program.
+
+## The bucket
+
+The servers agree through the bucket, so it matters more than any single server.
+
+- **If it is out of reach** for longer than about five seconds, the apps stop and start again when it is back. In our tests nothing confirmed was lost, but visitors notice. Riding this out is planned.
+- **Never delete or change files in it by hand**, and set no rules that delete old files.
+- **There is no backup yet.** Turn on versioning at your provider if it has it, or copy the bucket regularly.
+- **It costs a little even when idle.** cello writes about once a second to say that it is alive. We counted 1.07 writes and 0.42 reads per second and server. At [the prices of R2](https://developers.cloudflare.com/r2/pricing/) that is about 13 dollars a month per server, before the free allowance. This is calculated, not taken from a bill.
+
+## When something is wrong
+
+| What you see | Where to look |
+| --- | --- |
+| No server answers | Is it on? Is UDP 7443 open? On the server: `systemctl status akua akua-cello` |
+| A server stays in "starting" | `journalctl -u akua-cello` there, most often the bucket or a full disk |
+| `akua up` complains about the bucket | Address, keys, and whether the bucket can [write conditionally](https://cello.ryuzcorp.com/guides/storage) |
+| A deploy is refused | The reason is in the message. Nothing has changed, the old version runs |
+| `akua up` on the Mac does not start | `tail ~/.config/akua/cloud/log` |
+| Port 4400 is taken | `akua open --port 4401` |
+
+A full disk was tested on the Mac: nothing is confirmed while it is full, and the cloud returns by itself once there is space, with everything that was confirmed.
+
+## Where things are
+
+| | Mac | Server |
+| --- | --- | --- |
+| Key and list of servers | `~/.config/akua/key`, `servers` | `/var/lib/akua/key`, `cloud.json` |
+| Data | `~/.config/akua/cloud/` | the bucket, with working copies in `/var/lib/akua/cello` |
+| Settings with the keys of the bucket | none | `/etc/akua/cello.env` |
+| Programs | `~/.config/akua/cloud/programm/` | `/opt/akua/` |
+| Log | `~/.config/akua/cloud/log` | `journalctl -u akua -u akua-cello` |
+
+Keep a copy of the key of your laptop. It is the only one that may command your cloud, and there is no second way in yet.

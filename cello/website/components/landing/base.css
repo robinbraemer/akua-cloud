@@ -1,0 +1,50 @@
+@layer coatx;
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "coatx/styles.css" layer(coatx);
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+}
+
+img,
+svg {
+  display: block;
+  max-width: 100%;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+details.cl-faq > summary {
+  list-style: none;
+}
+
+details.cl-faq > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.cl-faq[open] [data-faq-plus] {
+  transform: rotate(45deg);
+}
+
+html[data-theme="dark"] [data-icon-moon] {
+  display: none;
+}
+
+html:not([data-theme="dark"]) [data-icon-sun] {
+  display: none;
+}

@@ -1,0 +1,163 @@
+{
+  "workerd": "workerd 2026-12-11",
+  "pinned": "1.20261211.1",
+  "cases": {
+    "timer": {
+      "afterDisconnectMs": 2035,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "rpc": {
+      "afterDisconnectMs": 2029,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved: slow-done",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "fetch": {
+      "afterDisconnectMs": 2539,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved: helper-slow-body",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "lateWait": {
+      "afterDisconnectMs": 2539,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "afterAwait": true,
+      "signalAtEnd": null,
+      "laps": 0,
+      "done": true,
+      "wuCtxAccepted": true,
+      "wuImportedAccepted": true,
+      "wuCtx": true,
+      "wuImported": true
+    },
+    "svcAbort": {
+      "caller": {
+        "started": true,
+        "signalFired": false,
+        "settled": "rejected: The operation was aborted",
+        "afterAwait": true,
+        "signalAtEnd": false,
+        "laps": 0,
+        "done": true
+      },
+      "callee": [
+        [
+          "svc-start",
+          0
+        ]
+      ]
+    },
+    "stream": {
+      "afterDisconnectMs": 3554,
+      "started": true,
+      "signalFired": false,
+      "settled": null,
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "laps": 2,
+      "done": false
+    },
+    "d1": {
+      "dispatchedToDisconnectMs": 1508,
+      "handlerEntryDelayMs": 0,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "laps": 20000,
+      "done": true,
+      "doneMarker": "present",
+      "signalAtEnd": false,
+      "lapLog": [
+        [
+          "run-start",
+          0
+        ],
+        [
+          "lap-0",
+          12
+        ],
+        [
+          "lap-5000",
+          5412
+        ],
+        [
+          "lap-10000",
+          10587
+        ],
+        [
+          "lap-15000",
+          15955
+        ]
+      ]
+    },
+    "doTimer": {
+      "afterDisconnectMs": 4039,
+      "events": [
+        "do-start",
+        "do-timer-resolved",
+        "do-after aborted=false"
+      ]
+    }
+  },
+  "signalGated": {
+    "compatibilityDate": "2026-11-18",
+    "flag": "enable_request_signal",
+    "timer": {
+      "afterDisconnectMs": 2030,
+      "started": true,
+      "signalFired": false,
+      "settled": "resolved",
+      "afterAwait": true,
+      "signalAtEnd": false,
+      "laps": 0,
+      "done": true
+    },
+    "stream": {
+      "afterDisconnectMs": 206,
+      "started": true,
+      "signalFired": true,
+      "settled": null,
+      "afterAwait": false,
+      "signalAtEnd": null,
+      "laps": 9,
+      "done": false
+    },
+    "svcAbort": {
+      "caller": {
+        "started": true,
+        "signalFired": false,
+        "settled": "rejected: The operation was aborted",
+        "afterAwait": true,
+        "signalAtEnd": false,
+        "laps": 0,
+        "done": true
+      },
+      "callee": [
+        [
+          "svc-start",
+          0
+        ],
+        [
+          "svc-signal",
+          502
+        ]
+      ]
+    }
+  }
+}

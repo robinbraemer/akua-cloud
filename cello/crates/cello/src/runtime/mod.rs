@@ -1,0 +1,4858 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
+// Modified by Ryuz Corp (Cello): cross-isolate RPC stubs and streams; D1 export operator-ingress marker; ported from meln1k/cello: report wake coverage after maintenance (e6cb9a3); wake coverage follow-ups: startup observation ordering, installation comparison; trusted cell RPC; deployment cache scope purge on generation free; staged invoke joins the driver past the reply.; answered drivers poll while waitUntil background is outstanding (upstream #300); drivers take the mailbox once more before retiring (upstream #309); post-response background budget ends orphaned drives (upstream #275); storage-poisoned cells restart on a fresh isolate (upstream #291); restore fails a vanished class before touching disk (upstream #276); incoming spans carry HTTP method/status and 5xx without exception marks error (upstream #285); CELLO_MAX_CELLS_PER_ISOLATE knob (upstream #278); response bodies stream past the background budget (upstream #275).
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
+// RuntimeManager is the V8 cell-host arm, so its executor and observability
+// clocks remain ambient.
+#![allow(clippy::disallowed_methods)]
+
+//! V8 runtime materialization behind core-authorized lifecycle effects.
+//!
+//! The manager owns handles and filesystem paths, never lifecycle policy.
+//! StartRuntime, Publish, and StopRuntime decide when a cell handle moves from
+//! starting to externally dispatchable to closed.
+
+pub mod cell_dispatch;
+pub(crate) mod cell_host;
+pub mod cell_runtime;
+pub mod engine_api;
+pub(crate) mod facet_streams;
+pub mod generation;
+pub mod host_channels;
+pub mod host_services;
+pub mod isolate_pipe;
+pub mod pool;
+pub(crate) mod queue_batching;
+pub mod queue_policy;
+pub mod stub_table;
+pub use cello_cache as worker_cache;
+pub(crate) use cello_security::wasm_builtins;
+
+use crate::asyncrt;
+pub(crate) use crate::engine_api::StopMode;
+use crate::generation::{Generation, GenerationId};
+use crate::js::{self, CellJob, CellStorage, HttpResponse, Worker, WorkerConfig};
+
+pub use crate::clean_reload::take_clean_reload_generation;
+pub use crate::clean_reload::write_clean_reload_marker;
+pub use crate::engine_api::admission_wait;
+pub use crate::engine_api::RuntimeFetch;
+pub use crate::engine_api::RuntimeOptions;
+pub use crate::engine_api::ServiceFetch;
+pub use crate::engine_api::{AlarmObserver, WakeCoverage};
+pub use crate::ltx_repl::Replication;
+use anyhow::{anyhow, Context};
+use futures_util::StreamExt as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
+const REMOTE_COMPLETION_TTL: Duration = Duration::from_secs(60);
+const MAX_REMOTE_PENDING_ABORTS: usize = 65_536;
+#[doc(hidden)]
+pub const MAX_REMOTE_COMPLETIONS: usize = 65_536;
+const MAX_ALARM_COMPLETIONS: usize = 65_536;
+
+/// How often the isolate pool gives back what it no longer needs.
+const REAP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a reclaim waits before it retries when admission holds the pool.
+const RECLAIM_RETRY: Duration = Duration::from_millis(10);
+
+/// How often a suspended request re-reads its cancellation flag. Matches the
+/// blocking run loop's own cap, which exists for the same reason: a client
+/// disconnect is raised on another thread and has nothing to wake this one.
+const CANCELLATION_TICK: Duration = Duration::from_millis(10);
+
+/// How far past the background deadline the drive's expiry backstop fires.
+/// Ops bound to the deadline end themselves at it; the backstop exists only
+/// for entries whose ops cannot settle on their own (a hung adopted op), so
+/// it waits out the timer granularity of every self-ending op first. A
+/// second is orders below any budget it guards and orders above any
+/// deadline-timer skew.
+const BACKGROUND_EXPIRY_BACKSTOP_GRACE: Duration = Duration::from_secs(1);
+/// Cell fetches that one target can hold before cello refuses excess work.
+///
+/// The last nonsaturated Queue step in the AWS partition staircase held
+/// approximately 40 requests by Little's Law. A limit of 64 keeps that step
+/// below the gate and prevents one target from consuming hundreds of client
+/// slots after its throughput stops increasing.
+pub const DEFAULT_MAX_CELL_REQUESTS: usize = 64;
+
+/// Serialize each publisher that owns this lifetime with the target request
+/// driver's final cancellation cleanup. Without this shared lifetime, the
+/// driver can clear and exit between a publisher observing a pending reply and
+/// publishing its abort. This race leaves a tombstone with no remaining driver.
+///
+/// This hidden public type is the embedder boundary for a stateless request.
+/// An embedder can give clones to abort publishers, but it must give the same
+/// lifetime to the driver through [`Self::drive_stateless_fetch`].
+#[doc(hidden)]
+pub struct RequestCancellationLifetime {
+    request_id: js::RequestId,
+    finished: Mutex<bool>,
+}
+
+impl RequestCancellationLifetime {
+    #[doc(hidden)]
+    pub fn stateless() -> Arc<Self> {
+        Self::from_request_id(js::next_request_id())
+    }
+
+    fn from_request_id(request_id: js::RequestId) -> Arc<Self> {
+        Arc::new(Self {
+            request_id,
+            finished: Mutex::new(false),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn request_id(&self) -> js::RequestId {
+        self.request_id
+    }
+
+    /// Publish a shutdown teardown from an embedder that owns this lifetime.
+    /// Unlike [`publish_abort`], the entry takes the shutdown branch (fail →
+    /// retire background → abandon) instead of surviving detached, so a node
+    /// drain ends in-flight work instead of sitting out its deadline on it.
+    #[doc(hidden)]
+    pub fn publish_shutdown_abort(&self) {
+        let finished = self
+            .finished
+            .lock()
+            .expect("request cancellation lifetime poisoned");
+        if !*finished {
+            js::abort_request_for_shutdown(self.request_id);
+        }
+    }
+
+    /// Publish an abort from an embedder that owns this lifetime.
+    #[doc(hidden)]
+    pub fn publish_abort(&self) {
+        let finished = self
+            .finished
+            .lock()
+            .expect("request cancellation lifetime poisoned");
+        if !*finished {
+            js::abort_request(self.request_id);
+        }
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut finished = self
+            .finished
+            .lock()
+            .expect("request cancellation lifetime poisoned");
+        js::clear_request_cancellation(self.request_id);
+        *finished = true;
+    }
+
+    /// Drive one cancellable stateless fetch with this same lifetime.
+    ///
+    /// This function constructs the driver future and its retirement guard
+    /// before it returns. Thus, dropping the future before its first poll also
+    /// retires the request. The request ID is derived here, so a publisher
+    /// cannot name one request while the driver retires another request.
+    #[doc(hidden)]
+    pub fn drive_stateless_fetch(
+        self: Arc<Self>,
+        slot: Arc<crate::pool::Slot>,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<HttpResponse>>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let job = stateless_fetch_job_factory(None, url, method, body, headers, Some(self))(reply);
+        drive_affiliated(slot.affiliate(), job, None)
+    }
+
+    /// Drive a fully built fetch job, such as a loaded Worker's, with this
+    /// lifetime. The job's request id is overwritten from the lifetime, so the
+    /// caller cannot pair an abort publisher with a different request.
+    pub(crate) fn drive_fetch_job(
+        self: Arc<Self>,
+        slot: Arc<crate::pool::Slot>,
+        mut job: crate::WorkerJob,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        if let crate::WorkerJob::Fetch { request_id, .. } = &mut job {
+            *request_id = Some(self.request_id);
+        }
+        let job = StatelessWorkerJob {
+            job,
+            cancellation: RequestCancellationGuard::shared(self),
+        };
+        drive_affiliated(slot.affiliate(), job, None)
+    }
+}
+
+/// A stateless job and the only cancellation lifetime that can name it.
+/// Cancellable constructors derive the copied JavaScript request id from the
+/// lifetime, so a caller cannot pair one id with another lifetime.
+struct StatelessWorkerJob {
+    job: crate::WorkerJob,
+    cancellation: RequestCancellationGuard,
+}
+
+impl StatelessWorkerJob {
+    fn fetch(
+        entrypoint: Option<crate::WorkerFetchEntrypoint>,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: RequestCancellationGuard,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<HttpResponse>>,
+    ) -> Self {
+        let request_id = cancellation
+            .lifetime()
+            .map(|lifetime| lifetime.request_id());
+        Self {
+            job: crate::WorkerJob::Fetch {
+                queued_at: Instant::now(),
+                entrypoint,
+                invocation_limits: None,
+                url,
+                method,
+                body,
+                headers,
+                request_id,
+                tail_report: None,
+                reply,
+            },
+            cancellation,
+        }
+    }
+
+    fn driver_owned(job: crate::WorkerJob) -> Self {
+        // This compatibility constructor is for a job with no publisher. A
+        // publisher must give its lifetime to the fetch factory because a
+        // copied request id cannot prove that the publisher and driver match.
+        let lifetime = match &job {
+            crate::WorkerJob::Fetch { request_id, .. } => {
+                request_id.map(RequestCancellationLifetime::from_request_id)
+            }
+            crate::WorkerJob::Rpc { .. } | crate::WorkerJob::Queue { .. } => None,
+        };
+        let cancellation = RequestCancellationGuard::new(lifetime);
+        Self { job, cancellation }
+    }
+}
+
+fn stateless_fetch_job_factory(
+    entrypoint: Option<crate::WorkerFetchEntrypoint>,
+    url: String,
+    method: String,
+    body: js::RequestBody,
+    headers: Vec<(String, String)>,
+    cancellation: Option<Arc<RequestCancellationLifetime>>,
+) -> impl FnOnce(tokio::sync::oneshot::Sender<anyhow::Result<HttpResponse>>) -> StatelessWorkerJob {
+    // The factory crosses the admission await, so it owns retirement until it
+    // transfers the same guard into the spawned driver's job.
+    let cancellation = RequestCancellationGuard::new(cancellation);
+    move |reply| {
+        StatelessWorkerJob::fetch(entrypoint, url, method, body, headers, cancellation, reply)
+    }
+}
+
+/// Remove a request's cancellation state when its driver leaves. Each
+/// publisher for this request must share this lifetime, so publication
+/// serializes with cleanup.
+struct RequestCancellationGuard(Option<Arc<RequestCancellationLifetime>>);
+
+impl RequestCancellationGuard {
+    fn new(lifetime: Option<Arc<RequestCancellationLifetime>>) -> Self {
+        Self(lifetime)
+    }
+
+    fn shared(lifetime: Arc<RequestCancellationLifetime>) -> Self {
+        Self::new(Some(lifetime))
+    }
+
+    fn lifetime(&self) -> Option<&Arc<RequestCancellationLifetime>> {
+        self.0.as_ref()
+    }
+}
+
+impl Drop for RequestCancellationGuard {
+    fn drop(&mut self) {
+        if let Some(lifetime) = &self.0 {
+            lifetime.finish();
+        }
+    }
+}
+
+async fn drive_with_request_cancellation(
+    driving: impl std::future::Future<Output = ()> + Send + 'static,
+    cancellation: RequestCancellationGuard,
+) {
+    // The caller constructs the guard before it creates this future. The
+    // future therefore owns retirement before its first poll, and this local
+    // keeps that ownership until the complete driver future returns.
+    let _request_cancellation = cancellation;
+    driving.await;
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub enum RemoteRequestState {
+    PendingAbort(Instant),
+    Active(Arc<RequestCancellationLifetime>),
+    Completed(Instant),
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct RemoteRequestRegistry {
+    pub states: HashMap<js::RequestId, RemoteRequestState>,
+    pending: VecDeque<(Instant, js::RequestId)>,
+    completed: VecDeque<(Instant, js::RequestId)>,
+}
+
+impl RemoteRequestRegistry {
+    fn prune(&mut self) {
+        while self.pending.len() > MAX_REMOTE_PENDING_ABORTS
+            || self
+                .pending
+                .front()
+                .is_some_and(|(created, _)| created.elapsed() >= REMOTE_ABORT_TTL)
+        {
+            let (created, request) = self.pending.pop_front().expect("checked pending abort");
+            if matches!(
+                self.states.get(&request),
+                Some(RemoteRequestState::PendingAbort(current)) if *current == created
+            ) {
+                self.states.remove(&request);
+            }
+        }
+        while self.completed.len() > MAX_REMOTE_COMPLETIONS
+            || self
+                .completed
+                .front()
+                .is_some_and(|(created, _)| created.elapsed() >= REMOTE_COMPLETION_TTL)
+        {
+            let (created, request) = self.completed.pop_front().expect("checked completion");
+            if matches!(
+                self.states.get(&request),
+                Some(RemoteRequestState::Completed(current)) if *current == created
+            ) {
+                self.states.remove(&request);
+            }
+        }
+        if self.states.len() <= 256 && self.states.capacity() > 4096 {
+            self.states.shrink_to(1024);
+        }
+        if self.pending.len() <= 256 && self.pending.capacity() > 4096 {
+            self.pending.shrink_to(1024);
+        }
+        if self.completed.len() <= 256 && self.completed.capacity() > 4096 {
+            self.completed.shrink_to(1024);
+        }
+    }
+
+    fn pending_abort(&mut self, request: js::RequestId) {
+        let created = Instant::now();
+        self.states
+            .insert(request, RemoteRequestState::PendingAbort(created));
+        self.pending.push_back((created, request));
+    }
+
+    #[doc(hidden)]
+    pub fn completed(&mut self, request: js::RequestId) {
+        let created = Instant::now();
+        self.states
+            .insert(request, RemoteRequestState::Completed(created));
+        self.completed.push_back((created, request));
+        self.prune();
+    }
+
+    /// Record that `request` has been handed to a cell isolate.
+    #[doc(hidden)]
+    pub fn active(&mut self, request: js::RequestId) -> Arc<RequestCancellationLifetime> {
+        let lifetime = RequestCancellationLifetime::from_request_id(request);
+        self.states
+            .insert(request, RemoteRequestState::Active(lifetime.clone()));
+        lifetime
+    }
+
+    /// Record and publish a hang-up for `request`, and report whether it
+    /// reached an active fetch.
+    ///
+    /// An `Active` fetch is tombstoned here instead of being left in place.
+    /// `fetch_cell` is what normally retires an id, but a caller that
+    /// disconnects mid-fetch has that future dropped underneath it, so the
+    /// retiring `completed()` never runs. `prune` reclaims only the ids it can
+    /// reach through `pending` or `completed`, so without this tombstone the
+    /// entry stays in `states` for the life of the process, and one routine
+    /// disconnect leaks one entry. A `fetch_cell` that does outlive the abort
+    /// enqueues a fresher tombstone, and `prune`'s generation guard discards
+    /// the stale enqueue without disturbing the live entry.
+    #[doc(hidden)]
+    pub fn abort(&mut self, request: js::RequestId) -> bool {
+        match self.states.get(&request).cloned() {
+            Some(RemoteRequestState::Active(lifetime)) => {
+                self.completed(request);
+                // Publish while the registry still owns the state transition,
+                // so every direct abort reaches the same lifetime handshake.
+                lifetime.publish_abort();
+                true
+            }
+            Some(RemoteRequestState::Completed(_) | RemoteRequestState::PendingAbort(_)) => false,
+            None => {
+                self.pending_abort(request);
+                false
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AlarmRequestRegistry {
+    states: BTreeMap<(String, cello_logic::OpId), AlarmRequestState>,
+    pending_aborts: VecDeque<(Instant, (String, cello_logic::OpId))>,
+    completed: VecDeque<(String, cello_logic::OpId)>,
+}
+
+#[derive(Clone, Copy)]
+enum AlarmRequestState {
+    PendingAbort(Instant),
+    Active(js::RequestId),
+    Completed,
+}
+
+impl AlarmRequestRegistry {
+    fn prune_pending_aborts(&mut self) {
+        while self.pending_aborts.len() > MAX_REMOTE_PENDING_ABORTS
+            || self
+                .pending_aborts
+                .front()
+                .is_some_and(|(created, _)| created.elapsed() >= REMOTE_ABORT_TTL)
+        {
+            let (created, key) = self
+                .pending_aborts
+                .pop_front()
+                .expect("checked pending alarm abort");
+            if matches!(
+                self.states.get(&key),
+                Some(AlarmRequestState::PendingAbort(current)) if *current == created
+            ) {
+                self.states.remove(&key);
+            }
+        }
+    }
+
+    fn begin(&mut self, cell: String, op: cello_logic::OpId, request: js::RequestId) -> bool {
+        self.prune_pending_aborts();
+        let key = (cell, op);
+        let cancel = matches!(
+            self.states.remove(&key),
+            Some(AlarmRequestState::PendingAbort(_))
+        );
+        assert!(
+            self.states
+                .insert(key, AlarmRequestState::Active(request))
+                .is_none(),
+            "one shell alarm task per core operation"
+        );
+        cancel
+    }
+
+    fn finish(&mut self, cell: &str, op: cello_logic::OpId, request: js::RequestId) {
+        let key = (cell.to_string(), op);
+        if matches!(
+            self.states.get(&key),
+            Some(AlarmRequestState::Active(active)) if *active == request
+        ) {
+            self.states
+                .insert(key.clone(), AlarmRequestState::Completed);
+            self.completed.push_back(key);
+        }
+        while self.completed.len() > MAX_ALARM_COMPLETIONS {
+            let completed = self.completed.pop_front().expect("checked completion");
+            if matches!(
+                self.states.get(&completed),
+                Some(AlarmRequestState::Completed)
+            ) {
+                self.states.remove(&completed);
+            }
+        }
+        self.prune_pending_aborts();
+    }
+
+    fn aborting(&mut self, cell: &str, op: cello_logic::OpId) -> Option<js::RequestId> {
+        self.prune_pending_aborts();
+        let key = (cell.to_string(), op);
+        match self.states.get(&key).copied() {
+            Some(AlarmRequestState::Active(request)) => Some(request),
+            Some(AlarmRequestState::PendingAbort(_) | AlarmRequestState::Completed) => None,
+            None => {
+                let created = Instant::now();
+                self.states
+                    .insert(key.clone(), AlarmRequestState::PendingAbort(created));
+                self.pending_aborts.push_back((created, key));
+                None
+            }
+        }
+    }
+}
+
+struct AlarmRequestGuard {
+    registry: Arc<Mutex<AlarmRequestRegistry>>,
+    cell: String,
+    op: cello_logic::OpId,
+    request: js::RequestId,
+}
+
+impl Drop for AlarmRequestGuard {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .expect("alarm registry poisoned")
+            .finish(&self.cell, self.op, self.request);
+    }
+}
+
+/// The isolate pool's limits for an explicit environment lookup. Production
+/// passes the process environment; tests pass a scripted map, so the
+/// configurable-knob test never mutates process-wide state that the parallel
+/// test runner would leak into unrelated readers.
+fn pool_limits_from(lookup: &dyn Fn(&str) -> Option<String>) -> cello_logic::isolate::PoolLimits {
+    const GROW_AT: usize = 2;
+    const SHRINK_UNDER: usize = 1;
+    const DEFAULT_CELLS_PER_ISOLATE: usize = 32;
+    let positive = |name: &str| {
+        crate::env_vars::parse_positive::<usize>(name, lookup(name))
+            .expect("validated positive runtime limit")
+    };
+    let cores =
+        positive("CELLO_TOKIO_THREADS").unwrap_or_else(crate::memory::effective_parallelism);
+    cello_logic::isolate::PoolLimits {
+        // These thresholds form one hysteresis policy, so they are constants
+        // rather than two independently configurable values.
+        grow_at: GROW_AT,
+        shrink_under: SHRINK_UNDER,
+        max_stateless: positive("CELLO_MAX_STATELESS_ISOLATES").unwrap_or(cores),
+        max_requests: positive("CELLO_MAX_REQUESTS"),
+        // This is an engine blast-radius policy. The resident-cell and RSS
+        // limits are the operator controls for node memory. Heavy-weight
+        // cells (agents being the reported case) can lower the per-isolate
+        // packing so one heap holds fewer of them (denoland/celld#278).
+        max_cells: positive("CELLO_MAX_CELLS_PER_ISOLATE").unwrap_or(DEFAULT_CELLS_PER_ISOLATE),
+    }
+}
+
+/// The isolate pool's limits, built from the environment here because the
+/// decision core never reads it.
+///
+/// `max_requests` is the node's only bound on stateless memory, and it is
+/// live: `Slot::affiliate` counts an affiliation for a request's whole life,
+/// `observe` reports it, and `isolate::admit` refuses against it. Unset
+/// means unbounded, not unwired — `engine/load-under-pressure.md` measures
+/// `CELLO_MAX_REQUESTS=32` admitting 641 rps against a theoretical 640.
+pub fn pool_limits() -> cello_logic::isolate::PoolLimits {
+    pool_limits_from(&|name| crate::env_vars::value(name).expect("readable runtime limit"))
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct StatelessRuntime {
+    pub node: Arc<str>,
+    pub region: Arc<str>,
+    /// The isolates fetch runs on, entered one turn at a time from whichever
+    /// tokio worker is driving the request.
+    pub isolates: Arc<crate::pool::Pool>,
+}
+
+/// How a settled dispatch bounds the post-reply driver: how long past
+/// the reply it may run, and whose `waitUntil` to cancel on expiry.
+pub(crate) struct SettledWait {
+    pub(crate) deadline: Duration,
+    pub(crate) cancel: js::RequestId,
+}
+
+/// Grace for a driver to retire after its settle deadline cancels it.
+/// Cancellation retires at the next turn, so this elapses only on a
+/// double fault — and then the error log names it.
+const SETTLE_CANCEL_GRACE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum StatelessVerb {
+    Fetch,
+    Rpc,
+    Queue,
+}
+
+impl StatelessVerb {
+    fn task_died(self, error: tokio::task::JoinError) -> anyhow::Error {
+        match self {
+            Self::Fetch => anyhow!("stateless request task died: {error}"),
+            Self::Rpc => anyhow!("stateless RPC task died: {error}"),
+            Self::Queue => anyhow!("stateless queue task died: {error}"),
+        }
+    }
+
+    fn dropped_result(self) -> anyhow::Error {
+        match self {
+            Self::Fetch => anyhow!("stateless Worker dropped response"),
+            Self::Rpc => anyhow!("stateless Worker dropped RPC result"),
+            Self::Queue => anyhow!("stateless Worker dropped queue result"),
+        }
+    }
+}
+
+/// The runtime instance a late handshake was dialed by is gone: a durability
+/// reset, eviction, park, or handoff discarded it, and the cell's current
+/// runtime never dialed the socket.
+///
+/// Typed so the shell can answer the peer with 1012 ("initiating runtime
+/// stopped") rather than leave it watching an abnormal end, and so a socket
+/// is never registered into the replacement a reset activated (issue #370).
+#[derive(Debug)]
+pub struct DialingRuntimeGone;
+
+impl std::fmt::Display for DialingRuntimeGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the runtime that dialed this WebSocket is gone")
+    }
+}
+
+impl std::error::Error for DialingRuntimeGone {}
+
+struct CellHandle {
+    epoch: u64,
+    /// The runtime instance that installed this handle. A stop and its next
+    /// start reuse the cell's epoch, so a dialed socket's origin is this
+    /// token, not the epoch (issue #370).
+    activation: u64,
+    /// The application generation whose isolate holds this cell, reported
+    /// when the cell leaves for a swap.
+    generation: GenerationId,
+    startup_us: u64,
+    /// The cell's claim on the isolate holding its realm. An event knows
+    /// where to run from it, and dropping it gives the placement back.
+    residency: crate::pool::Residency,
+    /// The source value and wake revision stay together in the registry.
+    /// Reading a newer flusher revision beside an older cached value would
+    /// authorize that old value to delete a later arm's entry.
+    alarm: cello_logic::wake::AlarmSnapshot,
+    requests: Arc<CellRequestAdmission>,
+}
+
+struct CellRequestAdmission {
+    in_flight: AtomicUsize,
+    saturated: AtomicBool,
+    limit: usize,
+}
+
+impl CellRequestAdmission {
+    fn acquire(self: &Arc<Self>) -> Option<CellRequestPermit> {
+        let admitted = self
+            .in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < self.limit).then_some(held + 1)
+            })
+            .is_ok();
+        if admitted {
+            // A successful admission proves that the target left its prior
+            // saturated interval. Reset here as well as on release because a
+            // refusal and a release can race between the failed count check
+            // and the saturation transition.
+            self.saturated.store(false, Ordering::Release);
+        }
+        admitted.then(|| CellRequestPermit(self.clone()))
+    }
+}
+
+struct CellRequestPermit(Arc<CellRequestAdmission>);
+
+impl Drop for CellRequestPermit {
+    fn drop(&mut self) {
+        let held = self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if held == self.0.limit {
+            self.0.saturated.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct AdmittedCellRequest {
+    affiliation: crate::pool::Affiliation,
+    permit: CellRequestPermit,
+}
+
+/// How a turn's alarm move reaches the host. `drive_cell` calls it with
+/// what `take_alarm_moves` drained; it caches the value on the cell's
+/// handle and forwards a real change to the observer.
+#[doc(hidden)]
+pub type AlarmReporter = Arc<dyn Fn(String, cello_logic::wake::AlarmSnapshot) + Send + Sync>;
+
+/// Each committed installation reaches the host, including same-time re-arms.
+/// Duplicate observations of that installation are deduplicated. A
+/// scope without a handle was stopped mid-flight; its ActivityFinished
+/// report is gone with it, so a move for it says nothing and is dropped.
+///
+/// The observer is called under the registry lock, and `with_alarm` reads
+/// and reports under the same lock, so what reaches the core is monotone
+/// with the cache: a stale end-of-request read cannot land *after* a
+/// fresher report and unarm an alarm the core just learned about — the
+/// core overwrites on observation and deletes the wake entry on `None`,
+/// so that ordering loses the alarm outright. The observer only sends on
+/// an unbounded channel, so holding the lock across it cannot block.
+fn alarm_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> AlarmReporter {
+    let cells_ = cells.clone();
+    let observe_ = observe.clone();
+    Arc::new(
+        move |scope: String, alarm: cello_logic::wake::AlarmSnapshot| {
+            let mut registry = cells_.lock().expect("cell registry poisoned");
+            let handle = if let Some(handle) = registry.published.get_mut(&scope) {
+                Some(handle)
+            } else {
+                registry.starting.get_mut(&scope)
+            };
+            if let Some(handle) = handle {
+                let changed = handle.alarm.at_ms() != alarm.at_ms();
+                // Refresh the revision even when a same-time rearm needs no timer
+                // change. An ActivityFinished must use that source's snapshot.
+                handle.alarm = alarm;
+                if changed {
+                    observe_(scope, alarm, WakeCoverage::Unconfirmed);
+                }
+            }
+        },
+    )
+}
+
+#[derive(Default)]
+struct CellRegistry {
+    starting: HashMap<String, CellHandle>,
+    published: HashMap<String, CellHandle>,
+}
+
+#[derive(Clone)]
+pub struct RuntimeManager {
+    /// What the node's cell runtime holds whichever engine runs the cells.
+    core: crate::cell_runtime::CellRuntime,
+    cells: Arc<Mutex<CellRegistry>>,
+    alarm_reporter: AlarmReporter,
+    /// A peer abort can arrive before the forwarded fetch. The tombstone and
+    /// cell enqueue share this lock so neither ordering can lose cancellation.
+    remote_requests: Arc<Mutex<RemoteRequestRegistry>>,
+    /// Shell alarm tasks keyed by the core firing operation. A shutdown
+    /// cancellation must target the firing it observed, not a later retry.
+    alarm_requests: Arc<Mutex<AlarmRequestRegistry>>,
+    max_cell_requests: usize,
+}
+
+/// The engine-neutral half, so a method of either reads as the manager's own.
+impl std::ops::Deref for RuntimeManager {
+    type Target = crate::cell_runtime::CellRuntime;
+    fn deref(&self) -> &crate::cell_runtime::CellRuntime {
+        &self.core
+    }
+}
+
+/// The engine's part of `Generation::build`: V8 starts once per process.
+pub(crate) fn init_engine() {
+    cello_cache::register_rng_fill(|label, buf| {
+        use rand::Rng as _;
+        crate::asyncrt::rng(label).fill_bytes(buf);
+    });
+    init_v8();
+}
+
+/// The isolates a script's cells live in, built from the script's config.
+pub(crate) fn cell_pool(
+    config: Arc<WorkerConfig>,
+    reclaim: Arc<tokio::sync::Notify>,
+) -> Arc<crate::pool::Pool> {
+    Arc::new(crate::pool::Pool::new_with_reclaim(
+        pool_limits(),
+        admission_wait(),
+        Box::new(move || load_cell_isolate(config.clone())),
+        reclaim,
+    ))
+}
+
+/// Wait for one cell fetch reply without retaining the internal receiver after
+/// its external caller disconnects. Dropping that receiver is the direct wake
+/// for a reply that already belongs to a detached wake-entry gate task.
+async fn receive_cell_fetch_reply(
+    mut receive: tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>,
+    cancellation: Option<Arc<RequestCancellationLifetime>>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> anyhow::Result<HttpResponse> {
+    let received = match (cancellation, cancel) {
+        (Some(cancellation), Some(mut cancel)) => asyncrt::select_biased! {
+            "a completed cell reply wins a tie with an external disconnect";
+            result = &mut receive => result,
+            cancelled = &mut cancel => match cancelled {
+                Ok(()) => {
+                    // The driver reads this between turns. Dropping the
+                    // receiver also wakes a reply that has already left V8
+                    // and is waiting only on its event's durability gates.
+                    cancellation.publish_abort();
+                    drop(receive);
+                    return Err(anyhow!("The client has disconnected"));
+                }
+                Err(_) => receive.await,
+            }
+        },
+        _ => receive.await,
+    };
+    received.context("cell isolate dropped response")?
+}
+
+pub(crate) async fn receive_service_fetch_response(
+    response: impl std::future::Future<Output = anyhow::Result<HttpResponse>>,
+    cancellation: Arc<RequestCancellationLifetime>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> anyhow::Result<HttpResponse> {
+    match cancel {
+        Some(mut cancel) => crate::asyncrt::select_biased! {
+            "a completed service response wins a tie with an external disconnect";
+            response = response => response,
+            _ = &mut cancel => {
+                cancellation.publish_abort();
+                Err(anyhow!("service-binding caller disconnected"))
+            }
+        },
+        None => response.await,
+    }
+}
+
+async fn wait_service_rpc_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        match rx.changed().await {
+            Ok(()) => continue,
+            Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+impl RuntimeManager {
+    /// A deployment with no Durable Object classes can never land a Worker fetch
+    /// on a cell, so the core's round-robin routing always returns `None`. Lets
+    /// the request path skip the core round-trip entirely for stateless workers.
+    pub fn has_cell_classes(&self) -> bool {
+        self.generation().has_cell_classes()
+    }
+
+    /// The reserved cell carrying the current deployment's cron schedule, or
+    /// `None` when it declares no `triggers.crons`. Asked after every
+    /// adoption so the schedule is armed without a request.
+    pub fn cron_cells(&self) -> std::collections::BTreeSet<String> {
+        self.generation().cron_cells()
+    }
+
+    /// Start the node's cell runtime around its first generation.
+    ///
+    /// The generation is built before this is called, by `Generation::build`,
+    /// which is also what a reload calls: a deployment reaches a running
+    /// node through exactly one function whether the node is booting or
+    /// adopting. What starts here is the node-level state that outlives any
+    /// generation — the cell registry, replication, the wake flusher.
+    pub fn start(generation: Generation, options: RuntimeOptions) -> anyhow::Result<Self> {
+        let RuntimeOptions {
+            data_dir,
+            replication,
+            wake,
+            alarm_observer,
+            node,
+            region,
+            bucket,
+        } = options;
+        let max_cell_requests =
+            crate::env_vars::positive_or("CELLO_MAX_CELL_REQUESTS", DEFAULT_MAX_CELL_REQUESTS)?;
+        let generation = Arc::new(generation);
+        let core = crate::cell_runtime::CellRuntime::new(
+            generation.clone(),
+            data_dir,
+            replication,
+            wake,
+            alarm_observer,
+            node,
+            region,
+        )?;
+        let cells = Arc::new(Mutex::new(CellRegistry::default()));
+        let alarm_reporter = alarm_reporter(&cells, &core.alarm_observer);
+        let manager = Self {
+            core,
+            cells,
+            alarm_reporter,
+            remote_requests: Arc::new(Mutex::new(RemoteRequestRegistry::default())),
+            alarm_requests: Arc::new(Mutex::new(AlarmRequestRegistry::default())),
+            max_cell_requests,
+        };
+        manager.watch_generation(&generation);
+        crate::container::configure(
+            manager.node.to_string(),
+            bucket,
+            manager.data_dir.as_ref().clone(),
+        );
+        install_container_specs(&generation);
+        Ok(manager)
+    }
+
+    /// Make `generation` current: the flip.
+    ///
+    /// From the moment this returns, new stateless requests, new cell
+    /// activations, ingress asset lookups, service-binding resolution, and
+    /// queue dispatch use the new generation. The previous one stops taking
+    /// new work and drains; it is dropped once every isolate it built has
+    /// been freed. Requests and cells already on it finish there.
+    ///
+    /// The cells of a script that did not change stay where they are, as on
+    /// Cloudflare a deployment of one Worker leaves the objects of the others
+    /// alone. `renew` moves them as well.
+    pub fn adopt(&self, mut generation: Generation, renew: bool) -> Arc<Generation> {
+        if !renew {
+            generation.carry_over(&self.generation());
+        }
+        let next = Arc::new(generation);
+        self.watch_generation(&next);
+        install_container_specs(&next);
+        let previous = {
+            let mut generations = self.generations.write().expect("generation lock poisoned");
+            let previous = std::mem::replace(&mut generations.current, next.clone());
+            // Installed in the same instant the new one becomes current. A
+            // call from an isolate of the previous generation must never
+            // find neither, because `generation_by_id` answers "neither"
+            // with the current generation and the call would cross.
+            generations.draining.push(previous.clone());
+            previous
+        };
+        tracing::info!(
+            event = "deployment_generation_adopted",
+            generation = next.id,
+            version = %next.version,
+            prefix = %next.prefix,
+            previous_generation = previous.id,
+            previous_version = %previous.version,
+            "application generation adopted"
+        );
+        // After the install, never before: retiring walks every pool of the
+        // previous generation and this must not hold the generation lock,
+        // which every request reads.
+        previous.retire();
+        next
+    }
+
+    /// Spawn the maintenance loop for one generation's cell pools.
+    ///
+    /// The loop holds a weak reference. A strong one would keep a superseded
+    /// generation — its compiled scripts and every pool — alive for the life
+    /// of the process, so the loop ends when the generation is dropped. The
+    /// draining list is what keeps a superseded generation alive until then,
+    /// and this loop is what removes it from that list once every isolate it
+    /// built has been freed.
+    fn watch_generation(&self, generation: &Arc<Generation>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let reaping = Arc::downgrade(generation);
+        let reclaim = generation.reclaim_bell();
+        let generations = self.generations.clone();
+        handle.spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + REAP_INTERVAL,
+                REAP_INTERVAL,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                crate::asyncrt::select_biased! {
+                    "periodic generation reap wins a tie with an immediate cell reclaim bell";
+                    _ = tick.tick() => {}
+                    _ = reclaim.notified() => {}
+                }
+                let Some(mut generation) = reaping.upgrade() else {
+                    return;
+                };
+                if !generation.reap_cell_pools() {
+                    // A cell start temporarily held a pool's maintenance lock;
+                    // retry once shortly instead of waiting 30 s.
+                    drop(generation);
+                    crate::asyncrt::sleep(RECLAIM_RETRY).await;
+                    let Some(again) = reaping.upgrade() else {
+                        return;
+                    };
+                    generation = again;
+                    let _ = generation.reap_cell_pools();
+                }
+                if !generation.is_drained() {
+                    continue;
+                }
+                let mut generations = generations.write().expect("generation lock poisoned");
+                if let Some(index) = generations
+                    .draining
+                    .iter()
+                    .position(|candidate| Arc::ptr_eq(candidate, &generation))
+                {
+                    generations.draining.remove(index);
+                    tracing::info!(
+                        event = "deployment_generation_freed",
+                        generation = generation.id,
+                        version = %generation.version,
+                        "application generation freed"
+                    );
+                    // The freed generation's deployment loses its cache
+                    // scope once no live generation carries it: a forced
+                    // reload of the same deployment keeps the scope (the
+                    // new generation carries the same key), while a
+                    // redeploy drops the old scope with its last reader.
+                    // The cache lock is a leaf — it guards short map
+                    // operations only — so taking it under the generation
+                    // lock cannot deadlock.
+                    let live = generations.current.cache_scope == generation.cache_scope
+                        || generations
+                            .draining
+                            .iter()
+                            .any(|candidate| candidate.cache_scope == generation.cache_scope);
+                    if !live {
+                        crate::worker_cache::purge_deployment_scope(&generation.cache_scope);
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn fetch_worker(
+        &self,
+        url: String,
+        method: String,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    ) -> anyhow::Result<HttpResponse> {
+        // The snapshot is held for the whole request, so the generation it
+        // started on outlives it even after the node adopts another.
+        let generation = self.generation();
+        generation
+            .stateless
+            .fetch(url, method, body.into(), headers, None)
+            .await
+    }
+
+    /// Dispatch a cancellable top-level Worker request to the stateless pool.
+    pub fn fetch_worker_pool(
+        &self,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: Arc<RequestCancellationLifetime>,
+    ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
+        let generation = self.generation();
+        let fetching = generation
+            .stateless
+            .fetch(url, method, body, headers, Some(cancellation));
+        async move {
+            let _generation = generation;
+            fetching.await
+        }
+    }
+
+    /// Dispatch a top-level Worker request on the exact resident runtime the
+    /// decision core reserved. The activity token pins that lifecycle choice
+    /// until the queued event has completely left the isolate loop.
+    pub async fn fetch_worker_on_cell(
+        &self,
+        cell: String,
+        epoch: u64,
+        request: RuntimeFetch,
+        inline_activity: crate::CellActivityGuard,
+    ) -> anyhow::Result<HttpResponse> {
+        let RuntimeFetch {
+            url,
+            method,
+            body,
+            headers,
+            request_id,
+            // A resident Worker fetch is not a cell event; its inbound
+            // traceparent is honored by the drive, from the headers.
+            order: _,
+            parent: _,
+            // A Worker entrypoint never serves an operator protocol.
+            operator_ingress: _,
+        } = request;
+        let request_id = request_id.context("resident Worker fetch requires a request id")?;
+        let isolate = self
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(&cell)
+            .filter(|handle| handle.epoch == epoch)
+            // Affiliated under the registry lock for the driver's whole
+            // lifetime, exactly like cell_isolate (denoland/celld#147).
+            .map(|handle| handle.residency.slot().affiliate())
+            .ok_or_else(|| anyhow!("cell runtime is not published at epoch {epoch}: {cell}"))?;
+        // The Worker entry, run in the isolate that hosts the cell it will
+        // route to. The call still goes out through the host -- every cell
+        // dispatch does -- but it comes back to an isolate that is already
+        // warm for this cell, with its storage open and its instance live.
+        //
+        // It needs no rescheduling any more. A Worker fetch could not be
+        // nested inside an actor event, and delivery used to nest, so a job
+        // that arrived mid-event had to be handed back to the stateless
+        // pool. Events no longer nest: this is an entry like any other, and
+        // it waits for its turn rather than for the isolate to go idle.
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            entrypoint: None,
+            invocation_limits: None,
+            url,
+            method,
+            body,
+            headers,
+            request_id: Some(request_id),
+            tail_report: None,
+            reply,
+        };
+        tokio::spawn(async move {
+            let _inline_activity = inline_activity;
+            drive_worker_on_cell(isolate, job).await;
+        });
+        receive
+            .await
+            .context("cell isolate dropped Worker response")?
+    }
+
+    /// Call a service binding. `generation` is the caller's, so the target
+    /// comes from the deployment graph the caller was built with.
+    pub async fn fetch_service(&self, call: ServiceFetch) -> anyhow::Result<HttpResponse> {
+        let ServiceFetch {
+            request_id,
+            generation,
+            script,
+            entrypoint,
+            url,
+            method,
+            body,
+            headers,
+            redirect,
+            cancel,
+        } = call;
+        let generation = self.generation_for_call(generation, &script);
+        let pool = generation
+            .service(&script)
+            .ok_or_else(|| anyhow!("no service Worker for script {script}"))?;
+        // The callee entry carries the caller's id when one named the
+        // call (every script subrequest now registers, like a DO call),
+        // so an abort published for the call lands on the callee;
+        // otherwise the callee mints a fresh identity no publisher names.
+        let cancellation = request_id
+            .map(RequestCancellationLifetime::from_request_id)
+            .unwrap_or_else(RequestCancellationLifetime::stateless);
+        let response = pool.fetch_target(
+            entrypoint,
+            url,
+            method,
+            body,
+            headers,
+            Some(cancellation.clone()),
+        );
+        let response = receive_service_fetch_response(response, cancellation, cancel).await?;
+        if redirect == "error" && matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            return Err(anyhow::anyhow!(
+                "{}Received a redirect response with redirect mode set to \"error\".",
+                crate::js::FETCH_TYPE_ERROR_MARKER
+            ));
+        }
+        Ok(response)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rpc_service(
+        &self,
+        generation: GenerationId,
+        script: &str,
+        entrypoint: String,
+        props: Vec<u8>,
+        operation: crate::WorkerRpcOperation,
+        request_id: Option<js::RequestId>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let generation = self.generation_for_call(generation, script);
+        let pool = generation
+            .service(script)
+            .ok_or_else(|| anyhow!("no service Worker for script {script}"))?;
+        let cancellation = request_id
+            .map(RequestCancellationLifetime::from_request_id)
+            .unwrap_or_else(RequestCancellationLifetime::stateless);
+        let call_id = cancellation.request_id();
+        let response = pool.rpc(entrypoint, props, operation, Some(cancellation.clone()));
+        match cancel {
+            Some(rx) => crate::asyncrt::select_biased! {
+                "a completed service RPC answer wins a tie with the caller's disposal";
+                result = response => result,
+                _ = wait_service_rpc_cancel(rx) => {
+                    crate::js::mark_explicit_abort(call_id);
+                    cancellation.publish_abort();
+                    Err(anyhow!("the RPC call was canceled because its promise was disposed"))
+                }
+            },
+            None => response.await,
+        }
+    }
+
+    /// Dispatch one broker-leased batch to its attached consumer script.
+    pub async fn queue_service(
+        &self,
+        generation: GenerationId,
+        script: &str,
+        batch: js::QueueBatch,
+    ) -> anyhow::Result<js::QueueDispatchResult> {
+        let generation = self.generation_for_call(generation, script);
+        generation
+            .service(script)
+            .ok_or_else(|| anyhow!("no Queue consumer Worker for script {script}"))?
+            .queue(batch)
+            .await
+    }
+
+    pub async fn restore_cell(
+        &self,
+        cell: &str,
+        spec: &cello_logic::RestoreSpec,
+    ) -> anyhow::Result<cello_logic::RestoreOutcome> {
+        // Fail a vanished class before touching the disk, with the same
+        // verdict `start_cell` would reach after restoring (denoland/celld#276).
+        // Restoring first downloads the replica and seeds the restored alarm's
+        // in-process timer; the start then fails, the timer fires, and the
+        // cell hot-loops overdue alarms without application traffic.
+        let class = cell
+            .split_once(':')
+            .map(|(class, _)| class)
+            .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
+        if self.generation().cell_config(cell).is_none() {
+            return Err(anyhow!("no Worker exports Durable Object class {class}"));
+        }
+        let path = self.db_path(cell, spec.epoch);
+        self.facets.register(cell, spec);
+        if let Some(replication) = &self.replication {
+            let (restored_path, restored, vfs) = replication.restore(cell, spec, true).await?;
+            if restored_path != path {
+                return Err(anyhow!(
+                    "replication restored {} instead of {}",
+                    restored_path.display(),
+                    path.display()
+                ));
+            }
+            return Ok(cello_logic::RestoreOutcome {
+                restored,
+                alarm: self.restored_alarm(cell, &path, vfs.as_deref()).await,
+            });
+        }
+        let parent = path.parent().context("cell database has no parent")?;
+        let parent = parent.to_path_buf();
+        let parent_display = parent.display().to_string();
+        let filesystem = asyncrt::fs();
+        asyncrt::blocking(move || filesystem.create_dir_all(&parent))
+            .await?
+            .with_context(|| format!("create cell data directory {parent_display}"))?;
+        Ok(cello_logic::RestoreOutcome {
+            restored: false,
+            alarm: self.restored_alarm(cell, &path, None).await,
+        })
+    }
+
+    /// The alarm the restored database already had armed, read directly by
+    /// path. Read-only, and the connection is dropped here -- the isolate
+    /// opens the same file moments later through `spawn_cell`.
+    async fn restored_alarm(
+        &self,
+        cell: &str,
+        path: &std::path::Path,
+        vfs: Option<&str>,
+    ) -> Option<cello_logic::RestoredAlarm> {
+        // A paged cell's alarm read faults pages in on the reading thread, so
+        // it runs on a blocking thread rather than on this runtime worker.
+        let path_ = path.to_string_lossy().into_owned();
+        let cell_ = cell.to_string();
+        let vfs_ = vfs.map(str::to_string);
+        let persisted = asyncrt::blocking(move || {
+            crate::storage::persisted_alarm(&path_, &cell_, vfs_.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+        restored_alarm_from_persisted(cell, persisted, |at_ms| {
+            self.alarm_covered(
+                cell,
+                cello_logic::wake::AlarmSnapshot::without_wake(Some(at_ms)),
+            )
+        })
+    }
+
+    /// Detach every resident runtime, prove and retain its exact database path,
+    /// and remove stale live-named epochs. The caller has already stopped
+    /// admission and drained request effects.
+    pub async fn prepare_clean_reload(
+        &self,
+        cells: &[cello_logic::PresenceCell],
+    ) -> anyhow::Result<usize> {
+        let replication = self
+            .replication
+            .as_ref()
+            .context("clean reload requires replication")?;
+        let keep: BTreeSet<_> = cells
+            .iter()
+            .map(|cell| (cell.id.clone(), cell.epoch))
+            .collect();
+        anyhow::ensure!(
+            keep.len() == cells.len(),
+            "clean reload resident inventory contains duplicates"
+        );
+        // A restore the preserve retired can still be running. Close the
+        // activation gate before the closes: it waits for every activation in
+        // flight to write its last page and refuses any later one, so none
+        // starts while the resident set is stopped, and the prune below lists
+        // every database an activation opened instead of leaving it live
+        // behind the marker.
+        replication.close_activations_for_reload().await;
+        let mut closes = futures_util::stream::iter(cells.iter().cloned())
+            .map(|cell| {
+                let runtime = self.clone();
+                let replication = replication.clone();
+                async move {
+                    // A normal stop releases the replica before returning.
+                    // Keep it registered until the final capture proves the
+                    // stopped database position present in the bucket.
+                    runtime.swap_out_cell(&cell.id, cell.epoch).await?;
+                    for facet in runtime.facets.stopping(&cell.id, cell.epoch) {
+                        replication.close_for_reload(&facet, cell.epoch).await?;
+                        runtime.facets.stopped(&cell.id, cell.epoch, &facet);
+                    }
+                    replication.close_for_reload(&cell.id, cell.epoch).await?;
+                    runtime.facets.forget(&cell.id, cell.epoch);
+                    anyhow::Ok(())
+                }
+            })
+            .buffer_unordered(128);
+        while let Some(result) = closes.next().await {
+            result?;
+        }
+        let pruned = replication.prune_for_reload(&keep).await?;
+        Ok(pruned)
+    }
+
+    /// Take a cell out of its isolate for a generation swap.
+    ///
+    /// The first half of `stop_cell` and nothing more: close the application
+    /// database in the isolate that holds it, and drop the residency so the
+    /// isolate can be reclaimed once its last cell leaves. The replica keeps
+    /// its handle and its file, the owner record keeps its epoch, and the
+    /// core starts the cell again on the current generation as soon as it
+    /// hears the stop. A cell already gone is not an error: the swap and an
+    /// eviction can race, and the eviction's stop did this work.
+    pub async fn swap_out_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        // The isolates to release, taken by reference rather than by handle.
+        // A release that fails can leave this cell's database open in that
+        // realm, and the handle owns both the residency that keeps the realm
+        // from being reclaimed and the registry entry a retry finds it
+        // through -- so only a release that succeeded gives them up.
+        let slots: Vec<(Arc<crate::pool::Slot>, GenerationId)> = {
+            let cells = self.cells.lock().expect("cell registry poisoned");
+            [&cells.starting, &cells.published]
+                .into_iter()
+                .filter_map(|residents| residents.get(cell))
+                .filter(|handle| handle.epoch == epoch)
+                .map(|handle| (handle.residency.slot().clone(), handle.generation))
+                .collect()
+        };
+        // A cell whose SQLite destroyed a transaction restarts on its own
+        // generation. Its old instance's `waitUntil` work stays in this isolate,
+        // and SQL handles there are keyed by scope, so the restart must open elsewhere.
+        if crate::storage::sql_broken(cell) {
+            // Placement skips a retiring isolate, which frees only once no cell
+            // or request is left in it. The release below clears the mark, so
+            // every slot is condemned first, and a retried release keeps them.
+            for (slot, _) in &slots {
+                slot.condemn("a cell restarts after SQLite destroyed a transaction");
+            }
+        }
+        for (slot, generation) in slots {
+            // Taking the isolate for this turn is the barrier: an event of
+            // this cell either finished its turn before it or has not
+            // started one, so closing its SQLite cannot land mid-handler.
+            slot.turn(|worker| {
+                #[cfg(debug_assertions)]
+                if let Some(error) = crate::engine_api::injected_swap_release_failure() {
+                    return Err(error);
+                }
+                worker.own_cell(cell, None)
+            })
+            .await
+            .with_context(|| format!("release {cell} from its isolate for a generation swap"))?;
+            crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
+            tracing::info!(
+                event = "generation_swap_out",
+                scope = %cell,
+                epoch,
+                generation,
+                "cell left its isolate for a generation swap"
+            );
+        }
+        // Released, so the placements can go back. Dropping each handle drops
+        // its residency, which is what lets the isolate be reclaimed once its
+        // last cell has left.
+        Self::retire_local_hibernatable_sockets(cell);
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        let CellRegistry {
+            starting,
+            published,
+        } = &mut *cells;
+        for residents in [starting, published] {
+            if residents
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                residents.remove(cell);
+            }
+        }
+        drop(cells);
+        if let Some(replication) = &self.replication {
+            replication.ltx().shrink_cell_memory(cell, epoch);
+        }
+        Ok(())
+    }
+
+    /// Tier-1 idle drop (`StopCause::Park`): release the cell's JavaScript
+    /// isolate to free V8 memory while keeping its local SQLite database and
+    /// LTX replication handle open and warm. Uses the priority cell turn so
+    /// parking never stalls behind stateless Worker turns.
+    pub async fn park_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let slots: Vec<Arc<crate::pool::Slot>> = {
+            let cells = self.cells.lock().expect("cell registry poisoned");
+            [&cells.starting, &cells.published]
+                .into_iter()
+                .filter_map(|residents| residents.get(cell))
+                .filter(|handle| handle.epoch == epoch)
+                .map(|handle| handle.residency.slot().clone())
+                .collect()
+        };
+        if crate::storage::sql_broken(cell) {
+            for slot in &slots {
+                slot.condemn("a parked cell had a broken SQLite transaction");
+            }
+        }
+        for slot in slots {
+            slot.turn_cell(cell, |worker| worker.own_cell(cell, None))
+                .await
+                .with_context(|| format!("release {cell} from its isolate for idle park"))?;
+            crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
+        }
+        Self::retire_local_hibernatable_sockets(cell);
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        let CellRegistry {
+            starting,
+            published,
+        } = &mut *cells;
+        for residents in [starting, published] {
+            if residents
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                residents.remove(cell);
+            }
+        }
+        drop(cells);
+        if let Some(replication) = &self.replication {
+            replication.ltx().shrink_cell_memory(cell, epoch);
+        }
+        Ok(())
+    }
+
+    /// Materialize an isolate and retain it as non-routable until publication.
+    /// Start a cell's runtime and report which isolate took its realm and the
+    /// generation it belongs to. The core groups eviction on the isolate and
+    /// the swap pump keys on the generation, so both come back from here.
+    pub async fn start_cell(
+        &self,
+        cell: String,
+        epoch: u64,
+        fresh: bool,
+    ) -> anyhow::Result<(cello_logic::isolate::HeapId, GenerationId)> {
+        let db_path = self.db_path(&cell, epoch);
+        let class = cell
+            .split_once(':')
+            .map(|(class, _)| class)
+            .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
+        let generation = self.generation();
+        let config = generation
+            .cell_config(&cell)
+            .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
+        // The object's `running` is read synchronously, so the engine
+        // answers it here, before the object exists. A container a previous
+        // activation on this node left running is adopted by name.
+        if config.container_class(class) {
+            let engine = crate::container::engine().await?;
+            engine.attach(&cell, class).await?;
+        }
+        let startup_timing = CellIsolateStartupTiming {
+            started: Instant::now(),
+            scope: cell.clone(),
+            node: self.node.clone(),
+            region: self.region.clone(),
+            epoch,
+            fresh,
+        };
+
+        let isolates = generation
+            .cell_isolates(&config.script_name)
+            .ok_or_else(|| anyhow!("no cell isolates for script {}", config.script_name))?;
+        // Building an isolate compiles the script, so it runs on a blocking
+        // thread: the pool builds before taking its lock, but the caller is a
+        // tokio worker either way.
+        let placed = {
+            let isolates = isolates.clone();
+            tokio::task::spawn_blocking(move || isolates.place_cell())
+                .await
+                .context("cell placement panicked")?
+        };
+        let residency = match placed {
+            Ok(residency) => residency,
+            Err(error) => {
+                startup_timing.emit("error", "worker_load");
+                return Err(error);
+            }
+        };
+        let placed_in = residency.slot().heap_id();
+
+        // Everything the cell needs that the isolate must do: open its
+        // SQLite — which the isolate owns, not the caller — and restore its
+        // persisted id name. A paged restore leaves the file sparse behind
+        // the activation's VFS, so the actor's connection must open through
+        // it too.
+        //
+        // A direct call rather than a job: adoption is not an event, it runs
+        // no handler, and it needs one turn.
+        // The activation's own answer, not a guess from an absent handle: a
+        // cell removed between restore and adoption must not be opened
+        // plainly over a sparse or missing file.
+        let activation = crate::storage::next_activation_token();
+        let paged_vfs = match self.replication.as_ref() {
+            Some(replication) => match replication.ltx().activation_vfs(&cell, epoch) {
+                Ok(vfs) => vfs,
+                Err(error) => {
+                    startup_timing.emit("error", "storage_open");
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        let adopted = residency
+            .adopt(
+                &cell,
+                CellStorage {
+                    path: path_text(&db_path),
+                    epoch,
+                    activation,
+                    replicated_wake: self.wake.is_some(),
+                    vfs: paged_vfs.as_deref(),
+                },
+            )
+            .await;
+        let (residency, alarm) = match adopted {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                startup_timing.emit("error", "storage_open");
+                return Err(error);
+            }
+        };
+        let startup_us = startup_timing.emit("ready", "");
+
+        {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            if cells.starting.contains_key(&cell) || cells.published.contains_key(&cell) {
+                return Err(anyhow!("cell runtime already exists: {cell}"));
+            }
+            cells.starting.insert(
+                cell.clone(),
+                CellHandle {
+                    epoch,
+                    activation,
+                    generation: generation.id,
+                    startup_us,
+                    residency,
+                    alarm,
+                    requests: Arc::new(CellRequestAdmission {
+                        in_flight: AtomicUsize::new(0),
+                        saturated: AtomicBool::new(false),
+                        limit: self.max_cell_requests,
+                    }),
+                },
+            );
+            // Under the lock, after the insert, like the reporter: a
+            // coverage report racing the startup observation then finds
+            // the handle instead of dropping its report, and this
+            // observation keeps its order relative to the reporter's.
+            (self.alarm_observer)(cell.clone(), alarm, WakeCoverage::Unconfirmed);
+            Ok((placed_in, generation.id))
+        }
+    }
+
+    /// Make the exact started generation visible to request dispatch.
+    pub fn publish_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        if cells
+            .starting
+            .get(cell)
+            .is_none_or(|handle| handle.epoch != epoch)
+        {
+            return Err(anyhow!("no started cell runtime for {cell} epoch {epoch}"));
+        }
+        let handle = cells
+            .starting
+            .remove(cell)
+            .expect("checked started runtime");
+        let startup_us = handle.startup_us;
+        if let Some(replaced) = cells.published.insert(cell.to_string(), handle) {
+            // Nothing to shut down: the isolate serves other cells, and
+            // dropping the handle drops the residency that held its place.
+            drop(replaced);
+            return Err(anyhow!("replaced published cell runtime for {cell}"));
+        }
+        drop(cells);
+        tracing::info!(
+            event = "cell_runtime_publication",
+            outcome = "published",
+            scope = %cell,
+            node = %self.node,
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            epoch,
+            isolate_startup_us = startup_us,
+            "cell runtime published"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn stop_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        mode: StopMode,
+    ) -> anyhow::Result<()> {
+        // No facet opens once the stop begins; the facet loop below stops
+        // the streams this answers again, with any that opened before.
+        let had_facets =
+            self.facets.used_facets(cell, epoch) || !self.facets.stopping(cell, epoch).is_empty();
+        if let Some(engine) = crate::container::engine_if_ready() {
+            // Only an idle eviction keeps the cell on this node, so only it
+            // keeps the container: the next activation here reconnects. A
+            // fence and a failed activation leave the owner record as it is.
+            let release = match &mode {
+                StopMode::Evict {
+                    preserve_local: true,
+                    ..
+                } => crate::container::Release::Keep,
+                StopMode::CloseInPlace | StopMode::Rebase => crate::container::Release::Undecided,
+                StopMode::Evict { .. } | StopMode::Discard => crate::container::Release::Destroy,
+            };
+            engine.release(cell, release).await;
+        }
+        let mut stopped = Vec::new();
+        {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            if cells
+                .starting
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                if let Some(handle) = cells.starting.remove(cell) {
+                    stopped.push(handle);
+                }
+            }
+            if cells
+                .published
+                .get(cell)
+                .is_some_and(|handle| handle.epoch == epoch)
+            {
+                if let Some(handle) = cells.published.remove(cell) {
+                    stopped.push(handle);
+                }
+            }
+        }
+        for handle in stopped {
+            // Give the cell back rather than shutting the isolate down: it
+            // serves other cells. Taking the isolate for this turn is the
+            // barrier — an event of this cell either finished its turn
+            // before it, or has not started one — so closing its SQLite
+            // cannot land under a handler that is mid-turn.
+            // The cell's own lane, not the shared stateless one: this stop
+            // follows the turns already admitted for this cell, and it does
+            // not wait behind every stateless turn queued on the isolate. On
+            // a loaded node that queue held a handoff batch for minutes.
+            let _ = handle
+                .residency
+                .slot()
+                .turn_cell(cell, |worker| worker.own_cell(cell, None))
+                .await;
+            // Dropping the handle drops its residency, which is what gives
+            // the isolate its place back — and what lets `retire` reclaim
+            // the isolate once no cell is left in it.
+            drop(handle);
+        }
+        Self::retire_local_hibernatable_sockets(cell);
+        // After the give-back, so the root cannot start another facet call,
+        // and before the facet streams stop, so no write reaches a file that
+        // the facet's eviction unlinked.
+        crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Stop).await;
+        let Some(replication) = &self.replication else {
+            self.facets.forget(cell, epoch);
+            return Ok(());
+        };
+        // The root and its facets stop in the order `FacetStreams::stop_root`
+        // owns, which a test drives through its failures.
+        let stop_root = || async {
+            // Every stop releases the handle, and this does not consult
+            // `stopped_runtime`. The replication entry is created by
+            // `Effect::Restore` and the registry entry by
+            // `Effect::StartRuntime`, so the entry outlives a start that fails
+            // between the two and there is nothing else that would ever remove
+            // it. Its lifetime is the activation's, not the registry's.
+            //
+            // The mode pairs the durability authority with the file outcome.
+            // Passing these as independent booleans let cleanup close a proved
+            // remote restore in place, where no later activation could use it.
+            match &mode {
+                // A failed final sync leaves the handle and files in place.
+                // This call is therefore intentionally retryable after the
+                // runtime itself has already stopped. An abandoned one is not:
+                // it returns `EvictionAbandoned`, and the caller ends the stop
+                // instead of trying again.
+                StopMode::Evict {
+                    preserve_local,
+                    abandon,
+                } => replication
+                    .evict(cell, epoch, *preserve_local, abandon.as_deref())
+                    .await
+                    .map(|_| ()),
+                StopMode::Rebase => replication.release(cell, epoch).await,
+                StopMode::CloseInPlace => replication.close_in_place(cell, epoch).await,
+                StopMode::Discard => {
+                    replication.ltx().discard(cell, epoch);
+                    Ok(())
+                }
+            }
+        };
+        let stop_facet = |facet: String| {
+            let mode = &mode;
+            async move {
+                // A retry after the facet's stream stopped, or after shutdown
+                // took the handle, has nothing left to stop.
+                if !replication.ltx().is_resident(&facet, epoch) {
+                    return Ok(());
+                }
+                match mode {
+                    // A facet keeps no local file past an eviction: its handler
+                    // writes through a connection of its own, which can outlive
+                    // the root's stop, and a preserved file would become the
+                    // next activation's baseline. The root is gone by now, so
+                    // the eviction is not abandoned.
+                    StopMode::Evict { .. } => replication
+                        .evict(&facet, epoch, false, None)
+                        .await
+                        .map(|_| ()),
+                    StopMode::Rebase => replication.release(&facet, epoch).await,
+                    StopMode::CloseInPlace => replication.close_in_place(&facet, epoch).await,
+                    StopMode::Discard => {
+                        replication.ltx().discard(&facet, epoch);
+                        Ok(())
+                    }
+                }
+            }
+        };
+        let result = self
+            .facets
+            .stop_root(
+                cell,
+                epoch,
+                replication.ltx().is_resident(cell, epoch),
+                stop_root,
+                stop_facet,
+            )
+            .await;
+        // Facets keep no local file past an eviction, so a root that opened
+        // any facet in this residency cannot resume in the same epoch: a later
+        // facet open would see the facet's own e<epoch>/ prefix already
+        // populated in the bucket. Drop the root's dormant-resume certificate
+        // so its next wake claims epoch+1 cleanly.
+        if had_facets && result.is_ok() {
+            replication.ltx().forget_dormant_resume(cell, epoch);
+        }
+        result
+    }
+
+    /// Notify the host to dispatch the abnormal close of every local-only
+    /// hibernatable endpoint whose peer isolate just went away.
+    fn retire_local_hibernatable_sockets(cell: &str) {
+        crate::ws_registry::ws_release_cell_hibernation(cell);
+        let ids = crate::ws_registry::ws_retire_local_only_hibernatable(cell);
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(sender) = crate::host_channels::local_ws_pin_tx() {
+            for id in ids {
+                let _ = sender.send(crate::host_channels::LocalWsPinReq::Retire {
+                    scope: cell.to_string(),
+                    id,
+                });
+            }
+        }
+    }
+
+    pub async fn fetch_cell(
+        &self,
+        cell: String,
+        name: Option<String>,
+        request: RuntimeFetch,
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> anyhow::Result<HttpResponse> {
+        let RuntimeFetch {
+            url,
+            method,
+            body,
+            headers,
+            request_id,
+            order,
+            parent,
+            operator_ingress,
+        } = request;
+        let admitted = match self.admit_cell_request(&cell)? {
+            Some(admitted) => admitted,
+            None => {
+                return Ok(HttpResponse {
+                    status: 503,
+                    headers: vec![
+                        ("retry-after".to_string(), "1".to_string()),
+                        (
+                            crate::peer_auth::OVERLOAD_HEADER.to_string(),
+                            "cell".to_string(),
+                        ),
+                    ],
+                    body: b"cell request limit reached".to_vec(),
+                    websocket: None,
+                    stream: None,
+                    write_position: None,
+                    observed_position: None,
+                });
+            }
+        };
+        let AdmittedCellRequest {
+            affiliation,
+            permit,
+        } = admitted;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Fetch {
+            request_id,
+            scope: cell,
+            name,
+            url,
+            method,
+            body,
+            headers,
+            reply,
+            order,
+            operator_ingress,
+        };
+        let cancellation = if let Some(request_id) = request_id {
+            let mut requests = self
+                .remote_requests
+                .lock()
+                .expect("request registry poisoned");
+            requests.prune();
+            if matches!(
+                requests.states.remove(&request_id),
+                Some(RemoteRequestState::PendingAbort(_))
+            ) {
+                requests.completed(request_id);
+                return Err(anyhow!("the client disconnected before dispatch"));
+            }
+            Some(requests.active(request_id))
+        } else {
+            None
+        };
+        let alarm_reporter = self.alarm_reporter.clone();
+        let drive_cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            drive_cell_with_request_cancellation(
+                affiliation,
+                job,
+                Some(alarm_reporter),
+                parent,
+                drive_cancellation,
+            )
+            .await;
+        });
+        let result = receive_cell_fetch_reply(receive, cancellation, cancel).await;
+        if let Some(request_id) = request_id {
+            let mut requests = self
+                .remote_requests
+                .lock()
+                .expect("request registry poisoned");
+            requests.completed(request_id);
+        }
+        result
+    }
+
+    /// Tell a cell to abandon a fetch, by name.
+    ///
+    /// `fetch_cell` drops its reply receiver and returns when its explicit
+    /// cancellation signal arrives. A caller that learns about a hang-up only
+    /// in a destructor has no future left to receive that signal, so it uses
+    /// this direct path instead.
+    pub fn abort_fetch(&self, cell: &str, request_id: js::RequestId) {
+        let mut requests = self
+            .remote_requests
+            .lock()
+            .expect("request registry poisoned");
+        requests.prune();
+        requests.abort(request_id);
+        drop(requests);
+        let _ = cell;
+    }
+
+    pub fn published_epoch(&self, cell: &str) -> Option<u64> {
+        self.cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(cell)
+            .map(|handle| handle.epoch)
+    }
+
+    /// The application generation whose isolate holds `cell`, when the
+    /// cell is resident. Read beside [`Self::published_epoch`]: the two
+    /// are the serving residency cross-isolate stub validation matches.
+    pub fn published_generation(&self, cell: &str) -> Option<GenerationId> {
+        self.cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get(cell)
+            .map(|handle| handle.generation)
+    }
+
+    pub fn alarm(&self, cell: &str) -> Option<i64> {
+        self.with_alarm(cell, |at_ms| at_ms)
+    }
+
+    /// Read the cell's alarm cache and call `f` before the registry lock is
+    /// released. The reporter sends under the same lock, so whatever `f`
+    /// sends is ordered with the reporter's sends: a read taken here cannot
+    /// reach the core after a fresher report (see `alarm_reporter`).
+    pub fn with_alarm<T>(&self, cell: &str, f: impl FnOnce(Option<i64>) -> T) -> T {
+        self.with_alarm_snapshot(cell, |alarm| f(alarm.at_ms()))
+    }
+
+    /// Tell the core that a wake entry now covers the alarm `maintained`
+    /// describes. Nothing else would: the reporter and the startup observer
+    /// send every new installation uncovered, and a restored alarm keeps the
+    /// core refusing eviction until some later activity finishes. This reads
+    /// and sends under the registry lock, like the reporter, so it cannot
+    /// overtake a newer installation. It says nothing once the cache holds
+    /// a different installation; a committed write can advance the cached
+    /// position without installing a new alarm, so the comparison is by
+    /// installation, not by full snapshot.
+    pub(crate) fn report_alarm_coverage(
+        &self,
+        cell: &str,
+        maintained: cello_logic::wake::AlarmSnapshot,
+    ) {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let Some(handle) = cells
+            .published
+            .get(cell)
+            .or_else(|| cells.starting.get(cell))
+        else {
+            return;
+        };
+        let alarm = handle.alarm;
+        if !alarm.same_installation(maintained)
+            || alarm.at_ms().is_none()
+            || !self.alarm_covered(cell, alarm)
+        {
+            return;
+        }
+        (self.alarm_observer)(cell.to_string(), alarm, WakeCoverage::Confirmed);
+    }
+
+    pub(crate) fn with_alarm_snapshot<T>(
+        &self,
+        cell: &str,
+        f: impl FnOnce(cello_logic::wake::AlarmSnapshot) -> T,
+    ) -> T {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let alarm = cells
+            .published
+            .get(cell)
+            .or_else(|| cells.starting.get(cell))
+            .map(|handle| handle.alarm)
+            .unwrap_or_else(|| cello_logic::wake::AlarmSnapshot::without_wake(None));
+        f(alarm)
+    }
+
+    pub async fn fire_alarm(
+        &self,
+        op: cello_logic::OpId,
+        cell: String,
+        scheduled_ms: i64,
+    ) -> anyhow::Result<(cello_logic::wake::AlarmSnapshot, bool, Option<u64>)> {
+        let request_id = js::next_request_id();
+        let cancel = self
+            .alarm_requests
+            .lock()
+            .expect("alarm registry poisoned")
+            .begin(cell.clone(), op, request_id);
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Alarm {
+            request_id: Some(request_id),
+            scope: cell.clone(),
+            scheduled_ms,
+            claim: js::AlarmDispatch::Due,
+            reply,
+        };
+        let guard = AlarmRequestGuard {
+            registry: self.alarm_requests.clone(),
+            cell: cell.clone(),
+            op,
+            request: request_id,
+        };
+        let isolate = self.cell_isolate(&cell)?;
+        let alarm_reporter = self.alarm_reporter.clone();
+        let drive = crate::asyncrt::spawn(async move {
+            let _guard = guard;
+            drive_alarm(isolate, job, Some(alarm_reporter)).await
+        });
+        if cancel {
+            js::abort_request_for_shutdown(request_id);
+        }
+        let result = receive.await.context("cell isolate dropped alarm result")?;
+        match result {
+            // A handler that returned settled its claim inside its completion
+            // turn (`Answer::Alarm`), so the snapshot and the delta it replied
+            // with are already final and nothing below reads the drive's
+            // position. The drive itself runs on, because a completed cell
+            // event keeps its pending I/O (`completed_cell_event`), exactly as
+            // it does after a fetch answers. Waiting for it here held the
+            // core in `AlarmState::Firing` until the leftover I/O ended or the
+            // operation deadline expired the firing, so an `alarm()` that left
+            // one pending timer — what `AbortSignal.timeout` leaves behind
+            // after its fetch finished — delayed every re-arm by up to
+            // `CELLO_OPERATION_DEADLINE_MS`, and the core booked a handler
+            // that succeeded as a stuck one (denoland/celld#228).
+            Ok((alarm, wrote)) => {
+                watch_detached_alarm_drive(drive, &cell, op);
+                Ok((alarm, self.alarm_covered(&cell, alarm), wrote))
+            }
+            Err(error) => {
+                // A cancelled or failed alarm settles its claim in the drive's
+                // final isolate turn. The event reply is itself held behind
+                // every wake-entry arm, so waiting for the drive makes that
+                // final cache authoritative before the core sees completion.
+                let final_write = drive.await.expect("cell alarm drive task panicked")?;
+                // The drive completed its final isolate turn before this
+                // branch. Its alarm cache is therefore authoritative even
+                // when the handler failed: `Some` is the automatic retry or
+                // an explicit re-arm, and `None` is an explicit change which
+                // wins over retry. Returning the old firing as an error would
+                // resurrect an alarm which storage no longer contains and
+                // leave a draining cell permanently uncovered.
+                //
+                // The position travels as it does for a success. What the
+                // handler committed before it failed, and the retry record
+                // the final turn wrote, are unproven writes the core must
+                // prove before a reader can reveal them; without a position
+                // the alarm settled at once and opened no barrier (#715).
+                // A handler that rejected settled its claim before its error
+                // left, so the error carries the whole delta; one that
+                // failed before or between turns had its record written by
+                // the final turn, whose sample is the later one.
+                let alarm = self.with_alarm_snapshot(&cell, |alarm| alarm);
+                Ok((
+                    alarm,
+                    self.alarm_covered(&cell, alarm),
+                    final_write.max(js::failed_write_position(&error)),
+                ))
+            }
+        }
+    }
+
+    pub fn abort_alarm(&self, cell: &str, op: cello_logic::OpId) {
+        let request = self
+            .alarm_requests
+            .lock()
+            .expect("alarm registry poisoned")
+            .aborting(cell, op);
+        if let Some(request) = request {
+            js::abort_request_for_shutdown(request);
+        }
+    }
+
+    /// Run `webSocketOpen`. The answer is the position the handler's writes
+    /// reached, or the error carries it, so the caller can open their barrier.
+    ///
+    /// `activation` is the runtime instance that dialed the socket. A stop
+    /// replaces the cell's runtime at the same epoch, so a handshake that
+    /// finishes after it must not be dispatched into the replacement: it
+    /// fails with [`DialingRuntimeGone`] instead (issue #370).
+    pub async fn ws_open(
+        &self,
+        cell: String,
+        ws_id: u64,
+        protocol: String,
+        activation: Option<u64>,
+    ) -> anyhow::Result<Option<u64>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::WsOpen {
+            scope: cell.clone(),
+            ws_id,
+            facet_opening: None,
+            protocol,
+            reply,
+        };
+        self.cell_event_of(
+            &cell,
+            activation,
+            job,
+            receive,
+            "cell isolate dropped WebSocket open",
+        )
+        .await
+    }
+
+    /// Run `webSocketOpen` in the facet `scope` that dialed `ws_id`. A write
+    /// of the handler is proved by the facet's next output, as for
+    /// `facet_ws_closed`.
+    pub async fn facet_ws_open(
+        &self,
+        scope: String,
+        facet: &js::FacetSocket,
+        ws_id: u64,
+        protocol: String,
+        activation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::WsOpen {
+            scope: scope.clone(),
+            ws_id,
+            facet_opening: Some(facet.opening),
+            protocol,
+            reply,
+        };
+        self.facet_event_of(
+            &scope,
+            facet,
+            activation,
+            job,
+            receive,
+            "facet isolate dropped WebSocket open",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn rpc(
+        &self,
+        cell: String,
+        name: Option<String>,
+        method: String,
+        args: js::RpcData,
+        request_id: Option<js::RequestId>,
+        trusted: bool,
+    ) -> anyhow::Result<js::RpcOutcome> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Rpc {
+            request_id,
+            scope: cell.clone(),
+            name,
+            method,
+            args,
+            trusted,
+            reply,
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped RPC result")
+            .await
+    }
+
+    /// Run one operation on a cross-isolate RPC stub the cell exported: a
+    /// method/property path against the exporting entry, or a release of
+    /// it. Answers an `RpcOutcome` like [`Self::rpc`], so the reply gates
+    /// the same way.
+    pub async fn stub_op(
+        &self,
+        cell: String,
+        stub_id: String,
+        path: Vec<String>,
+        args: Option<js::RpcData>,
+        release: bool,
+    ) -> anyhow::Result<js::RpcOutcome> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::StubOp {
+            scope: cell.clone(),
+            stub_id,
+            path,
+            args,
+            release,
+            reply,
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped stub result")
+            .await
+    }
+
+    pub async fn ws_message(
+        &self,
+        cell: String,
+        ws_id: u64,
+        data: js::WsIn,
+        started: tokio::sync::oneshot::Sender<()>,
+    ) -> anyhow::Result<js::WsDispatch> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::WsMessage {
+            scope: cell.clone(),
+            ws_id,
+            facet_opening: None,
+            data,
+            started: Some(started),
+            reply,
+        };
+        self.cell_event(
+            &cell,
+            job,
+            receive,
+            "cell isolate dropped WebSocket message",
+        )
+        .await
+    }
+
+    /// Run `webSocketClose`. The answer is the position the handler's writes
+    /// reached, or the error carries it, so the caller can open their barrier.
+    pub async fn ws_closed(
+        &self,
+        cell: String,
+        ws_id: u64,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    ) -> anyhow::Result<Option<u64>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::WsClosed {
+            scope: cell.clone(),
+            ws_id,
+            facet_opening: None,
+            code,
+            reason,
+            was_clean,
+            reply,
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped WebSocket close")
+            .await
+    }
+
+    /// Run `webSocketMessage` in the facet `scope` that accepted `ws_id`.
+    ///
+    /// The frames leave only after the facet's stream proves every write the
+    /// facet committed, as a facet's reply waits in `op_facet_fetch`. The
+    /// answer carries no position: a facet's write positions count in the
+    /// facet's stream, and the root cell's gate would read them as its own.
+    pub async fn facet_ws_message(
+        &self,
+        scope: String,
+        facet: &js::FacetSocket,
+        ws_id: u64,
+        data: js::WsIn,
+        started: tokio::sync::oneshot::Sender<()>,
+    ) -> anyhow::Result<js::WsDispatch> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::WsMessage {
+            scope: scope.clone(),
+            ws_id,
+            facet_opening: Some(facet.opening),
+            data,
+            started: Some(started),
+            reply,
+        };
+        let dispatch = self
+            .facet_event(
+                &scope,
+                facet,
+                job,
+                receive,
+                "facet isolate dropped WebSocket message",
+            )
+            .await?;
+        js::prove_facet_stream(facet.stream.clone(), facet.epoch).await?;
+        Ok(js::WsDispatch {
+            frames: dispatch.frames,
+            write_position: None,
+            observed_position: None,
+        })
+    }
+
+    /// Run `webSocketClose` in the facet `scope` that accepted `ws_id`. A
+    /// write of the handler is proved by the facet's next output, which
+    /// waits for the facet's whole stream.
+    pub async fn facet_ws_closed(
+        &self,
+        scope: String,
+        facet: &js::FacetSocket,
+        ws_id: u64,
+        code: u16,
+        reason: String,
+        was_clean: bool,
+    ) -> anyhow::Result<()> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::WsClosed {
+            scope: scope.clone(),
+            ws_id,
+            facet_opening: Some(facet.opening),
+            code,
+            reason,
+            was_clean,
+            reply,
+        };
+        self.facet_event(
+            &scope,
+            facet,
+            job,
+            receive,
+            "facet isolate dropped WebSocket close",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Start one event of a facet's socket and wait for its answer.
+    ///
+    /// A loaded Worker's isolate stays alive while its root's record holds
+    /// it. Any other facet runs in the root's own isolate, which the root's
+    /// residency pins. A facet that closed in either place is refused by the
+    /// event's own first turn (`facet_socket_refusal`).
+    async fn facet_event<T>(
+        &self,
+        scope: &str,
+        facet: &js::FacetSocket,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        self.facet_event_of(scope, facet, None, job, receive, dropped)
+            .await
+    }
+
+    /// Start one event of a facet's socket for work that names the runtime
+    /// instance it belongs to.
+    ///
+    /// A facet runs on its root's activation, so a dial's comparison is made
+    /// against the root's published handle under one registry lock: a stop
+    /// cannot replace the root between the comparison and the run and lend
+    /// the event to the replacement (#370). A loaded Worker's facet recorded
+    /// in a slot of its own still validates through its root.
+    async fn facet_event_of<T>(
+        &self,
+        scope: &str,
+        facet: &js::FacetSocket,
+        activation: Option<u64>,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        let root = if activation.is_some() {
+            Some(self.cell_isolate_of(&facet.root, activation)?)
+        } else {
+            None
+        };
+        let isolate = match js::recorded_facet_slot(&facet.root, facet.epoch, scope) {
+            Some(slot) => slot.affiliate(),
+            None => match root {
+                Some(root) => root,
+                None => self.cell_isolate(&facet.root)?,
+            },
+        };
+        // No alarm reporter: a facet cannot set an alarm.
+        run_cell_event(isolate, job, None, receive, dropped).await
+    }
+
+    /// The runtime activation currently serving `cell`, if a runtime is
+    /// installed for it.
+    ///
+    /// A stop replaces the cell's runtime and keeps its epoch, so a dialed
+    /// socket carries this token: comparing it with the resident one is what
+    /// tells the dialer from the replacement (issue #370).
+    pub fn cell_activation(&self, cell: &str) -> Option<u64> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        cells
+            .published
+            .get(cell)
+            .or_else(|| cells.starting.get(cell))
+            .map(|handle| handle.activation)
+    }
+
+    /// The isolate a published cell's events run in.
+    fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
+        self.cell_isolate_of(cell, None)
+    }
+
+    /// The isolate a published cell's events run in, refusing an event whose
+    /// activation is no longer the cell's resident one.
+    ///
+    /// The comparison and the affiliation are taken under one registry lock,
+    /// so a stop cannot swap another runtime in between them.
+    ///
+    /// The affiliation is taken UNDER the registry lock, while the cell's
+    /// Residency provably pins the slot, and it is held by the driver for the
+    /// event's entire async lifetime — including while the event is suspended
+    /// awaiting host I/O. Without it, a suspended event holds only a bare
+    /// Arc<Slot>: stop_cell() drops the Residency, the pool reaps the
+    /// "drained" isolate, and the resumed event enters a freed worker and
+    /// aborts the process (denoland/celld#147).
+    fn cell_isolate_of(
+        &self,
+        cell: &str,
+        activation: Option<u64>,
+    ) -> anyhow::Result<crate::pool::Affiliation> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let Some(handle) = cells.published.get(cell) else {
+            return Err(match activation {
+                // The cell's runtime was stopped, whatever removed it: the
+                // dialing runtime is gone, and a late handshake must not
+                // revive the cell under a replacement.
+                Some(_) => anyhow::Error::new(DialingRuntimeGone),
+                None => anyhow!("cell runtime is not published: {cell}"),
+            });
+        };
+        if activation.is_some_and(|activation| handle.activation != activation) {
+            return Err(anyhow::Error::new(DialingRuntimeGone));
+        }
+        Ok(handle.residency.slot().affiliate())
+    }
+
+    /// Reserve one fetch against a published cell and return its isolate
+    /// affiliation with the reservation. Returning either value alone would
+    /// let a caller run work that the target did not admit or release the
+    /// admission before the event's asynchronous lifetime ended.
+    fn admit_cell_request(&self, cell: &str) -> anyhow::Result<Option<AdmittedCellRequest>> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells
+            .published
+            .get(cell)
+            .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))?;
+        let Some(permit) = handle.requests.acquire() else {
+            let in_flight = handle.requests.in_flight.load(Ordering::Acquire);
+            if !handle.requests.saturated.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    event = "cell_overload_refused",
+                    scope = %cell,
+                    node = %self.node,
+                    region = %self.region,
+                    in_flight,
+                    limit = handle.requests.limit,
+                    "refused work for a saturated cell"
+                );
+            }
+            return Ok(None);
+        };
+        Ok(Some(AdmittedCellRequest {
+            affiliation: handle.residency.slot().affiliate(),
+            permit,
+        }))
+    }
+
+    /// Start one cell event and wait for its answer.
+    ///
+    /// The event is driven by its own task, so this future holds nothing
+    /// while it waits: the isolate is taken and given back one turn at a
+    /// time by `drive_cell`.
+    async fn cell_event<T>(
+        &self,
+        cell: &str,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        self.cell_event_of(cell, None, job, receive, dropped).await
+    }
+
+    /// Start one cell event for work that names the runtime instance it
+    /// belongs to; see [`Self::cell_isolate_of`].
+    async fn cell_event_of<T>(
+        &self,
+        cell: &str,
+        activation: Option<u64>,
+        job: CellJob,
+        receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+        dropped: &'static str,
+    ) -> anyhow::Result<T> {
+        let isolate = self.cell_isolate_of(cell, activation)?;
+        run_cell_event(
+            isolate,
+            job,
+            Some(self.alarm_reporter.clone()),
+            receive,
+            dropped,
+        )
+        .await
+    }
+}
+
+/// Drive one cell event in `isolate` on a task of its own, and wait for its
+/// answer.
+async fn run_cell_event<T>(
+    isolate: crate::pool::Affiliation,
+    job: CellJob,
+    report: Option<AlarmReporter>,
+    receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
+    dropped: &'static str,
+) -> anyhow::Result<T> {
+    tokio::spawn(drive_cell(isolate, job, report, None));
+    receive.await.context(dropped)?
+}
+
+fn restored_alarm_from_persisted(
+    _cell: &str,
+    persisted: Option<(i64, i64, u32, u32)>,
+    covered: impl FnOnce(i64) -> bool,
+) -> Option<cello_logic::RestoredAlarm> {
+    let at_ms = match persisted {
+        Some((at_ms, ..)) => at_ms,
+        None => -1,
+    };
+    if at_ms < 0 {
+        return None;
+    }
+    // The restore hint grants no publication or retirement authority. The
+    // opened SQLite connection installs the new writer identity first.
+    Some(cello_logic::RestoredAlarm {
+        at_ms,
+        covered: covered(at_ms),
+    })
+}
+
+/// The caller's trace context, when the ingress request carried one.
+/// Malformed headers are ignored; nothing here is trusted for anything
+/// but correlation and (under parentbased samplers, deliberately) the
+/// sampling decision.
+fn inbound_parent(job: &crate::WorkerJob) -> Option<crate::telemetry::ParentContext> {
+    if !crate::telemetry::active() {
+        return None;
+    }
+    let crate::WorkerJob::Fetch { headers, .. } = job else {
+        return None;
+    };
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+        .and_then(|(_, value)| crate::telemetry::parse_traceparent(value))
+}
+
+/// An op in flight, carrying the id of the promise it will resolve.
+type PendingOp = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (u64, Result<asyncrt::OpOut, String>)> + Send>,
+>;
+
+/// The ops one request is waiting on. Per request, not per isolate: that is
+/// what deleting the pump means, and it is why no attribution table exists.
+type Ops = futures_util::stream::FuturesUnordered<PendingOp>;
+
+fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
+    for (id, future) in started {
+        ops.push(Box::pin(async move { (id, future.await) }));
+    }
+}
+
+/// Cancel native futures and remove their JavaScript resolvers together.
+///
+/// A failed handler can still own a gated reply, but none of its handler ops
+/// can re-enter the isolate while that detached gate waiter finishes.
+fn abort_ops(ops: &mut Ops, entry: &mut js::InFlight) {
+    ops.clear();
+    // The caller is gone: publish its recorded child aborts directly. The
+    // drop above fires their guards, but each guard's receiver died with
+    // its own future, so the send reaches nothing — the registry publish
+    // is what retires an in-process callee. Entries that keep their ops
+    // never reach this purge and keep their children, as before.
+    js::publish_child_aborts(entry.io_context().take_child_cancels());
+    js::publish_child_aborts(entry.io_context().take_adopted_child_cancels());
+    entry.abandon();
+}
+
+/// Drive one stateless request to completion, one turn at a time.
+///
+/// The loop the pump used to run, owned by the request instead. Between turns
+/// it holds no isolate — only its affiliation, which is memory rather than
+/// CPU — so a handler awaiting I/O stops nothing else in that isolate.
+/// This compatibility entry owns any cancellation lifetime that it creates.
+/// A caller with an abort publisher must use
+/// `RequestCancellationLifetime::drive_stateless_fetch` instead.
+#[doc(hidden)]
+pub fn drive(
+    slot: Arc<crate::pool::Slot>,
+    job: crate::WorkerJob,
+    telemetry: Option<(Arc<str>, Arc<str>)>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    drive_affiliated(
+        slot.affiliate(),
+        StatelessWorkerJob::driver_owned(job),
+        telemetry,
+    )
+}
+
+fn drive_affiliated(
+    affiliation: crate::pool::Affiliation,
+    job: StatelessWorkerJob,
+    telemetry: Option<(Arc<str>, Arc<str>)>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    drive_affiliated_with_budget(affiliation, job, telemetry, js::handler_budget())
+}
+
+fn drive_affiliated_with_budget(
+    affiliation: crate::pool::Affiliation,
+    job: StatelessWorkerJob,
+    telemetry: Option<(Arc<str>, Arc<str>)>,
+    budget: Duration,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let StatelessWorkerJob { job, cancellation } = job;
+    let driving = drive_affiliated_inner(affiliation, job, telemetry, budget);
+    drive_with_request_cancellation(driving, cancellation)
+}
+
+async fn drive_affiliated_inner(
+    affiliation: crate::pool::Affiliation,
+    job: crate::WorkerJob,
+    telemetry: Option<(Arc<str>, Arc<str>)>,
+    budget: Duration,
+) {
+    let slot = affiliation.slot().clone();
+    // One sampling decision per request, shared by the SERVER span and
+    // the turn context the handler's console/fetch children inherit. A
+    // caller's traceparent is honored per the spec: ids adopted either
+    // way, its sampled flag deciding only under a parentbased sampler.
+    let remote = telemetry.as_ref().and_then(|_| inbound_parent(&job));
+    let trace = telemetry
+        .as_ref()
+        .and_then(|_| crate::telemetry::start_trace_with_parent(remote.as_ref()));
+    let recording = trace.and_then(crate::telemetry::TraceContext::recording_ids);
+    let mut timing = telemetry.map(|(node, region)| {
+        StatelessTiming::start(&job, slot.id, node, region, recording, remote)
+    });
+    // Admission created `affiliation` before returning the isolate. It stays
+    // here for the request's whole life, so maintenance cannot free the heap
+    // between placement and this first turn or while a promise is suspended.
+    let _affiliation = affiliation;
+    drive_worker(
+        &slot,
+        job,
+        trace,
+        budget,
+        |entry| {
+            if let Some(timing) = &mut timing {
+                timing.answered(entry);
+            }
+        },
+        |_| {},
+    )
+    .await;
+}
+
+// Both worker placements use the same execution loop. Keep observation at
+// each turn separate from completion: response timing excludes waitUntil,
+// while the worker-on-cell span includes it. Neither observer owns cleanup.
+async fn drive_worker(
+    slot: &crate::pool::Slot,
+    job: crate::WorkerJob,
+    trace: Option<crate::telemetry::TraceContext>,
+    budget: Duration,
+    mut after_turn: impl FnMut(&js::InFlight),
+    on_finish: impl FnOnce(&js::InFlight),
+) {
+    let mut ops = Ops::new();
+
+    let (begun, started) = slot.turn(|worker| worker.turn_begin(job, trace)).await;
+    // Nothing is in flight; the reply already carries the error.
+    let Some(mut entry) = begun else {
+        drop(started);
+        return;
+    };
+    if entry.keeps_native_ops() {
+        adopt(&mut ops, started);
+    } else {
+        drop(started);
+        abort_ops(&mut ops, &mut entry);
+    }
+    after_turn(&entry);
+
+    loop {
+        while !entry.finished() {
+            let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
+                Wake::Op(op, result) => {
+                    slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
+                        .await
+                }
+                Wake::GatedReply(completion) => {
+                    entry.finish_gated_reply(completion);
+                    Vec::new()
+                }
+                Wake::CancelGatedReply => {
+                    entry.cancel_gated_reply();
+                    Vec::new()
+                }
+                Wake::CrossEntryGateChanged => {
+                    entry.finish_cross_entry_gates();
+                    Vec::new()
+                }
+                Wake::Cancelled { shutdown } => {
+                    let started = slot
+                        .turn(|worker| {
+                            if shutdown {
+                                worker.turn_cancel_for_shutdown(&mut entry)
+                            } else {
+                                worker.turn_cancel(&mut entry)
+                            }
+                        })
+                        .await;
+                    entry.cancel_gated_reply();
+                    started
+                }
+                Wake::Expired => {
+                    entry.time_out(budget);
+                    Vec::new()
+                }
+                Wake::BackgroundExpired => {
+                    let streaming = entry.has_response_stream();
+                    entry.expire_background();
+                    log_background_expired(streaming, entry.keeps_native_ops(), None);
+                    Vec::new()
+                }
+                Wake::Idle => {
+                    entry.stuck();
+                    Vec::new()
+                }
+                Wake::PendingEventIdle => {
+                    slot.turn(|worker| worker.turn_cancel_pending_events(&mut entry))
+                        .await
+                }
+                Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
+            };
+            if entry.keeps_native_ops() {
+                adopt(&mut ops, started);
+            } else {
+                drop(started);
+                abort_ops(&mut ops, &mut entry);
+            }
+            after_turn(&entry);
+        }
+        // A handoff can land after the last take but before retirement:
+        // another event's turn enqueues an op while this driver is between
+        // its wake take and its exit check. Retiring with it still queued
+        // discards accepted work with nothing logged (denoland/celld#207).
+        // Take once more before leaving; anything found rejoins the drive.
+        if entry.keeps_native_ops() {
+            // Close-if-empty-else-take under one mailbox hold: a handoff
+            // landing mid-exit is taken without closing and rejoins the
+            // drive, while an empty queue closes so anything arriving
+            // after is refused loudly at the source instead of parking
+            // for a driver that already left. Cross-thread turns can no
+            // longer interleave.
+            match entry.close_handed_ops_or_take() {
+                None => break,
+                Some(trailing) => {
+                    adopt(&mut ops, trailing);
+                    after_turn(&entry);
+                    continue;
+                }
+            }
+        }
+        // Finished with nothing keeping its native ops: nobody will poll
+        // whatever the last take finds, so close the mailbox first without
+        // entering the isolate. Only enter V8 when a trailing handoff actually
+        // raced with exit (the rare case).
+        let trailing = entry.take_handed_ops_closed();
+        if trailing.is_empty() {
+            break;
+        }
+        slot.turn(|worker| worker.turn_reject_handed_ops(&mut entry, trailing))
+            .await;
+        abort_ops(&mut ops, &mut entry);
+        after_turn(&entry);
+    }
+
+    on_finish(&entry);
+    // Dropping `ops` aborts whatever is still pending, which is what a region
+    // does on every exit path; their resolvers have to go with them.
+    entry.finish_tail_report();
+    entry.abandon();
+}
+
+/// What next moves a suspended request.
+enum Wake {
+    /// One of its own ops finished.
+    Op(u64, Result<asyncrt::OpOut, String>),
+    /// The detached output-gate waiter sent, or abandoned, the final reply.
+    GatedReply(Result<js::GatedReplyCompletion, tokio::sync::oneshot::error::RecvError>),
+    /// The handler has answered, so cancel its detached reply gate without
+    /// entering JavaScript again.
+    CancelGatedReply,
+    /// A cross-entry claim changed, or subscribing closed a retirement gap.
+    CrossEntryGateChanged,
+    /// Its client hung up, or shutdown forced the complete event to retire.
+    Cancelled { shutdown: bool },
+    /// It ran past the handler budget without answering.
+    Expired,
+    /// Its post-response work outlived the background budget (upstream
+    /// #275). The driver ends the background work so a retiring generation
+    /// can drain, rather than pinning the isolate until the process exits.
+    BackgroundExpired,
+    /// Nothing outstanding could ever move it.
+    Idle,
+    /// A nested Worker entrypoint is pending without native work. Reject that
+    /// call inside JavaScript so the enclosing event can catch the failure.
+    PendingEventIdle,
+    /// Nothing of its own is outstanding, but another event of the same cell
+    /// still could settle it. Look in and see.
+    Poll,
+}
+
+/// Report a post-response background phase the budget ended (upstream #275).
+///
+/// A streaming response body is not background work, so its expiry ends only
+/// the `waitUntil` claim the entry happens to share with the body: the body
+/// keeps streaming, and its own ops stay polled. Nothing is unhealthy there,
+/// so it is not a warning.
+fn log_background_expired(streaming: bool, keeps_native_ops: bool, scope: Option<&str>) {
+    let budget_s = crate::engine_api::background_budget().as_secs();
+    let scope = scope.unwrap_or("");
+    if streaming {
+        tracing::info!(
+            event = "cell_background_expired",
+            budget_s,
+            scope,
+            "post-response work outlived its budget while a response body streams; ended the background claim, the body keeps streaming"
+        );
+    } else if keeps_native_ops {
+        tracing::warn!(
+            budget_s,
+            scope,
+            "background work outlived its budget but keeps native ops; not ending it"
+        );
+    } else {
+        tracing::info!(
+            event = "cell_background_expired",
+            budget_s,
+            scope,
+            "post-response work outlived its budget; ending it"
+        );
+    }
+}
+
+fn take_cancellation_wake(request_id: Option<js::RequestId>) -> Option<Wake> {
+    js::take_request_cancellation(request_id).then(|| Wake::Cancelled {
+        shutdown: js::take_shutdown_cancellation(request_id),
+    })
+}
+
+/// Wait for whichever comes first, holding no isolate.
+///
+/// This is the whole of what a request does between turns, and it is
+/// deliberately the only place that waits: everything else in `drive` either
+/// holds the isolate or is arithmetic.
+async fn wake_with_cross_entry_gate(
+    ops: &mut Ops,
+    entry: &mut js::InFlight,
+    budget: Duration,
+) -> Wake {
+    let wait = entry.prepare_cross_entry_gate_wait();
+    // Bound post-response work (upstream #275): once the handler has
+    // settled, leftover timers and `waitUntil` keep the affiliation — and
+    // the isolate — only until the background budget. Past it the driver
+    // ends the background work, so a retiring generation drains instead of
+    // pinning a heap per deploy. The clock starts when the response is
+    // fully released (past the output gate), not when the handler settles.
+    //
+    // An open response body is not background work: it streams for as long
+    // as the client stays connected and the body keeps producing, so the
+    // budget never ends it. The `waitUntil` claim it shares the entry with is
+    // still bounded: expiry drops that claim, and the body keeps the ops it
+    // is made of (see the `BackgroundExpired` arm). Once that claim is gone,
+    // a streaming entry has nothing left to expire, so the gate stays quiet
+    // instead of re-expiring (and logging) every budget window per stream.
+    if entry.remaining(budget).is_none()
+        && entry.gated_reply_and_io_context().0.is_none()
+        && (entry.has_background() || !entry.has_response_stream())
+        && entry.background_expired(crate::engine_api::background_budget())
+    {
+        return Wake::BackgroundExpired;
+    }
+    // The backstop exists for one case: hung adopted work. An entry parked
+    // on an adopted op re-checks expiry only on a wake, which may never
+    // come, so the drive races the wait against the budget deadline. With
+    // no adopted work outstanding there is nothing hung to wake for: the
+    // deadline stays `None` and the drive parks. That kills two birds — a
+    // settled-waitUntil stream no longer hot-loops its elapsed deadline,
+    // and a detached timer is never retired by a backstop armed for work
+    // the budget must not reach. Either adopted signal arms it: ops the
+    // turn-end adopt routed from a retired origin (any op kind, including a
+    // plain fetch with no cancel id), or a still-registered adopted child
+    // call. The expiry predicate itself is unchanged: the arm still fires
+    // a grace past the deadline and re-checks inline, never `Poll`.
+    let deadline = if (entry.has_adopted_ops() || entry.io_context().has_adopted_child_cancels())
+        && entry.remaining(budget).is_none()
+        && entry.gated_reply_and_io_context().0.is_none()
+        && (entry.has_background() || !entry.has_response_stream())
+    {
+        entry.background_deadline(crate::engine_api::background_budget())
+    } else {
+        None
+    };
+    let budget_wake = async {
+        match wait
+            .wait(wake(ops, entry, budget), |wake| matches!(wake, Wake::Idle))
+            .await
+        {
+            js::input_gate_lifecycle::WaitOutcome::StateChanged => Wake::CrossEntryGateChanged,
+            js::input_gate_lifecycle::WaitOutcome::Ordinary(wake) => wake,
+        }
+    };
+    // Post-response work must end when its budget does, even if no operation
+    // completes to wake the drive: without this arm an entry parked on a
+    // hung adopted op re-checks expiry only on the next wake, which may be
+    // minutes after the budget ran out. The arm is a backstop, not the
+    // authority: an op bound to the background deadline (a `waitUntil` body
+    // read, #141) ends itself at the deadline and its completion delivers
+    // the observable outcome through the ordinary path. Firing at the exact
+    // deadline would race that op and strand the entry with no in-flight
+    // completion to pump the final turn, so the arm fires a grace later and
+    // only retires entries whose ops truly cannot settle on their own.
+    // The arm resolves to `BackgroundExpired` through the same predicate as
+    // the check above — never `Poll`, whose abort pass would retire the
+    // entry before the expiry path seals waitUntil and fails the work with
+    // the budget error. If the timer fires without expiry holding (clock
+    // granularity), the gate turn is a no-op: nothing changed, so there is
+    // nothing to finish.
+    match deadline {
+        Some(deadline) => asyncrt::select_biased! {
+            "a budget deadline wakes the drive so expiry is enforced on time";
+            wake = budget_wake => wake,
+            _ = tokio::time::sleep_until(deadline + BACKGROUND_EXPIRY_BACKSTOP_GRACE) => {
+                if entry.remaining(budget).is_none()
+                    && entry.gated_reply_and_io_context().0.is_none()
+                    && (entry.has_background() || !entry.has_response_stream())
+                    && entry.background_expired(crate::engine_api::background_budget())
+                {
+                    Wake::BackgroundExpired
+                } else {
+                    Wake::CrossEntryGateChanged
+                }
+            }
+        },
+        None => budget_wake.await,
+    }
+}
+
+async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake {
+    loop {
+        // An op this event enqueued from inside another event's turn reaches
+        // this driver here rather than through `adopt`, because the turn that
+        // took it belongs to another entry. See `js::adopt`.
+        adopt(ops, entry.take_handed_ops());
+        // A WorkerEntrypoint call is its own PendingEvent. When no referenced
+        // native operation can move it, reject that call inside JavaScript.
+        // An unreferenced signal listener cannot make progress and must not
+        // hide a hung call. This check precedes the answered branch because
+        // the enclosing handler can keep the call alive through waitUntil
+        // after its response.
+        if !entry.has_refed_ops() && entry.has_pending_events() {
+            return Wake::PendingEventIdle;
+        }
+        let Some(left) = entry.remaining(budget) else {
+            // The handler settled, so neither its reply gate nor waitUntil
+            // work is charged to the handler budget. Poll both because the
+            // background can progress while the gate owns the reply.
+            let request_id = entry.request_id();
+            let (gated_reply, context) = entry.gated_reply_and_io_context();
+            if let Some(gated_reply) = gated_reply {
+                let Some(request_id) = request_id else {
+                    let next = if ops.is_empty() {
+                        asyncrt::select_biased! {
+                            "a completed gated reply wins a tie with an op another turn hands over";
+                            completion = gated_reply => Some(Wake::GatedReply(completion)),
+                            _ = context.handed_ready() => None,
+                        }
+                    } else {
+                        asyncrt::select_biased! {
+                            "a completed gated reply wins a tie with another operation wake";
+                            completion = gated_reply => Some(Wake::GatedReply(completion)),
+                            result = ops.next() => result.map(|(op, result)| Wake::Op(op, result)),
+                            _ = context.handed_ready() => None,
+                        }
+                    };
+                    match next {
+                        Some(wake) => return wake,
+                        // A hand-off, or an exhausted stream after its final
+                        // completion; take the mailbox before waiting again.
+                        None => continue,
+                    }
+                };
+                // The domain select is declaration-order biased. A reply that
+                // completed wins over an op, a mailbox hand-off wins over a
+                // cancellation tick, and cancellation is sampled immediately
+                // after a mailbox or timer wake so continuous hand-offs cannot
+                // starve it.
+                let next = if ops.is_empty() {
+                    asyncrt::select_biased! {
+                        "a completed gated reply wins a tie with another request wake";
+                        completion = gated_reply => Some(Wake::GatedReply(completion)),
+                        _ = context.handed_ready() => None,
+                        _ = asyncrt::sleep(CANCELLATION_TICK) => None,
+                    }
+                } else {
+                    asyncrt::select_biased! {
+                        "a completed gated reply wins a tie with another request wake";
+                        completion = gated_reply => Some(Wake::GatedReply(completion)),
+                        next = async {
+                            asyncrt::select_biased! {
+                                "an operation result wins a tie with another request wake";
+                                result = ops.next() => Some(match result {
+                                    Some((op, result)) => Wake::Op(op, result),
+                                    None => Wake::Idle,
+                                }),
+                                _ = context.handed_ready() => None,
+                                _ = asyncrt::sleep(CANCELLATION_TICK) => None,
+                            }
+                        } => next,
+                    }
+                };
+                if let Some(next) = next {
+                    return next;
+                }
+                if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
+                    return if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
+                        cancelled
+                    } else {
+                        Wake::CancelGatedReply
+                    };
+                }
+                continue;
+            }
+            // The reply arrived, so only waitUntil work and any streaming
+            // response body remain. A client disconnect no longer matters to
+            // the handler, but a lifecycle cancellation must still retire
+            // that work before the runtime stops.
+            let Some(request_id) = request_id else {
+                let context = entry.io_context();
+                let next = asyncrt::select_biased! {
+                    "an operation result wins a tie with an op another turn hands over";
+                    result = ops.next() => Some(result),
+                    _ = context.handed_ready() => None,
+                };
+                match next {
+                    Some(Some((op, result))) => return Wake::Op(op, result),
+                    Some(None) => {
+                        if entry.has_background() || entry.has_response_stream() {
+                            // Answered, driving `waitUntil` work or a
+                            // response body, with no native op of its own:
+                            // either can settle through another event, so
+                            // look in instead of concluding the entry waits
+                            // on nothing and abandoning the work
+                            // (denoland/celld#300). Throttled like the
+                            // unanswered empty-ops path.
+                            asyncrt::sleep(CANCELLATION_TICK).await;
+                            return Wake::Poll;
+                        }
+                        return Wake::Idle;
+                    }
+                    // Handed over; the next pass takes it.
+                    None => continue,
+                }
+            };
+            let next = if ops.is_empty() {
+                asyncrt::sleep(CANCELLATION_TICK).await;
+                // A lifecycle cancellation must still retire the background
+                // work (denoland/celld#300): sample it before concluding
+                // the entry only needs a look-in, or shutdown spins here
+                // until the background budget gives out. A client disconnect
+                // no longer matters once answered, so only shutdown
+                // interrupts the poll.
+                if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
+                    if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
+                        return cancelled;
+                    }
+                }
+                if entry.has_background() || entry.has_response_stream() {
+                    // Answered, driving `waitUntil` work or a response body
+                    // with no native op of its own: either can settle
+                    // through another event (a shared promise it awaited,
+                    // resolved elsewhere), and no turn would otherwise
+                    // observe that. Look in so settle() sees it and the
+                    // entry retires, instead of spinning here past its
+                    // purpose (denoland/celld#289). Already throttled above.
+                    return Wake::Poll;
+                }
+                None
+            } else {
+                asyncrt::select_biased! {
+                    "completed waitUntil work wins a tie with periodic lifecycle cancellation sampling";
+                    result = ops.next() => Some(match result {
+                        Some((op, result)) => Wake::Op(op, result),
+                        None => Wake::Idle,
+                    }),
+                    _ = asyncrt::sleep(CANCELLATION_TICK) => None,
+                }
+            };
+            if let Some(next) = next {
+                return next;
+            }
+            if let Some(cancelled) = take_cancellation_wake(Some(request_id)) {
+                if matches!(cancelled, Wake::Cancelled { shutdown: true }) {
+                    return cancelled;
+                }
+            }
+            continue;
+        };
+        // A disconnect is raised on another thread with nothing to wake this
+        // one, so the wait is capped and the flag re-read — as the blocking
+        // run loop capped its own. The difference is that reading it costs no
+        // isolate, so a request enters V8 only once the client has really gone.
+        // An unrefed op can wake a handler that awaits it, but it cannot be
+        // the reason this driver stops polling the isolate. A retained signal
+        // listener otherwise hides the empty-op path that lets a loopback
+        // entry make progress, and both events wait on each other forever.
+        let only_unrefed = !ops.is_empty() && !entry.has_refed_ops();
+        let capped = if entry.cancellable() || only_unrefed {
+            left.min(CANCELLATION_TICK)
+        } else {
+            left
+        };
+        // Nothing of this entry's own is outstanding, so there is no future
+        // to wait on — only the chance that some *other* entry in this
+        // isolate has settled it since the last look. That is an ordinary
+        // thing rather than a stall: a cell awaits the alarm it armed, and a
+        // Worker awaits a Durable Object it dispatched to. Both used to
+        // resolve inside the caller's own run loop, so there was nothing to
+        // wait for; both are separate entries now.
+        //
+        // So "waiting on nothing" is a verdict the budget reaches, not one
+        // an empty op set proves.
+        let context = entry.io_context();
+        if ops.is_empty() {
+            if left.is_zero() {
+                return Wake::Idle;
+            }
+            // The handed wake belongs on this path too. This entry holds no op
+            // of its own, so without it a handed op waits out the whole
+            // cancellation tick before the next pass can take it — the delay
+            // this branch has no reason to add.
+            asyncrt::select_biased! {
+                "an op another turn hands over wins a tie with the cancellation tick";
+                _ = context.handed_ready() => {},
+                _ = tokio::time::sleep(capped.min(CANCELLATION_TICK)) => {},
+            }
+            // Re-read the flag on this path too. A request with nothing
+            // outstanding can still have its client hang up, and only the
+            // branch below used to look.
+            if let Some(cancelled) = take_cancellation_wake(entry.request_id()) {
+                return cancelled;
+            }
+            return Wake::Poll;
+        }
+        let next = tokio::time::timeout(capped, async {
+            asyncrt::select_biased! {
+                "an operation result wins a tie with an op another turn hands over";
+                result = ops.next() => Some(result),
+                _ = context.handed_ready() => None,
+            }
+        })
+        .await;
+        match next {
+            Ok(Some(Some((op, result)))) => return Wake::Op(op, result),
+            Ok(Some(None)) => return Wake::Idle,
+            // Another turn handed this event an op. The next pass takes it.
+            Ok(None) => continue,
+            Err(_) => {
+                if let Some(cancelled) = take_cancellation_wake(entry.request_id()) {
+                    return cancelled;
+                }
+                if capped == left {
+                    return Wake::Expired;
+                }
+                if only_unrefed {
+                    return Wake::Poll;
+                }
+                continue;
+            }
+        }
+    }
+}
+
+/// One stateless request's canonical timing event.
+///
+/// The phases still mean what they always did, but what they measure has
+/// moved: `queue_wait_us` was the wait for a free worker thread and is now
+/// the wait for admission and the isolate's async gate, and `execution_us`
+/// spans every turn the request took rather than one uninterrupted run.
+struct StatelessTiming {
+    queued_at: Instant,
+    /// The incoming HTTP method, for the span. `None` for queue batches and
+    /// RPC dispatches, which are not HTTP fetches.
+    method: Option<String>,
+    request_id: Option<js::RequestId>,
+    node: Arc<str>,
+    region: Arc<str>,
+    isolate: usize,
+    admitted: Instant,
+    emitted: bool,
+    /// Sampled at creation: `None` is off or unsampled, and nothing more
+    /// is ever built for this request.
+    trace: Option<crate::telemetry::TraceIds>,
+    /// The caller's span, when the request arrived with a traceparent.
+    remote_parent: Option<crate::telemetry::ParentContext>,
+    /// Why the handler failed, read from the entry when it was answered.
+    failure: Option<String>,
+    /// The HTTP status the handler's response carried, read alongside the
+    /// failure for the same reason.
+    status: Option<u16>,
+    span_name: &'static str,
+    span_kind: u8,
+}
+
+impl StatelessTiming {
+    fn start(
+        job: &crate::WorkerJob,
+        isolate: usize,
+        node: Arc<str>,
+        region: Arc<str>,
+        trace: Option<crate::telemetry::TraceIds>,
+        remote_parent: Option<crate::telemetry::ParentContext>,
+    ) -> Self {
+        let (queued_at, method, request_id, span_name, span_kind) = match job {
+            crate::WorkerJob::Fetch {
+                queued_at,
+                method,
+                request_id,
+                ..
+            } => (
+                *queued_at,
+                Some(method.clone()),
+                *request_id,
+                "cello.fetch",
+                crate::telemetry::KIND_SERVER,
+            ),
+            crate::WorkerJob::Queue { queued_at, .. } => (
+                *queued_at,
+                None,
+                None,
+                "cello.queue",
+                crate::telemetry::KIND_CONSUMER,
+            ),
+            crate::WorkerJob::Rpc { request_id, .. } => (
+                Instant::now(),
+                None,
+                *request_id,
+                "cello.fetch",
+                crate::telemetry::KIND_SERVER,
+            ),
+        };
+        StatelessTiming {
+            queued_at,
+            method,
+            request_id,
+            node,
+            region,
+            isolate,
+            admitted: Instant::now(),
+            emitted: false,
+            trace,
+            remote_parent,
+            failure: None,
+            status: None,
+            span_name,
+            span_kind,
+        }
+    }
+
+    /// Emit once, the first time the client has been answered. `waitUntil`
+    /// work continues afterwards and is not part of the response's timing.
+    fn answered(&mut self, entry: &js::InFlight) {
+        if self.emitted || !entry.answered() {
+            return;
+        }
+        self.emitted = true;
+        self.failure = entry.failure().map(str::to_string);
+        self.status = entry.response_status();
+        self.emit();
+    }
+
+    fn emit(&self) {
+        if let Some(ids) = self.trace {
+            let total_us = self.queued_at.elapsed().as_micros() as i64;
+            let mut span = crate::telemetry::Span::new(ids, self.span_name, self.span_kind);
+            span.start_unix_us = crate::telemetry::now_unix_us() - total_us;
+            span.duration_us = total_us;
+            span.ok = self.failure.is_none();
+            span.error = self.failure.clone();
+            span.http_method = self.method.clone();
+            span.finish_http(self.status);
+            span.request_id = self.request_id.map(js::request_id_string);
+            span.isolate = Some(self.isolate as u64);
+            span.parent_span_id = self.remote_parent.map(|parent| parent.span_id);
+            span.parent_remote = self.remote_parent.map(|_| true);
+            span.queue_wait_us =
+                Some(self.admitted.duration_since(self.queued_at).as_micros() as i64);
+            crate::telemetry::record(span);
+        }
+        // An info!-per-request costs real throughput on the hot path, so the
+        // `enabled!` guard skips the elapsed math and the formatting when the
+        // target is off. The lab turns it on with RUST_LOG=info,timing=debug.
+        let Some(request_id) = self
+            .request_id
+            .filter(|_| tracing::enabled!(target: "timing", tracing::Level::DEBUG))
+        else {
+            return;
+        };
+        tracing::debug!(
+            target: "timing",
+            event = "worker_fetch_timing",
+            outcome = "completed",
+            request_id = %js::request_id_string(request_id),
+            node = %self.node,
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            total_us = self.queued_at.elapsed().as_micros() as u64,
+            queue_wait_us = self.admitted.duration_since(self.queued_at).as_micros() as u64,
+            execution_us = self.admitted.elapsed().as_micros() as u64,
+            isolate = self.isolate,
+            "stateless Worker fetch completed"
+        );
+    }
+}
+
+/// Initialise V8, at most once.
+///
+/// **Must run before any thread that will enter an isolate is created.**
+/// V8 protects its pointer tables with a memory protection key, and the
+/// `PKRU` register granting access to that key is per-thread and inherited
+/// at thread creation. A thread created before this runs never receives
+/// access, so its first read of a dispatch table traps with `SEGV_PKUERR`
+/// on any CPU that supports protection keys.
+pub fn init_v8() {
+    js::Engine::init();
+}
+
+/// Initialise V8 from a test binary's process constructor, before `main`.
+///
+/// libtest creates one thread per test from its main thread, so an `init_v8`
+/// call left to the first test that needs V8 grants the `PKRU` access to that
+/// test's thread and its descendants only (see [`init_v8`]): every thread
+/// libtest created before it traps with `SEGV_PKUERR` on its first access to a
+/// protected V8 page. `main.rs` makes the grant on the process's initial
+/// thread for the server; a test binary does the same by invoking
+/// [`init_v8_before_threads!`] at file scope.
+#[doc(hidden)]
+pub fn init_v8_before_main() {
+    // The OS thread id, not the process id: only the initial thread's tid
+    // equals the pid, so the guard test below can tell it from a test thread.
+    #[cfg(target_os = "linux")]
+    // SAFETY: gettid has no preconditions and cannot fail.
+    let tid = i64::from(unsafe { libc::gettid() });
+    #[cfg(not(target_os = "linux"))]
+    let tid = i64::from(std::process::id());
+    INIT_TID.store(tid, std::sync::atomic::Ordering::SeqCst);
+    init_v8();
+}
+
+/// The OS thread [`init_v8_before_main`] ran on; zero until it runs.
+#[doc(hidden)]
+pub static INIT_TID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Emit the ELF constructor that initialises V8 before `main`.
+///
+/// Invoke it once at file scope in a test binary whose tests enter V8, so the
+/// one-time `PKRU` grant lands on the process's initial thread, before libtest
+/// creates the thread of any test. The lib test binary invokes it from its own
+/// test module; the in-process integration test binaries invoke it at the top
+/// of their file.
+///
+/// `.init_array` is the ELF constructor table, which the loader runs before
+/// `main`; `#[used]` keeps the entry in the object file.
+#[macro_export]
+macro_rules! init_v8_before_threads {
+    () => {
+        const _: () = {
+            extern "C" fn init_v8_before_threads() {
+                $crate::runtime::init_v8_before_main();
+            }
+            #[used]
+            #[cfg_attr(target_os = "linux", link_section = ".init_array")]
+            static INIT_V8: extern "C" fn() = init_v8_before_threads;
+        };
+    };
+}
+
+#[cfg(test)]
+mod test_v8_preinit {
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::Ordering;
+
+    crate::init_v8_before_threads!();
+
+    /// A test that merely uses V8 cannot see where the one-time grant was
+    /// made, so pin the convention: if the constructor is dropped, `INIT_TID`
+    /// stays zero (or records a test thread) and this fails before any test
+    /// that depends on V8 can run.
+    ///
+    /// Linux only: that is where V8 uses protection keys, and where the
+    /// constructor is emitted into `.init_array`; elsewhere V8 may initialise
+    /// on any thread and the guard would fail for no reason.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_initialises_on_the_process_thread() {
+        assert_eq!(
+            super::INIT_TID.load(Ordering::SeqCst),
+            i64::from(std::process::id()),
+            "V8 must initialise from the process constructor, before libtest threads exist"
+        );
+    }
+}
+
+impl StatelessRuntime {
+    #[doc(hidden)]
+    pub fn start(
+        config: Arc<WorkerConfig>,
+        node: Arc<str>,
+        region: Arc<str>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_min_live(config, node, region, 1)
+    }
+
+    /// Start a cohosted secondary service pool: eagerly validates the script
+    /// at boot/adoption so broken scripts fail before flipping generations,
+    /// then allows the reaper to scale the pool down to zero isolates when
+    /// idle (`min_live = 0`) so unused helper services hold no permanent V8
+    /// heap.
+    pub(crate) fn start_cohosted(
+        config: Arc<WorkerConfig>,
+        node: Arc<str>,
+        region: Arc<str>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_min_live(config, node, region, 0)
+    }
+
+    fn start_with_min_live(
+        config: Arc<WorkerConfig>,
+        node: Arc<str>,
+        region: Arc<str>,
+        min_live: usize,
+    ) -> anyhow::Result<Self> {
+        let build = {
+            let config = config.clone();
+            move || Worker::load_config(config.clone())
+        };
+        let isolates = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new(build),
+        ));
+        // Eagerly, so a script that does not load fails here rather than on
+        // every request, and so the first request does not pay for compiling
+        // it. Growth past this one stays lazy.
+        isolates.warm().context("stateless Worker failed to load")?;
+        // Give isolates back when the burst that grew them is over. Without
+        // this the pool only grows, and every heap a burst created is held
+        // for the life of the process. Long relative to a request, because
+        // retiring is not urgent and a short period would thrash a pool that
+        // is about to be busy again.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Weak, so this loop cannot keep a superseded generation's pool
+            // alive: it ends when the pool is dropped.
+            let reaping = Arc::downgrade(&isolates);
+            let reclaim = isolates.reclaim_bell();
+            handle.spawn(async move {
+                // `interval` fires its first tick immediately, which
+                // reaped the isolate `warm` had just built and handed the
+                // first request the compile cost warming exists to avoid.
+                let mut tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + REAP_INTERVAL,
+                    REAP_INTERVAL,
+                );
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let reap = crate::asyncrt::select_biased! {
+                        "the paced reap also frees, so it wins a tie with the reclaim bell";
+                        _ = tick.tick() => true,
+                        _ = reclaim.notified() => false,
+                    };
+                    let Some(mut pool) = reaping.upgrade() else {
+                        return;
+                    };
+                    if reap {
+                        pool.reap_with_min_live(min_live);
+                        continue;
+                    }
+                    // A condemned isolate is freed as soon as it drains, not
+                    // at the next tick. Admission holds the guard only while
+                    // it places one request, so a short retry gets it.
+                    while !pool.free_drained() {
+                        drop(pool);
+                        crate::asyncrt::sleep(RECLAIM_RETRY).await;
+                        let Some(again) = reaping.upgrade() else {
+                            return;
+                        };
+                        pool = again;
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            isolates,
+            node,
+            region,
+        })
+    }
+
+    /// Admit and drive one stateless event. A verb supplies only its job and
+    /// result type, so admission, shedding, pressure, and task failure cannot
+    /// drift between fetch, RPC, and queue dispatch.
+    async fn dispatch<T: Send + 'static>(
+        &self,
+        verb: StatelessVerb,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<anyhow::Result<T>>) -> crate::WorkerJob,
+    ) -> anyhow::Result<T> {
+        let shedding = crate::ownership_store::node_is_shedding();
+        self.dispatch_stateless(verb, shedding, move |reply| {
+            StatelessWorkerJob::driver_owned(make_job(reply))
+        })
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn dispatch_with_shedding<T: Send + 'static>(
+        &self,
+        verb: StatelessVerb,
+        shedding: bool,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<anyhow::Result<T>>) -> crate::WorkerJob,
+    ) -> anyhow::Result<T> {
+        self.dispatch_stateless(verb, shedding, move |reply| {
+            StatelessWorkerJob::driver_owned(make_job(reply))
+        })
+        .await
+    }
+
+    async fn dispatch_stateless<T: Send + 'static>(
+        &self,
+        verb: StatelessVerb,
+        shedding: bool,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<anyhow::Result<T>>) -> StatelessWorkerJob,
+    ) -> anyhow::Result<T> {
+        self.dispatch_stateless_inner(verb, shedding, make_job, None)
+            .await
+    }
+
+    /// Like [`StatelessRuntime::dispatch_stateless`], but the future resolves
+    /// only once the driver has settled — past the reply, through `waitUntil`.
+    /// A staged invoke awaits this so its shadow generation outlives every
+    /// call the staged code makes: retiring at the reply would leave
+    /// `waitUntil` service calls resolving against the live generation.
+    async fn dispatch_stateless_settled<T: Send + 'static>(
+        &self,
+        verb: StatelessVerb,
+        shedding: bool,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<anyhow::Result<T>>) -> StatelessWorkerJob,
+        settled: SettledWait,
+    ) -> anyhow::Result<T> {
+        self.dispatch_stateless_inner(verb, shedding, make_job, Some(settled))
+            .await
+    }
+
+    async fn dispatch_stateless_inner<T: Send + 'static>(
+        &self,
+        verb: StatelessVerb,
+        shedding: bool,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<anyhow::Result<T>>) -> StatelessWorkerJob,
+        settled: Option<SettledWait>,
+    ) -> anyhow::Result<T> {
+        let affiliation = self.isolates.admit_or_wait(shedding).await?;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = make_job(reply);
+        // Spawned rather than awaited inline, because the response and the
+        // event are not the same lifetime: `waitUntil` work outlives the
+        // answer, and the driver keeps turning until it settles.
+        let mut driving = tokio::spawn(drive_affiliated(
+            affiliation,
+            job,
+            Some((self.node.clone(), self.region.clone())),
+        ));
+        let result = match receive.await {
+            Ok(result) => result,
+            // The driver dropped the reply without sending. Joining it here —
+            // and only here — turns a bare "channel closed" into the panic
+            // that actually caused it, at no cost on the path that works.
+            Err(_) => {
+                return match driving.await {
+                    Err(error) => Err(verb.task_died(error)),
+                    Ok(()) => Err(verb.dropped_result()),
+                };
+            }
+        };
+        if let Some(settled) = settled {
+            // Joined for lifecycle, not for the answer: the reply above is
+            // fixed, but the driver may still be turning `waitUntil` work
+            // that resolves against this pool's generation.
+            let completed = asyncrt::select_biased! {
+                "a settled driver wins a tie with its own deadline";
+                result = &mut driving => Some(result),
+                _ = crate::asyncrt::sleep(settled.deadline) => None,
+            };
+            match completed {
+                // A driver panic after a successful reply is logged, not
+                // returned — the worker's answer stands, as on the
+                // detached path.
+                Some(Err(error)) => {
+                    tracing::error!(
+                        event = "stateless_driver_died_after_reply",
+                        %error,
+                        "stateless driver panicked after answering; the reply stands"
+                    );
+                }
+                Some(Ok(())) => {}
+                None => {
+                    // The handler answered but its background work never
+                    // settled: hung code must not pin the caller's
+                    // generation forever. Cancel it shutdown-flavored —
+                    // post-reply work ignores graceful aborts by design,
+                    // so only the forced retire ends it, the same call
+                    // node shutdown makes — give it a short grace to
+                    // retire, then fail loudly rather than report a reply
+                    // whose background work never settled.
+                    crate::js::abort_request_for_shutdown(settled.cancel);
+                    let retired = asyncrt::select_biased! {
+                        "a retired driver wins a tie with its grace";
+                        result = &mut driving => Some(result),
+                        _ = crate::asyncrt::sleep(SETTLE_CANCEL_GRACE) => None,
+                    };
+                    if retired.is_none() {
+                        tracing::error!(
+                            event = "stateless_driver_ignored_settle_cancel",
+                            "stateless driver still runs after its settle deadline and cancel; \
+                             its late calls resolve against whatever generation holds its tag"
+                        );
+                    }
+                    return Err(anyhow::anyhow!(
+                        "the worker answered but its background work did not settle \
+                         within {:?}",
+                        settled.deadline
+                    ));
+                }
+            }
+        }
+        result
+    }
+
+    /// Serve one stateless request, entering an isolate once per turn.
+    ///
+    /// The request drives itself: it is admitted and placed, runs its first
+    /// turn, then awaits its *own* ops with no isolate held, re-entering for
+    /// each completion. Nothing multiplexes and nothing demultiplexes, which
+    /// is what deleting the pump buys.
+    #[doc(hidden)]
+    pub fn fetch(
+        &self,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: Option<Arc<RequestCancellationLifetime>>,
+    ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
+        self.fetch_target(None, url, method, body, headers, cancellation)
+    }
+
+    /// Serve one request and resolve only once its driver has settled —
+    /// past the reply, through `waitUntil`. A staged invoke dispatches
+    /// through this so its shadow generation outlives every call the
+    /// staged code makes; every other caller wants the reply as soon as
+    /// the handler answers and uses [`StatelessRuntime::fetch`].
+    ///
+    /// The settle wait is bounded: past `settle_deadline` the dispatch
+    /// cancels the driver's background work and reports failure rather
+    /// than pin the caller's generation on hung code. The cancellation
+    /// is the caller's own lifetime for this request — nothing cancels
+    /// it but shutdown and this deadline.
+    pub(crate) fn fetch_settled(
+        &self,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: Arc<RequestCancellationLifetime>,
+        settle_deadline: Duration,
+    ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
+        let runtime = self.clone();
+        let settled = SettledWait {
+            deadline: settle_deadline,
+            cancel: cancellation.request_id(),
+        };
+        let make_job =
+            stateless_fetch_job_factory(None, url, method, body, headers, Some(cancellation));
+        async move {
+            let shedding = crate::ownership_store::node_is_shedding();
+            runtime
+                .dispatch_stateless_settled(StatelessVerb::Fetch, shedding, make_job, settled)
+                .await
+        }
+    }
+
+    /// Serve one default or named stateless Worker entrypoint.
+    fn fetch_target(
+        &self,
+        entrypoint: Option<crate::WorkerFetchEntrypoint>,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: Option<Arc<RequestCancellationLifetime>>,
+    ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
+        let runtime = self.clone();
+        let make_job =
+            stateless_fetch_job_factory(entrypoint, url, method, body, headers, cancellation);
+        async move {
+            let shedding = crate::ownership_store::node_is_shedding();
+            runtime
+                .dispatch_stateless(StatelessVerb::Fetch, shedding, make_job)
+                .await
+        }
+    }
+
+    /// An entrypoint RPC, on the isolate pool like fetch.
+    ///
+    /// It used to go to the worker threads, because the old RPC dispatcher
+    /// blocked while the handler awaited — and a
+    /// blocking call cannot hold a pool slot without parking a tokio worker
+    /// on V8. Turning it into `begin`/`drive` removes the blocking, and with
+    /// it the last reason `WorkerPool` existed.
+    async fn rpc(
+        &self,
+        entrypoint: String,
+        props: Vec<u8>,
+        operation: crate::WorkerRpcOperation,
+        cancellation: Option<Arc<RequestCancellationLifetime>>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let shedding = crate::ownership_store::node_is_shedding();
+        let cancellation = RequestCancellationGuard::new(cancellation);
+        self.dispatch_stateless(StatelessVerb::Rpc, shedding, move |reply| {
+            let request_id = cancellation
+                .lifetime()
+                .map(|lifetime| lifetime.request_id());
+            StatelessWorkerJob {
+                job: crate::WorkerJob::Rpc {
+                    request_id,
+                    entrypoint,
+                    operation,
+                    props,
+                    invocation_limits: None,
+                    reply,
+                },
+                cancellation,
+            }
+        })
+        .await
+    }
+
+    /// Dispatch one leased queue batch through the stateless isolate pool.
+    #[doc(hidden)]
+    pub async fn queue(&self, batch: js::QueueBatch) -> anyhow::Result<js::QueueDispatchResult> {
+        let queued_at = Instant::now();
+        self.dispatch(StatelessVerb::Queue, move |reply| crate::WorkerJob::Queue {
+            queued_at,
+            batch,
+            reply,
+        })
+        .await
+    }
+}
+
+struct CellIsolateStartupTiming {
+    started: Instant,
+    scope: String,
+    node: Arc<str>,
+    region: Arc<str>,
+    epoch: u64,
+    fresh: bool,
+}
+
+impl CellIsolateStartupTiming {
+    fn emit(&self, outcome: &str, failure_phase: &str) -> u64 {
+        let total_us = self.started.elapsed().as_micros() as u64;
+        if let Some(ids) =
+            crate::telemetry::start_trace().and_then(crate::telemetry::TraceContext::recording_ids)
+        {
+            let mut span = crate::telemetry::Span::new(
+                ids,
+                "cello.cell_startup",
+                crate::telemetry::KIND_INTERNAL,
+            );
+            span.start_unix_us = crate::telemetry::now_unix_us() - total_us as i64;
+            span.duration_us = total_us as i64;
+            span.ok = outcome == "ready";
+            span.error = (!span.ok).then(|| failure_phase.to_string());
+            span.cell = Some(self.scope.clone());
+            span.epoch = Some(self.epoch);
+            crate::telemetry::record(span);
+        }
+        tracing::info!(
+            event = "cell_isolate_startup_timing",
+            outcome,
+            failure_phase,
+            scope = %self.scope,
+            node = %self.node,
+            region = %self.region,
+            runtime_version = env!("CARGO_PKG_VERSION"),
+            epoch = self.epoch,
+            fresh = self.fresh,
+            total_us,
+            "cell isolate startup completed"
+        );
+        total_us
+    }
+}
+
+/// Build one isolate for a Worker script's cells.
+///
+/// No cells yet: `Worker::own_cell` opens each cell's storage as it is
+/// placed here, because this isolate outlives any of them.
+fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
+    #[cfg(debug_assertions)]
+    if let Ok(barrier) = std::env::var("CELLO_TEST_CELL_STARTUP_BARRIER") {
+        while !Path::new(&barrier).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var("CELLO_TEST_CELL_STARTUP_FAILURE").as_deref() == Ok("1") {
+        return Err(anyhow!("injected cell isolate startup failure"));
+    }
+    Worker::load_config(config).map_err(|error| error.context("cell isolate load failed"))
+}
+
+/// Drive the Worker entry in a cell's isolate.
+///
+/// The stateless `drive` loop, with the isolate named rather than admitted:
+/// this request must run *here*, because the cell it will route to lives here
+/// and arriving in a warm isolate is the point.
+async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate::WorkerJob) {
+    // Held to the end of this function: the request's claim on the isolate
+    // outlives every suspension, so the pool cannot free the worker under
+    // a parked event (denoland/celld#147).
+    let slot = affiliation.slot().clone();
+    let remote = inbound_parent(&job);
+    let trace = crate::telemetry::start_trace_with_parent(remote.as_ref());
+    let recording = trace.and_then(crate::telemetry::TraceContext::recording_ids);
+    let span_started = recording.map(|_| (Instant::now(), crate::telemetry::now_unix_us()));
+    let method = match &job {
+        crate::WorkerJob::Fetch { method, .. } => Some(method.clone()),
+        _ => None,
+    };
+    drive_worker(
+        &slot,
+        job,
+        trace,
+        js::handler_budget(),
+        |_| {},
+        |entry| {
+            if let (Some(ids), Some((started, start_unix))) = (recording, span_started) {
+                let mut span =
+                    crate::telemetry::Span::new(ids, "cello.fetch", crate::telemetry::KIND_SERVER);
+                span.start_unix_us = start_unix;
+                span.duration_us = started.elapsed().as_micros() as i64;
+                span.ok = entry.finished() && entry.failure().is_none();
+                span.error = entry.failure().map(str::to_string);
+                span.http_method = method.clone();
+                span.finish_http(entry.response_status());
+                span.parent_span_id = remote.map(|parent| parent.span_id);
+                span.parent_remote = remote.map(|_| true);
+                crate::telemetry::record(span);
+            }
+        },
+    )
+    .await;
+}
+
+/// Report a turn's alarm moves to the host.
+///
+/// The host otherwise hears about a cell's alarm only when the request
+/// finishes, because `ActivityGuard` reports it on drop. That is too late
+/// for a handler that arms an alarm and then *awaits* it: the timer would
+/// not be scheduled until the request ended, and the request cannot end
+/// until the alarm fires. The blocking run loop hid this by polling
+/// `get_alarm` between turns and firing a due alarm inline; with events as
+/// entries, the host has to be told as soon as the arming turn returns.
+fn report_alarm_moves(
+    report: &Option<AlarmReporter>,
+    moves: Vec<(String, cello_logic::wake::AlarmSnapshot)>,
+) {
+    if let Some(report) = report {
+        for (scope, at_ms) in moves {
+            report(scope, at_ms);
+        }
+    }
+}
+
+/// Drive one cell event to completion, one turn at a time.
+///
+/// The same loop as `drive`, and deliberately so: what makes a cell event
+/// different is which realm its turns enter and that it waits for the input
+/// gate first — not how it is pumped. Between turns it holds no isolate, so
+/// a handler awaiting I/O stops neither its own cell's next event nor any
+/// other cell sharing the isolate.
+#[doc(hidden)]
+pub async fn drive_cell(
+    affiliation: crate::pool::Affiliation,
+    job: CellJob,
+    report: Option<AlarmReporter>,
+    parent: Option<crate::telemetry::TraceContext>,
+) {
+    let cancellation = job
+        .request_id()
+        .map(RequestCancellationLifetime::from_request_id);
+    let _ = drive_cell_inner(
+        affiliation,
+        job,
+        report,
+        parent,
+        js::handler_budget(),
+        cancellation,
+    )
+    .await;
+}
+
+/// Let an answered alarm's leftover I/O finish on its own, and report how it
+/// ended.
+///
+/// `fire_alarm` stops waiting for the drive as soon as the handler returns, so
+/// nothing joins the task after that. Without this watcher a panic in the
+/// leftover work, which the former `drive.await` turned into a loud process
+/// panic, would end the task in silence.
+fn watch_detached_alarm_drive(
+    drive: crate::asyncrt::TaskHandle<anyhow::Result<Option<u64>>>,
+    cell: &str,
+    op: cello_logic::OpId,
+) {
+    let cell = cell.to_string();
+    crate::asyncrt::spawn(async move {
+        let failure = match drive.await {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(panic) => panic.to_string(),
+        };
+        tracing::warn!(
+            event = "alarm_leftover_work_failed",
+            scope = %cell,
+            op,
+            failure = %failure,
+            "work an alarm handler left pending ended in a failure"
+        );
+    })
+    .detach();
+}
+
+/// Drive an alarm event and answer the position its final turn reached.
+///
+/// A handler that failed between turns, or threw before it suspended, has
+/// its retry record written by the final alarm turn, after its error left.
+/// That commit is as unproven as the handler's own, so `fire_alarm` gates on
+/// the position from here. `None` when the event settled its claim itself;
+/// its error then carries the position.
+pub(crate) async fn drive_alarm(
+    affiliation: crate::pool::Affiliation,
+    job: CellJob,
+    report: Option<AlarmReporter>,
+) -> anyhow::Result<Option<u64>> {
+    let cancellation = job
+        .request_id()
+        .map(RequestCancellationLifetime::from_request_id);
+    drive_cell_inner(
+        affiliation,
+        job,
+        report,
+        None,
+        js::handler_budget(),
+        cancellation,
+    )
+    .await
+}
+
+async fn drive_cell_with_request_cancellation(
+    affiliation: crate::pool::Affiliation,
+    job: CellJob,
+    report: Option<AlarmReporter>,
+    parent: Option<crate::telemetry::TraceContext>,
+    cancellation: Option<Arc<RequestCancellationLifetime>>,
+) {
+    assert_eq!(
+        job.request_id(),
+        cancellation.as_ref().map(|lifetime| lifetime.request_id),
+        "a cell fetch and its cancellation lifetime must have the same request id"
+    );
+    let _ = drive_cell_inner(
+        affiliation,
+        job,
+        report,
+        parent,
+        js::handler_budget(),
+        cancellation,
+    )
+    .await;
+}
+
+/// Abort-signal registration for one cell drive. The receiver fails the
+/// drive when the cell's incarnation aborts; dropping the guard removes a
+/// registration whose drive ended first, so quiet cells do not accumulate
+/// dead senders.
+struct CellAbortGuard {
+    cell: String,
+    id: u64,
+}
+impl CellAbortGuard {
+    fn listen(
+        cell: &str,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>,
+    ) {
+        let (id, waiter) = js::cell_abort_wait(cell);
+        (
+            Self {
+                cell: cell.to_string(),
+                id,
+            },
+            waiter,
+        )
+    }
+}
+impl Drop for CellAbortGuard {
+    fn drop(&mut self) {
+        js::cell_abort_unwait(&self.cell, self.id);
+    }
+}
+async fn drive_cell_inner(
+    affiliation: crate::pool::Affiliation,
+    mut job: CellJob,
+    report: Option<AlarmReporter>,
+    parent: Option<crate::telemetry::TraceContext>,
+    budget: Duration,
+    request_cancellation: Option<Arc<RequestCancellationLifetime>>,
+) -> anyhow::Result<Option<u64>> {
+    let _request_cancellation = request_cancellation.map(RequestCancellationGuard::shared);
+    // Held to the end of this function: the event's claim on the isolate
+    // outlives every suspension, so the pool cannot free the worker under
+    // a parked event (denoland/celld#147).
+    let slot = affiliation.slot().clone();
+    let scope = job.scope().to_string();
+    let _queue_producer = if job.is_queue_producer() {
+        match slot.queue_producer(&scope) {
+            Some(permit) => Some(permit),
+            None => {
+                job.fail(anyhow!(js::CellOverloaded));
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+    // Two calls a caller made back-to-back reach the cell in that order.
+    // This is the only place that can hold it: everything upstream is a
+    // race, and everything downstream has already been delivered. Held
+    // until the event *begins*, not until it finishes — a handler that
+    // waits must not stop the next call arriving, or cell events would
+    // stop interleaving and the DO contract with them.
+    let mut order = job.take_order();
+    if let Some(order) = order.as_mut() {
+        order.wait().await;
+    }
+    // Join the dispatching Worker's trace when there is one — the root
+    // already made the sampling decision — else decide a fresh root.
+    // The seed is captured before the job moves, recorded once the entry
+    // settles.
+    let trace = match parent.as_ref() {
+        Some(parent) => crate::telemetry::child_of(parent),
+        None => crate::telemetry::start_trace(),
+    };
+    let recording = trace.and_then(crate::telemetry::TraceContext::recording_ids);
+    let span_seed = recording.map(|_| {
+        let name = match &job {
+            CellJob::Fetch { .. } => "cello.cell_fetch",
+            CellJob::Alarm { .. } => "cello.alarm",
+            CellJob::Rpc { .. } => "cello.rpc",
+            CellJob::StubOp { .. } => "cello.stub_op",
+            CellJob::WsOpen { .. } => "cello.ws_open",
+            CellJob::WsMessage { .. } => "cello.ws_message",
+            CellJob::WsClosed { .. } => "cello.ws_close",
+        };
+        // The RPC method names a stub method, not an HTTP request, so only a
+        // fetch contributes its method to the span.
+        let method = match &job {
+            CellJob::Fetch { method, .. } => Some(method.clone()),
+            _ => None,
+        };
+        (
+            name,
+            job.scope().to_string(),
+            Instant::now(),
+            crate::telemetry::now_unix_us(),
+            method,
+        )
+    });
+    let mut ops = Ops::new();
+    // `blockConcurrencyWhile` shuts the cell's gate, and a shut gate means no
+    // event reaches that cell until it opens. The blocking loop left a
+    // refused job on the channel; there is no channel now, so the event waits
+    // here.
+    //
+    // Asked *inside* the turn, which is the whole of it. A handler shuts the
+    // gate while holding the isolate, so a check made before taking the
+    // isolate can pass and then queue behind the very block it should have
+    // waited for. On an idle machine the blocking event always won that race
+    // and the bug was invisible; under load it is not.
+    //
+    // `cell_gate_wait` checks and enqueues under the gate's own lock, so the
+    // ticket cannot be missed by a release landing between the two. Only the
+    // waiting happens out here, because a turn may not await.
+    let mut pending = Some(job);
+    let started_event = match pending.as_mut() {
+        Some(CellJob::WsMessage { started, .. }) => started.take(),
+        _ => None,
+    };
+    let (begun, started, moves) = loop {
+        let mut waiting = None;
+        let taken = slot
+            .turn_cell(&scope, |worker| {
+                let job = pending.take().expect("one job per attempt");
+                if let Some(open) = js::cell_gate_wait(job.scope()) {
+                    waiting = Some(open);
+                    pending = Some(job);
+                    return None;
+                }
+                let (begun, started) = worker.turn_begin_cell(job, trace);
+                Some((begun, started, worker.take_alarm_moves()))
+            })
+            .await;
+        match taken {
+            Some(taken) => break taken,
+            None => match waiting {
+                None => {}
+                Some(open) => match open.await {
+                    // The gate opened normally; try for the isolate again.
+                    Ok(Ok(())) => {}
+                    // The critical section this event queued behind failed,
+                    // which reset the cell. Delivering now would run against
+                    // state that no longer exists, so refuse instead and say
+                    // why the caller is being refused.
+                    Ok(Err(failure)) => {
+                        if let Some(job) = pending.take() {
+                            job.fail(anyhow!(failure));
+                        }
+                        return Ok(None);
+                    }
+                    // The cell stopped while this event waited.
+                    Err(_) => return Ok(None),
+                },
+            },
+        }
+    };
+    // Delivered. Whatever the caller sent next may go.
+    // A socket waits for this turn, including the input gate, rather than
+    // handler completion. Acknowledging a queued task instead can reorder
+    // messages; awaiting completion prevents a later message cancelling it.
+    if let Some(started) = started_event {
+        let _ = started.send(());
+    }
+    if let Some(order) = order.as_mut() {
+        order.delivered();
+    }
+    drop(order);
+    report_alarm_moves(&report, moves);
+    // Nothing is in flight; the reply already carries the error.
+    let Some(mut entry) = begun else {
+        drop(started);
+        return Ok(None);
+    };
+    if entry.keeps_native_ops() {
+        adopt(&mut ops, started);
+    } else {
+        drop(started);
+        abort_ops(&mut ops, &mut entry);
+    }
+
+    // A block failure aborts the cell while begun-but-suspended events wait
+    // in plain JavaScript, their continuations discarded with the terminated
+    // isolate. Fail such a drive with the abort's value instead of hanging:
+    // registration is synchronous after the begin above, so no abort can
+    // land between beginning and registering.
+    enum Next {
+        Wake(Wake),
+        Aborted(Option<crate::engine_api::CellHandlerError>),
+    }
+    let mut _abort_guard: Option<CellAbortGuard> = None;
+    let mut abort_rx: Option<tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>> =
+        None;
+    let mut abort_closed = false;
+    // The exit take runs at the top of every pass, not only at the bottom of
+    // one. A cell event can retire inside the turn that answered it — the
+    // reply is released before `turn_begin_cell` or `turn_deliver` returns —
+    // so a driver can begin its first pass already finished, and it can be
+    // descheduled between that turn and its next instruction. A hand-off
+    // landing in either window is accepted by the mailbox; retiring without
+    // taking it drops the op's resolver with the entry, and whoever awaits it
+    // never settles (the woken-continuation fetch of #356). Taking here makes
+    // the mailbox's fate atomic with the exit: an empty queue closes it, so a
+    // later hand-off is refused at the source and adopted by a live same-cell
+    // event (see `js::adopt`), while anything that already landed rejoins the
+    // drive and is polled.
+    loop {
+        if entry.finished() {
+            if entry.keeps_native_ops() {
+                // Close-if-empty-else-take under one mailbox hold: a handoff
+                // landing mid-exit is taken without closing and rejoins the
+                // drive, while an empty queue closes so anything arriving
+                // after is refused loudly at the source. Cross-thread turns
+                // can no longer interleave.
+                match entry.close_handed_ops_or_take() {
+                    None => break,
+                    Some(trailing) => {
+                        adopt(&mut ops, trailing);
+                        continue;
+                    }
+                }
+            }
+            // Finished with nothing keeping its native ops: close the mailbox
+            // without taking the isolate lock when empty (99.9% of requests).
+            let trailing = entry.take_handed_ops_closed();
+            if !trailing.is_empty() {
+                slot.turn(|worker| worker.turn_reject_handed_ops(&mut entry, trailing))
+                    .await;
+                // `abort_ops` abandons the entry, which closes its mailbox:
+                // another pass could only find it closed.
+                abort_ops(&mut ops, &mut entry);
+            }
+            break;
+        }
+        if !abort_closed && abort_rx.is_none() {
+            let (guard, receiver) = CellAbortGuard::listen(&scope);
+            _abort_guard = Some(guard);
+            abort_rx = Some(receiver);
+        }
+        let next = if abort_closed {
+            Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await)
+        } else {
+            match abort_rx.as_mut() {
+                Some(rx) => asyncrt::select_biased! {
+                    "an aborted cell fails its suspended drives before they observe anything else";
+                    abort = &mut *rx => {
+                        abort_closed = true;
+                        Next::Aborted(abort.ok())
+                    }
+                    wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget) => Next::Wake(wake),
+                },
+                None => Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await),
+            }
+        };
+        let (started, moves) = match next {
+            Next::Wake(wake) => match wake {
+                Wake::Op(op, result) => {
+                    slot.turn(|worker| {
+                        let started = worker.turn_deliver(&mut entry, op, result);
+                        (started, worker.take_alarm_moves())
+                    })
+                    .await
+                }
+                Wake::GatedReply(completion) => {
+                    entry.finish_gated_reply(completion);
+                    (Vec::new(), Vec::new())
+                }
+                Wake::CancelGatedReply => {
+                    entry.cancel_gated_reply();
+                    (Vec::new(), Vec::new())
+                }
+                Wake::CrossEntryGateChanged => {
+                    entry.finish_cross_entry_gates();
+                    (Vec::new(), Vec::new())
+                }
+                Wake::Cancelled { shutdown } => {
+                    let cancelled = slot
+                        .turn(|worker| {
+                            let started = if shutdown {
+                                worker.turn_cancel_for_shutdown(&mut entry)
+                            } else {
+                                worker.turn_cancel(&mut entry)
+                            };
+                            (started, worker.take_alarm_moves())
+                        })
+                        .await;
+                    entry.cancel_gated_reply();
+                    cancelled
+                }
+                Wake::Expired => {
+                    entry.time_out(budget);
+                    slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                        .await;
+                    (Vec::new(), Vec::new())
+                }
+                Wake::BackgroundExpired => {
+                    // The response already went out, so this records no
+                    // failure: it seals further `waitUntil`, drops the
+                    // background claim, and lets the abort pass below release
+                    // the isolate. An event still holding the cell's input
+                    // gate or running another event's critical section keeps
+                    // its ops by design, and stays loud about it — and so does
+                    // one whose response body is still streaming, which keeps
+                    // the ops the body is made of.
+                    let streaming = entry.has_response_stream();
+                    entry.expire_background();
+                    log_background_expired(streaming, entry.keeps_native_ops(), Some(&scope));
+                    (Vec::new(), Vec::new())
+                }
+                Wake::Idle => {
+                    entry.stuck();
+                    slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                        .await;
+                    (Vec::new(), Vec::new())
+                }
+                Wake::PendingEventIdle => {
+                    slot.turn(|worker| {
+                        let started = worker.turn_cancel_pending_events(&mut entry);
+                        (started, worker.take_alarm_moves())
+                    })
+                    .await
+                }
+                Wake::Poll => {
+                    slot.turn(|worker| {
+                        let started = worker.turn_poll(&mut entry);
+                        (started, worker.take_alarm_moves())
+                    })
+                    .await
+                }
+            },
+            Next::Aborted(Some(handler)) => {
+                slot.turn(|worker| {
+                    let started = worker.turn_fail_aborted(
+                        &mut entry,
+                        anyhow::Error::new(crate::engine_api::CellAbort(handler)),
+                    );
+                    (started, worker.take_alarm_moves())
+                })
+                .await
+            }
+            // The abort sender went away without sending: no abort happened.
+            // Re-wait; the receiver stays closed so this arm runs once.
+            Next::Aborted(None) => (Vec::new(), Vec::new()),
+        };
+        if entry.keeps_native_ops() {
+            adopt(&mut ops, started);
+        } else {
+            drop(started);
+            abort_ops(&mut ops, &mut entry);
+        }
+        // A turn that ran JS may have armed an alarm this very request is
+        // waiting on, so the host hears about it now rather than when the
+        // request ends.
+        report_alarm_moves(&report, moves);
+    }
+
+    // An alarm that ended without running JS again still owes its outcome —
+    // `fail` deliberately leaves the claim, because it runs between turns
+    // where cell storage is unreachable (denoland/celld#170) — and
+    // recording it is storage only the isolate can reach.
+    let mut alarm_write = Ok(None);
+    if entry.owes_alarm() {
+        let (moves, write) = slot
+            .turn(|worker| {
+                let write = worker.turn_finish_alarm(&mut entry);
+                (worker.take_alarm_moves(), write)
+            })
+            .await;
+        report_alarm_moves(&report, moves);
+        alarm_write = write;
+    }
+    if let (Some(ids), Some((name, cell, started, start_unix, method))) = (recording, span_seed) {
+        let kind = if name == "cello.cell_fetch" {
+            crate::telemetry::KIND_SERVER
+        } else {
+            crate::telemetry::KIND_INTERNAL
+        };
+        let mut span = crate::telemetry::Span::new(ids, name, kind);
+        span.start_unix_us = start_unix;
+        span.duration_us = started.elapsed().as_micros() as i64;
+        span.ok = entry.finished() && entry.failure().is_none();
+        span.error = entry.failure().map(str::to_string);
+        span.http_method = method;
+        span.finish_http(entry.response_status());
+        span.cell = Some(cell);
+        span.parent_span_id = parent.map(|parent| parent.span_id);
+        span.parent_remote = parent.map(|_| false);
+        crate::telemetry::record(span);
+    }
+    if entry.abandon_input_gates() {
+        slot.turn(|worker| worker.turn_retire_input_gate_context(&entry))
+            .await;
+    }
+    entry.abandon();
+    alarm_write
+}
+
+fn path_text(path: &Path) -> &str {
+    path.to_str().expect("cello data path must be UTF-8")
+}
+
+/// Tell the container module which classes the current generation
+/// attaches a container to, and warm their images off the request path.
+/// A generation with no container class installs an empty list, so a
+/// class dropped by a redeploy cannot start a container.
+fn install_container_specs(generation: &Generation) {
+    crate::container::install_specs(
+        generation.containers.clone(),
+        generation.fence_image.clone(),
+    );
+    if generation.containers.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(crate::container::prewarm());
+    }
+}
+
+#[cfg(test)]
+mod wake_coverage_tests {
+    use super::*;
+    use crate::engine_api::{Compat, WorkerConfigOptions};
+    use cello_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId};
+    use std::sync::mpsc;
+
+    const TEST_SCRIPT: &str = r#"
+import { DurableObject } from 'cloudflare:workers';
+export class ProbeDO extends DurableObject {}
+export default { fetch() { return new Response('ok'); } };
+"#;
+
+    fn ensure_v8() {
+        static V8: std::sync::Once = std::sync::Once::new();
+        V8.call_once(|| {
+            // The test-only constructor in `runtime` has already initialised
+            // V8 on the process's initial thread, before libtest's threads
+            // existed; PKRU access is inherited at thread creation (see
+            // `init_v8`), so this is a no-op that states the dependency.
+            init_engine();
+        });
+    }
+
+    fn test_worker_config() -> Arc<WorkerConfig> {
+        Arc::new(WorkerConfig::new(WorkerConfigOptions {
+            src: TEST_SCRIPT.into(),
+            script_name: "coverage-test".into(),
+            do_classes: vec!["ProbeDO".into()],
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
+            invocation_limits: None,
+            vars: Vec::new(),
+            node: "n0".into(),
+            modules: Vec::new(),
+            compat: Compat::default(),
+        }))
+    }
+
+    fn test_generation(
+        pool: Arc<crate::pool::Pool>,
+        config: Option<Arc<WorkerConfig>>,
+    ) -> Generation {
+        let mut cell_configs = HashMap::new();
+        let mut cell_isolates = HashMap::new();
+        if let Some(config) = config {
+            cell_configs.insert("ProbeDO".to_string(), config);
+            cell_isolates.insert("coverage-test".to_string(), pool.clone());
+        }
+        let serving = crate::generation::ServingIdentity {
+            script_name: Some("coverage-test".into()),
+            version: "test".into(),
+            prefix: String::new(),
+            components: None,
+        };
+        Generation {
+            id: crate::generation::FIRST_GENERATION,
+            shadow: false,
+            version: "test".into(),
+            prefix: String::new(),
+            script_name: "coverage-test".into(),
+            serving: serving.clone(),
+            scripts: Default::default(),
+            unchanged: Default::default(),
+            cache_scope: serving.cache_scope_key("test-fleet"),
+            stateless: StatelessRuntime {
+                node: Arc::from("n0"),
+                region: Arc::from("test"),
+                isolates: pool,
+            },
+            services: HashMap::new(),
+            cell_configs,
+            cell_isolates,
+            cell_reclaim: Arc::new(tokio::sync::Notify::new()),
+            default_do_class: None,
+            assets: HashMap::new(),
+            containers: Vec::new(),
+            fence_image: None,
+        }
+    }
+
+    enum StartupSignal {
+        Observed((String, AlarmSnapshot, WakeCoverage)),
+        StartFailed(String),
+    }
+
+    /// The startup alarm observation must run after the cell's handle is
+    /// in `starting`, under the registry lock: a coverage report racing
+    /// in between otherwise finds no handle and is dropped. The
+    /// observer blocks on a channel, so the probe below runs while the
+    /// observation is in flight with no timing involved: a free lock
+    /// means the observation ran before the insert.
+    #[test]
+    fn startup_observation_runs_after_the_starting_insert() {
+        ensure_v8();
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let dir = tempfile::tempdir().expect("test data dir");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let observed_flag = Arc::new(AtomicBool::new(false));
+        let failed_tx = entered_tx.clone();
+        let observer: AlarmObserver = {
+            let observed_flag = observed_flag.clone();
+            Arc::new(move |cell, alarm, coverage| {
+                observed_flag.store(true, Ordering::SeqCst);
+                entered_tx
+                    .send(StartupSignal::Observed((cell, alarm, coverage)))
+                    .expect("test observes startup");
+                release_rx
+                    .lock()
+                    .expect("release gate poisoned")
+                    .recv()
+                    .expect("test releases startup");
+            })
+        };
+        let config = test_worker_config();
+        let pool = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new({
+                let config = config.clone();
+                move || Worker::load_config(config.clone())
+            }),
+        ));
+        let manager = RuntimeManager::start(
+            test_generation(pool, Some(config)),
+            RuntimeOptions {
+                data_dir: dir.path().join("data"),
+                replication: None,
+                wake: None,
+                alarm_observer: observer,
+                node: "n0".into(),
+                region: "test".into(),
+                bucket: None,
+            },
+        )
+        .expect("test manager starts");
+        let cell = "ProbeDO:coverage-a";
+        // The restore step before a production start creates this; the
+        // test drives the start alone.
+        crate::asyncrt::fs()
+            .create_dir_all(
+                manager
+                    .db_path(cell, 1)
+                    .parent()
+                    .expect("cell db has a parent dir"),
+            )
+            .expect("cell storage dir");
+        let started = {
+            let manager = manager.clone();
+            let cell = cell.to_string();
+            std::thread::spawn(move || runtime.handle().block_on(manager.start_cell(cell, 1, true)))
+        };
+        // A start that fails before observing must fail the test, not
+        // hang it in the receive below: the joiner reports it.
+        let joined = std::thread::spawn(move || {
+            let result = started.join().expect("start thread joins");
+            if !observed_flag.load(Ordering::SeqCst) {
+                failed_tx
+                    .send(StartupSignal::StartFailed(format!("{result:?}")))
+                    .expect("test reports a failed start");
+            }
+            result
+        });
+        let (observed_cell, _alarm, coverage) = match entered_rx.recv().expect("startup signal") {
+            StartupSignal::Observed(observed) => observed,
+            StartupSignal::StartFailed(error) => {
+                panic!("start_cell failed before observing: {error}")
+            }
+        };
+        assert_eq!(observed_cell, cell);
+        assert_eq!(coverage, WakeCoverage::Unconfirmed);
+        let saw_handle = match manager.cells.try_lock() {
+            Ok(registry) => {
+                let present = registry.starting.contains_key(cell);
+                drop(registry);
+                release_tx.send(()).expect("release startup");
+                present
+            }
+            Err(_) => {
+                release_tx.send(()).expect("release startup");
+                manager
+                    .cells
+                    .lock()
+                    .expect("cell registry poisoned")
+                    .starting
+                    .contains_key(cell)
+            }
+        };
+        joined
+            .join()
+            .expect("joiner thread joins")
+            .expect("cell starts");
+        assert!(
+            saw_handle,
+            "the startup observation must find the starting handle"
+        );
+    }
+
+    /// A committed write can advance the cached alarm position without
+    /// installing a new alarm, while maintenance for the older snapshot
+    /// is still pending. The coverage report must compare installations,
+    /// not full snapshots, or the `Confirmed` is dropped and the cell
+    /// stays uncovered until later activity.
+    #[test]
+    fn coverage_report_compares_installations_not_snapshots() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().expect("test data dir");
+        let database = dir.path().join("objects.sqlite3");
+        let bucket = crate::dev::open_local_bucket(&database).expect("dev bucket");
+        let replication =
+            Replication::start(bucket, &dir.path().join("watch"), None, "test".into(), None)
+                .expect("replication starts");
+        let wake = Arc::new(crate::wake::WakeFlusher::new());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer: AlarmObserver = {
+            let observed = observed.clone();
+            Arc::new(move |cell, alarm, coverage| {
+                observed
+                    .lock()
+                    .expect("observation log poisoned")
+                    .push((cell, alarm, coverage));
+            })
+        };
+        let pool = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new(|| anyhow::bail!("no isolates in this test")),
+        ));
+        let manager = RuntimeManager::start(
+            test_generation(pool, None),
+            RuntimeOptions {
+                data_dir: dir.path().join("data"),
+                replication: Some(replication),
+                wake: Some(wake.clone()),
+                alarm_observer: observer,
+                node: "n0".into(),
+                region: "test".into(),
+                bucket: None,
+            },
+        )
+        .expect("test manager starts");
+
+        let cell = "ProbeDO:coverage-b";
+        let id = PublicationId {
+            epoch: 1,
+            sequence: 1,
+        };
+        let at_ms = 1_800_000_000_000;
+        let maintained = AlarmSnapshot::committed(Some(at_ms), AlarmSource { id, position: 1 });
+        let cached = AlarmSnapshot::committed(Some(at_ms), AlarmSource { id, position: 2 });
+        assert_ne!(maintained, cached);
+        assert!(cached.same_installation(maintained));
+        wake.core.lock().unwrap().confirm(cell, maintained);
+        {
+            let mut registry = manager.cells.lock().expect("cell registry poisoned");
+            registry.published.insert(
+                cell.to_string(),
+                CellHandle {
+                    epoch: 1,
+                    activation: 1,
+                    generation: crate::generation::FIRST_GENERATION,
+                    startup_us: 0,
+                    residency: crate::pool::Residency::without_worker_for_test(),
+                    alarm: cached,
+                    requests: Arc::new(CellRequestAdmission {
+                        in_flight: AtomicUsize::new(0),
+                        saturated: AtomicBool::new(false),
+                        limit: DEFAULT_MAX_CELL_REQUESTS,
+                    }),
+                },
+            );
+        }
+        manager.report_alarm_coverage(cell, maintained);
+        {
+            let observed = observed.lock().expect("observation log poisoned");
+            assert_eq!(
+                observed.len(),
+                1,
+                "the advanced-position report is confirmed"
+            );
+            assert_eq!(observed[0].0, cell);
+            assert_eq!(observed[0].1, cached);
+            assert_eq!(observed[0].2, WakeCoverage::Confirmed);
+        }
+
+        // A report for a different installation still says nothing.
+        let other = AlarmSnapshot::committed(Some(at_ms + 1_000), AlarmSource { id, position: 1 });
+        manager.report_alarm_coverage(cell, other);
+        assert_eq!(
+            observed.lock().expect("observation log poisoned").len(),
+            1,
+            "a different installation stays silent"
+        );
+
+        // So does a report the flusher does not cover.
+        wake.forget(cell);
+        manager.report_alarm_coverage(cell, cached);
+        assert_eq!(
+            observed.lock().expect("observation log poisoned").len(),
+            1,
+            "an uncovered installation stays silent"
+        );
+    }
+
+    /// The last guard a late handshake meets before dispatch is the cell's
+    /// activation: the shell's check and the dispatch are not one atomic
+    /// step, so a stop can land between them. A dial that names an activation
+    /// which is no longer resident is refused as gone, and so is one whose
+    /// cell has no published runtime at all -- the shell answers the peer
+    /// with 1012 rather than an abnormal end (#370). A non-dial event keeps
+    /// the registry's own "not published" error.
+    #[test]
+    fn a_stale_or_absent_activation_refuses_the_web_socket_open() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().expect("test data dir");
+        let pool = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new(|| anyhow::bail!("no isolates in this test")),
+        ));
+        let manager = RuntimeManager::start(
+            test_generation(pool, None),
+            RuntimeOptions {
+                data_dir: dir.path().join("data"),
+                replication: None,
+                wake: None,
+                alarm_observer: Arc::new(|_, _, _| {}),
+                node: "n0".into(),
+                region: "test".into(),
+                bucket: None,
+            },
+        )
+        .expect("test manager starts");
+        let cell = "ProbeDO:stale-activation";
+        let id = PublicationId {
+            epoch: 1,
+            sequence: 1,
+        };
+        let alarm = AlarmSnapshot::committed(None, AlarmSource { id, position: 1 });
+        {
+            let mut registry = manager.cells.lock().expect("cell registry poisoned");
+            registry.published.insert(
+                cell.to_string(),
+                CellHandle {
+                    epoch: 1,
+                    activation: 7,
+                    generation: crate::generation::FIRST_GENERATION,
+                    startup_us: 0,
+                    residency: crate::pool::Residency::without_worker_for_test(),
+                    alarm,
+                    requests: Arc::new(CellRequestAdmission {
+                        in_flight: AtomicUsize::new(0),
+                        saturated: AtomicBool::new(false),
+                        limit: DEFAULT_MAX_CELL_REQUESTS,
+                    }),
+                },
+            );
+        }
+        // The resident activation opens, with or without a token to compare.
+        assert!(manager.cell_isolate_of(cell, None).is_ok());
+        assert!(manager.cell_isolate_of(cell, Some(7)).is_ok());
+        assert!(manager
+            .cell_isolate_of(cell, Some(8))
+            .err()
+            .expect("a replaced activation is refused")
+            .is::<DialingRuntimeGone>());
+
+        // A cell with no published runtime has stopped. A dial names the
+        // runtime that made it and is gone; an ordinary event keeps the
+        // registry's message.
+        manager
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .remove(cell);
+        assert!(manager
+            .cell_isolate_of(cell, Some(7))
+            .err()
+            .expect("a stopped runtime is gone")
+            .is::<DialingRuntimeGone>());
+        assert!(manager
+            .cell_isolate_of(cell, None)
+            .err()
+            .expect("no published runtime")
+            .to_string()
+            .contains("not published"));
+    }
+}
+
+#[cfg(test)]
+mod pool_limit_tests {
+    use super::*;
+
+    /// `CELLO_MAX_CELLS_PER_ISOLATE` overrides the per-isolate cell packing;
+    /// unset restores the historical 32 (denoland/celld#278). The lookup is
+    /// injected so the test never touches process-wide environment state,
+    /// which the parallel runner would leak into unrelated pool readers.
+    #[test]
+    fn max_cells_per_isolate_is_configurable() {
+        let configured =
+            |name: &str| (name == "CELLO_MAX_CELLS_PER_ISOLATE").then(|| "4".to_string());
+        assert_eq!(
+            pool_limits_from(&configured).max_cells,
+            4,
+            "the knob must reach the pool limits"
+        );
+        assert_eq!(
+            pool_limits_from(&|_| None).max_cells,
+            32,
+            "unset must restore the historical default"
+        );
+    }
+}

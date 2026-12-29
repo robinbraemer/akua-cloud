@@ -1,0 +1,26 @@
+import * as stylex from "@stylexjs/stylex";
+
+export const clTokens = stylex.defineVars({
+  bg: "#fafaf8",
+  surface: "#ffffff",
+  surfaceMuted: "#f3f3ef",
+  codeBg: "#f6f6f2",
+  ink: "#121210",
+  muted: "#54544e",
+  soft: "#73736c",
+  border: "#e4e4de",
+  borderStrong: "#cfcfc7",
+  brand: "#f8491d",
+  brandHover: "#de3a11",
+  brandDeep: "#c6330e",
+  brandTint: "#fff1ec",
+  brandBorder: "#f5c2b0",
+  ok: "#15803d",
+  okTint: "#ecfdf3",
+  okBorder: "#bbf7d0",
+  synKey: "#1d4ed8",
+  synStr: "#15803d",
+  synKw: "#c6330e",
+  synNum: "#9a3412",
+  synComment: "#6f6f68",
+});

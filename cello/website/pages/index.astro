@@ -1,0 +1,480 @@
+---
+// Standalone landing page for https://cello.ryuzcorp.com/
+import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
+import geistMonoLatin from "@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2?url";
+import "../components/landing/base.css";
+import "virtual:cello-stylex.css";
+import { button } from "coatx/button";
+import Faq from "../components/landing/Faq.astro";
+import Hero from "../components/landing/Hero.astro";
+import StackDirectory from "../components/landing/StackDirectory.astro";
+import TailLedger from "../components/landing/TailLedger.astro";
+import Workbench from "../components/landing/Workbench.astro";
+import { FAQ_ITEMS } from "../components/landing/copy";
+import { join, s, sx } from "../components/landing/styles";
+import { darkThemeClasses, lightThemeClasses } from "../components/landing/theme.stylex";
+
+const siteUrl = "https://cello.ryuzcorp.com";
+const canonical = `${siteUrl}/`;
+const title = "Cello — Self-Hosted Cloudflare Durable Objects on Linux";
+const description =
+  "Run Cloudflare Workers and Durable Objects on your own Linux fleet. Single-writer SQLite cells backed by S3, R2, GCS, or Azure — no etcd, no Raft, Apache-2.0.";
+const ogImage = `${siteUrl}/og-image.png`;
+const ogImageAlt =
+  "Cello — Durable Objects on your own Linux fleet. 5,073 DO writes/s, 62 MB idle RSS, ~$0.02/cell-mo, 420/420 workerd-diff, Apache-2.0.";
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": `${siteUrl}#organization`,
+      name: "Cello",
+      legalName: "Ryuz Corp",
+      url: canonical,
+      logo: {
+        "@type": "ImageObject",
+        url: `${siteUrl}/cello-logo.png`,
+        width: 1024,
+        height: 1024,
+      },
+      sameAs: [
+        "https://github.com/ryuzcorp/cello",
+        "https://discord.gg/WnVTMCTz74",
+        "https://x.com/ryuzcorp",
+      ],
+    },
+    {
+      "@type": "WebSite",
+      "@id": `${siteUrl}#website`,
+      name: "Cello",
+      url: canonical,
+      inLanguage: "en",
+      description,
+      publisher: { "@id": `${siteUrl}#organization` },
+    },
+    {
+      "@type": "WebPage",
+      "@id": `${canonical}#webpage`,
+      url: canonical,
+      name: title,
+      description,
+      inLanguage: "en",
+      isPartOf: { "@id": `${siteUrl}#website` },
+      about: { "@id": `${siteUrl}#software` },
+      primaryImageOfPage: {
+        "@type": "ImageObject",
+        url: ogImage,
+        width: 1200,
+        height: 630,
+      },
+    },
+    {
+      "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+      "@id": `${siteUrl}#software`,
+      name: "Cello",
+      url: canonical,
+      description,
+      softwareVersion: "0.8.0",
+      applicationCategory: "DeveloperApplication",
+      applicationSubCategory: "Serverless Runtime",
+      operatingSystem: "Linux (amd64, arm64)",
+      codeRepository: "https://github.com/ryuzcorp/cello",
+      programmingLanguage: ["Rust", "JavaScript", "TypeScript"],
+      license: "https://www.apache.org/licenses/LICENSE-2.0",
+      isAccessibleForFree: true,
+      image: ogImage,
+      publisher: { "@id": `${siteUrl}#organization` },
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+    },
+    {
+      "@type": "FAQPage",
+      "@id": `${canonical}#faq`,
+      inLanguage: "en",
+      mainEntity: FAQ_ITEMS.map(([question, answer]) => ({
+        "@type": "Question",
+        name: question,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: answer,
+        },
+      })),
+    },
+  ],
+};
+const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u003c");
+// Release announcement bar: update per release (message links, changelog href).
+const ANNOUNCE = {
+  href: "/changelog",
+  cta: "See what's new",
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="author" content="Ryuz Corp" />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+    <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0b0c" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href={canonical} />
+    <link rel="preload" href={geistLatin} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={geistMonoLatin} as="font" type="font/woff2" crossorigin />
+    <link rel="icon" href="/cello-icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/cello-logo.png" />
+    <link rel="sitemap" href="/sitemap.xml" type="application/xml" />
+    <link rel="describedby" href="/llms.txt" type="text/plain" />
+    <link rel="describedby" href="/agent-readability.json" type="application/json" />
+    <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/ai-catalog+json" />
+    <link rel="ard" href="/.well-known/ard.json" type="application/json" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Cello" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={ogImageAlt} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content="@ryuzcorp" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+    <meta name="twitter:image:alt" content={ogImageAlt} />
+    <script type="application/ld+json" set:html={structuredDataJson} />
+    <script is:inline>
+      (() => {
+        try {
+          const saved =
+            localStorage.getItem("blume-theme") || localStorage.getItem("theme");
+          const prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          const mode =
+            saved === "dark" || saved === "light"
+              ? saved
+              : prefersDark
+                ? "dark"
+                : "light";
+          document.documentElement.setAttribute("data-theme", mode);
+          document.documentElement.style.colorScheme = mode;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body
+    class={join(lightThemeClasses, sx(s.page))}
+    data-cl-root
+    data-cl-light={lightThemeClasses}
+    data-cl-dark={darkThemeClasses}
+  >
+    <script is:inline>
+      (() => {
+        const el = document.body;
+        const light = (el.getAttribute("data-cl-light") || "").split(/\s+/).filter(Boolean);
+        const dark = (el.getAttribute("data-cl-dark") || "").split(/\s+/).filter(Boolean);
+        const apply = () => {
+          const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+          for (const c of isDark ? light : dark) el.classList.remove(c);
+          for (const c of isDark ? dark : light) el.classList.add(c);
+        };
+        apply();
+        new MutationObserver(apply).observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme"],
+        });
+      })();
+    </script>
+
+    <div class={sx(s.announce)}>
+      <div class={sx(s.announceInner)}>
+        <span class={sx(s.announceText)}>
+          <a href="/services/artifacts" class={sx(s.announceInlineLink)}>Artifacts</a>
+          {` host API and `}
+          <a href="/services/oidc-credentials" class={sx(s.announceInlineLink)}>OIDC</a>
+          {` workload identity for host platforms `}
+        </span>
+        <a href={ANNOUNCE.href} class={sx(s.announceLink)}>{ANNOUNCE.cta} →</a>
+      </div>
+    </div>
+    <header class={sx(s.header)}>
+      <div class={sx(s.headerInner)}>
+        <a href="/" class={sx(s.brand)}>
+          <img src="/cello-icon.svg" alt="" width="22" height="22" />
+          <span>Cello</span>
+        </a>
+
+        <nav class={sx(s.nav)} aria-label="Primary">
+          <a href="/introduction" class={sx(s.navLink)}>Docs</a>
+          <a href="/changelog" class={sx(s.navLink)}>Changelog</a>
+          <a href="/blog" class={sx(s.navLink)}>Blog</a>
+        </nav>
+
+        <div class={sx(s.headerEnd)}>
+          <a
+            href="https://github.com/ryuzcorp/cello"
+            aria-label="Cello on GitHub"
+            class={sx(s.iconLink)}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+            </svg>
+          </a>
+          <a
+            href="https://discord.gg/WnVTMCTz74"
+            aria-label="Cello on Discord"
+            class={sx(s.iconLink)}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
+            </svg>
+          </a>
+          <a
+            href="https://x.com/ryuzcorp"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Ryuz Corp on X"
+            class={sx(s.iconLink)}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+            </svg>
+          </a>
+          <button
+            type="button"
+            class={sx(s.themeBtn)}
+            data-theme-toggle
+            aria-label="Toggle color theme"
+          >
+            <svg data-icon-moon width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+            <svg data-icon-sun width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          </button>
+          <a href="/quickstart" class={button({ variant: "default", size: "sm" })}>
+            Quickstart
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <Hero />
+      <Workbench />
+      <StackDirectory />
+      <TailLedger />
+      <Faq />
+
+      <section class={sx(s.section)} aria-labelledby="cl-closing-title">
+        <div class={sx(s.wrap)}>
+          <div class={sx(s.closingCard)}>
+            <div>
+              <h2 id="cl-closing-title" class={sx(s.closingTitle)}>
+                Deploy your first two-node fleet in 15 minutes.
+              </h2>
+              <p class={sx(s.closingSub)}>
+                Apache-2.0 open source · Single Linux binary or signed ghcr.io image
+              </p>
+            </div>
+            <div class={sx(s.closingActions)}>
+              <a
+                href="/quickstart"
+                class={join(button({ variant: "default" }), sx(s.btnBrand))}
+              >
+                Start quickstart →
+              </a>
+              <a
+                href="/concepts/durability"
+                class={join(button({ variant: "outline" }), sx(s.btnOutline))}
+              >
+                Durability contract
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class={sx(s.footer)}>
+      <div class={sx(s.footerInner)}>
+        <div>
+          <a href="/" class={sx(s.brand)}>
+            <img src="/cello-icon.svg" alt="" width="20" height="20" />
+            <span>Cello</span>
+          </a>
+          <p class={sx(s.footerNote)}>
+            Self-hosted Cloudflare Durable Objects and Workers on your own Linux
+            machines. Continuation of denoland/celld under Apache-2.0.
+          </p>
+        </div>
+
+        <div>
+          <p class={sx(s.footerColTitle)}>Get Started</p>
+          <ul class={sx(s.footerList)}>
+            <li><a href="/install" class={sx(s.footerLink)}>Install</a></li>
+            <li><a href="/quickstart" class={sx(s.footerLink)}>Quickstart</a></li>
+            <li><a href="/guides/local-dev" class={sx(s.footerLink)}>Local development</a></li>
+            <li><a href="/guides/run-fleet" class={sx(s.footerLink)}>Run a fleet</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <p class={sx(s.footerColTitle)}>Reference</p>
+          <ul class={sx(s.footerList)}>
+            <li><a href="/reference/cloudflare-compat" class={sx(s.footerLink)}>Cloudflare compatibility</a></li>
+            <li><a href="/concepts/durability" class={sx(s.footerLink)}>Durability contract</a></li>
+            <li><a href="/concepts/testing" class={sx(s.footerLink)}>Testing &amp; benchmarks</a></li>
+            <li><a href="/reference/limits" class={sx(s.footerLink)}>Known limits</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <p class={sx(s.footerColTitle)}>Project</p>
+          <ul class={sx(s.footerList)}>
+            <li><a href="/project/contributing" class={sx(s.footerLink)}>Contributing</a></li>
+            <li><a href="/changelog" class={sx(s.footerLink)}>Changelog</a></li>
+            <li><a href="https://github.com/ryuzcorp/cello" class={sx(s.footerLink)}>GitHub</a></li>
+            <li><a href="https://discord.gg/WnVTMCTz74" class={sx(s.footerLink)}>Discord</a></li>
+            <li><a href="https://x.com/ryuzcorp" target="_blank" rel="noopener noreferrer" class={sx(s.footerLink)}>X (@ryuzcorp)</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class={sx(s.footerBottom)}>
+        <span>
+          © 2026{" "}
+          <a
+            href="https://ryuzcorp.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class={sx(s.footerLink)}
+          >
+            Ryuz Corp
+          </a>
+          . Apache-2.0 License.
+        </span>
+        <span>Linux amd64 &amp; arm64 · S3, R2, Tigris, GCS, Azure</span>
+      </div>
+    </footer>
+
+    <script is:inline>
+      (() => {
+        const strip = document.querySelector("[data-install-strip]");
+        if (strip) {
+          const tabs = Array.from(strip.querySelectorAll("[data-install-tab]"));
+          const cmdEl = strip.querySelector("[data-install-cmd]");
+          const copyBtn = strip.querySelector("[data-install-copy]");
+          const panel = strip.querySelector("[data-install-panel]");
+          let timer = 0;
+
+          const select = (tab) => {
+            if (!tab || !cmdEl) return;
+            cmdEl.textContent = tab.getAttribute("data-install-command") || "";
+            for (const item of tabs) {
+              const selected = item === tab;
+              item.setAttribute("aria-selected", selected ? "true" : "false");
+              item.tabIndex = selected ? 0 : -1;
+            }
+            if (panel) panel.setAttribute("aria-labelledby", tab.id);
+          };
+
+          for (const tab of tabs) {
+            tab.addEventListener("click", () => select(tab));
+            tab.addEventListener("keydown", (event) => {
+              const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+              if (!keys.includes(event.key)) return;
+              event.preventDefault();
+              const index = tabs.indexOf(tab);
+              let next = index;
+              if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+              if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+              if (event.key === "Home") next = 0;
+              if (event.key === "End") next = tabs.length - 1;
+              select(tabs[next]);
+              tabs[next].focus();
+            });
+          }
+
+          if (copyBtn && cmdEl) {
+            copyBtn.addEventListener("click", async () => {
+              try {
+                await navigator.clipboard.writeText(cmdEl.textContent || "");
+                copyBtn.textContent = "Copied";
+              } catch {
+                copyBtn.textContent = "Select";
+              }
+              window.clearTimeout(timer);
+              timer = window.setTimeout(() => {
+                copyBtn.textContent = "Copy";
+              }, 1600);
+            });
+          }
+        }
+
+        const wb = document.querySelector("[data-wb]");
+        if (wb) {
+          const tabs = Array.from(wb.querySelectorAll("[data-wb-tab]"));
+          const panels = Array.from(wb.querySelectorAll("[data-wb-panel]"));
+          for (const tab of tabs) {
+            tab.addEventListener("click", () => {
+              const id = tab.getAttribute("data-wb-tab");
+              for (const t of tabs) {
+                t.setAttribute("aria-selected", t === tab ? "true" : "false");
+              }
+              for (const p of panels) {
+                p.hidden = p.getAttribute("data-wb-panel") !== id;
+              }
+            });
+          }
+        }
+
+        for (const btn of document.querySelectorAll("[data-copy-text]")) {
+          let timer = 0;
+          btn.addEventListener("click", async () => {
+            const text = btn.getAttribute("data-copy-text") || "";
+            try {
+              await navigator.clipboard.writeText(text);
+              btn.textContent = "Copied";
+            } catch {
+              btn.textContent = "Select";
+            }
+            window.clearTimeout(timer);
+            timer = window.setTimeout(() => {
+              btn.textContent = "Copy";
+            }, 1600);
+          });
+        }
+
+        const toggle = document.querySelector("[data-theme-toggle]");
+        if (toggle) {
+          toggle.addEventListener("click", () => {
+            const next =
+              document.documentElement.getAttribute("data-theme") === "dark"
+                ? "light"
+                : "dark";
+            document.documentElement.setAttribute("data-theme", next);
+            document.documentElement.style.colorScheme = next;
+            try {
+              localStorage.setItem("blume-theme", next);
+              localStorage.setItem("theme", next);
+            } catch {}
+          });
+        }
+      })();
+    </script>
+  </body>
+</html>

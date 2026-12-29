@@ -1,0 +1,9 @@
+{
+  "name": "laden",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": { "bindings": [{ "name": "LADEN", "class_name": "Laden" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Laden"] }],
+  // akua deploy --env staging: dieselbe App als "laden-staging", mit eigenen Daten
+  "env": { "staging": { "durable_objects": { "bindings": [{ "name": "LADEN", "class_name": "Laden" }] } } }
+}

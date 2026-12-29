@@ -16,7 +16,7 @@ The rule for every change: behave like Cloudflare, stay small, bring a test. The
 - `cello activate --expect` makes versions count only if nobody else changed them in between.
 - `POST /reload` names the version of every script, and does nothing if there is nothing new.
 
-**On a laptop**
+**On a single machine**
 
 - A cloud of its own with a file as bucket (`file://…`), which survives a power cut on a Mac.
 - cello ends when the program that started it ends, also on a Mac.

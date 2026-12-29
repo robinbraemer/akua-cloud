@@ -6,12 +6,12 @@ The project is not open for contributions yet: the license is not decided, and d
 
 | | |
 | --- | --- |
-| [`akua/`](akua) | The program for laptop and server, about 2,300 lines of Rust. [Map of the files](akua/README.md) |
+| [`akua/`](akua) | The program every machine runs, about 2,300 lines of Rust. [Map of the files](akua/README.md) |
 | [`cello/`](cello) | The runtime, [with changes of ours](docs/cello-changes.md) |
-| [`examples/`](examples), [`akua/examples/`](akua/examples) | Small apps. The tests use the second ones |
-| [`docs/`](docs) | These pages. Pictures are in `docs/images`, drawn for light pages |
+| [`examples/`](examples), [`akua/examples/`](akua/examples) | Small apps, and a [service](examples/database) that other apps use. The tests use the second folder |
+| [`docs/`](docs) | These pages, with their pictures in `docs/images` |
 | [`scripts/build.sh`](scripts/build.sh) | Builds everything for this machine |
-| [`scripts/dark-images.sh`](scripts/dark-images.sh) | Makes the dark pictures from the light ones. Run it after changing one |
+| [`scripts/images/`](scripts/images) | Draws all pictures, for light and dark pages, wide and narrow: `bun install && bun draw.ts` there. The letters are outlines of [Inter](https://rsms.me/inter/) (OFL) |
 | [`scripts/sync.sh`](scripts/sync.sh) | Refreshes `akua/` and `cello/` from the development repository, one way |
 
 ## Test

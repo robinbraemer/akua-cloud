@@ -1,38 +1,34 @@
-# akua
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/hero-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/images/hero-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
+  <img width="100%" src="docs/images/hero.svg" alt="akua. Any machine becomes the cloud. Everything else is a script. A city whose roofs form a cloud stands on a row of identical stones. One stone has dropped out, and nothing has fallen over.">
+</picture>
+</p>
 
-**Your own cloud for Cloudflare Workers and Durable Objects. On your laptop in seconds, on your servers when you need it.**
+**Put one small program on your machines, and they become one cloud. Yours.**
 
-One program turns a Mac, or a few Linux servers, into a cloud for the Worker project you already have: JavaScript or TypeScript, with its database built in. With two servers, one may die and no confirmed write is lost. No Kubernetes, no Docker, no YAML.
+No machine is special. Each runs the same program and can do the same work, so any of them may fail while the others carry on. With two, a write counts only once both have it.
+
+Nothing runs just to be there. Code starts when a request, a message or a timer needs it.
+
+The base does as little as it can: connect machines, run code, keep data. **Everything else is a script** you can write, deploy and replace. Your app is one. A database, a private network, the front door or a whole Kubernetes cluster can be one too.
+
+It is the programming model of Cloudflare Workers, so the same project runs there and here.
+
+*Early days, not for production. Apps run, and a machine may fail. Much of what goes on top is still ahead: [where it stands](#where-it-stands).*
+
+## Try it
 
 ```sh
-akua up          # a whole cloud on this laptop. No account, no questions
+akua up          # this machine is a cloud now. No account, no questions
 cd my-worker     # any folder with a wrangler.jsonc
 akua deploy      # online
-akua open        # in your browser, reachable only from this machine
+akua open        # in your browser, and for nobody else
 ```
 
-> [!IMPORTANT]
-> **This is early.** It runs our test apps, not yet anyone's production. The laptop and multi-server parts work and are tested, but **what lies in the bucket is not encrypted yet**, and there is no public entrance or custom domain yet. [What works and what does not](docs/status.md).
-
-## Why look twice
-
-- **State without a database server.** Each Durable Object is a small program with its own SQLite database: one per user, chat room or shop. You write a class, not a schema for a cluster.
-- **A server can die at any moment.** With two servers, every write is on two disks before it is confirmed. If one loses power, the other takes over after about six seconds.
-- **A broken deploy changes nothing.** Every version is rehearsed before it counts. If it does not start, the old one never stopped.
-- **Closed until you open it.** Apps have no public address. You reach them through an encrypted connection that only your key opens.
-- **Nothing in the middle to look after.** No control plane, no leading server, no etcd. What the servers have to agree on is in a bucket you own.
-- **Made for agents, too.** `akua --json` says what runs, whether a server may fail, and which command to type next.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/failure-dark.svg">
-  <img src="docs/images/failure.svg" alt="Three moments: both servers run and each write is on two disks. Server 1 loses power. After about six seconds server 2 owns the object, with every confirmed write.">
-</picture>
-
-We tried exactly this: orders came in without a pause while one server lost its network and its power. **4,563 orders were confirmed, none was missing, and the longest pause was 6.2 seconds.** That was one run, with three Linux machines on a single Mac, not real servers in a data center. Every number here comes with such a note, see [measurements](docs/status.md#measurements).
-
-## Try it on a Mac
-
-There is no download yet, so you build it. You need [Rust](https://rustup.rs) and the Xcode command line tools. The first build takes a while, because it includes a JavaScript engine.
+There is no download yet, so build it first. For now this needs a Mac with [Rust](https://rustup.rs) and the Xcode command line tools. The first build takes a while, a JavaScript engine is part of it.
 
 ```sh
 git clone git@github.com:robinbraemer/akua-cloud.git && cd akua-cloud
@@ -40,93 +36,130 @@ sh scripts/build.sh
 export PATH="$PWD/akua/target/release:$PATH"
 ```
 
-Start your cloud and bring an app online:
+No Worker at hand? Take `examples/guestbook`. [Getting started](docs/getting-started.md) goes on from there: your own TypeScript project, then a second machine.
 
-```sh
-akua up
-cd examples/guestbook
-akua deploy
-akua open guestbook --no-browser     # leave this running
-```
+## Take a machine away
 
-In a second terminal, sign the guestbook. Then kill the runtime the hard way and look again:
-
-```sh
-curl http://guestbook.localhost:4400 -d Ada          # ["Ada"]
-pkill -9 -f cloud/programm/cello
-curl --retry 9 --retry-all-errors http://guestbook.localhost:4400     # ["Ada"]
-```
-
-`akua down` stops everything and keeps your data. Messages of the program are in German for now. [Getting started](docs/getting-started.md) goes on from here, with your own TypeScript project.
-
-## Then add servers
-
-You need Linux servers with systemd that reach each other on UDP port 7443, and a bucket at Cloudflare R2 or Amazon S3.
-
-```sh
-# on your laptop: shows the command for the first server, with your key in it
-export AKUA_HOME=~/.config/akua-servers
-akua
-
-# on the first server, with the program built for Linux
-sudo AKUA_BUCKET=s3://… S3_ENDPOINT=https://… \
-  AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
-  ./akua up --owner YOUR_KEY
-
-# on your laptop, with the address the server printed
-akua deploy --server ADDRESS
-akua invite
-
-# on the second server, with the invitation. It is valid for an hour, for one server
-sudo ./akua up INVITATION
-```
-
-Now switch one off. `akua` on your laptop tells you what is still running and what to do. Everything about running it day to day is in [operations](docs/operations.md).
-
-Moving a cloud from the laptop to servers together with its data is the next thing we build. Today they are two separate clouds.
-
-## How it is built
-
+<p>
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
-  <img src="docs/images/architecture.svg" alt="Two servers, each running akua and cello, joined with each other and with the laptop by encrypted connections. All permanent data is in one bucket.">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/failure-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/images/failure-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/failure-dark.svg">
+  <img width="100%" src="docs/images/failure.svg" alt="Every write is on two machines before it counts. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.">
 </picture>
+</p>
 
-- **`akua`** is one file for laptop and server. It holds the keys, connects the machines, takes deploys and starts the other half, which it carries inside.
-- **[cello](https://github.com/ryuzcorp/cello)** runs your code: Workers, Durable Objects, KV, D1, R2, Queues, Cron. It decides which server owns which object and copies the writes.
-- **The door** is a small Worker that every request passes. It finds the app by its name.
-- **The bucket** holds everything that has to last. Servers are replaceable.
+We did exactly this, again and again, while orders came in without a pause. In one of these runs, 4,563 orders were confirmed. **None was missing, and the longest pause was 6.2 seconds.** The machines were three virtual ones on a single computer, not servers in a data center. [All measurements](docs/status.md#measurements) say how they were made and what they do not prove.
 
-More pictures, and how a request, a deploy and a failure work in detail: [architecture](docs/architecture.md).
+Afterwards there is nothing to repair. Switch the machine on again and it joins by itself, or invite another one:
 
-## Compared with what you know
+```sh
+akua invite      # prints one command for the new machine
+```
 
-| | What it is best at | What is different here |
-| --- | --- | --- |
-| **Cloudflare Workers** | The original. [348 cities](https://www.cloudflare.com/network/), protection against attacks, no servers to run | Your servers, your bucket, no account with us. A few locations, not the world |
-| **workerd** | Cloudflare's own open-source runtime. It can [form a cluster over a bucket](https://github.com/cloudflare/workerd#clustering-experimental) too, as an experiment | Joining, encryption between servers, private access and rehearsed deploys are included |
-| **Kubernetes** | Runs any container, at any size, with a huge ecosystem | Two servers and a bucket, where a highly available cluster needs [at least three](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/) machines. But only Workers, no containers |
-| **Coolify, Dokku** | Ready-made apps, databases and any Dockerfile on your own server | State survives a dead server. In Coolify, apps with persistent storage [cannot run on several servers](https://coolify.io/docs/knowledge-base/internal/scalability) |
-| **Fly.io, Vercel** | Somebody else runs it, in many regions | You run it. State is copied for you, while Fly volumes [are not](https://fly.io/docs/volumes/overview/) |
+## What you can build on it
 
-**Do not use it (yet)** if you need production today, visitors from the internet, existing Docker apps or Postgres, code of strangers on your servers, or an audience all over the world. The [full comparison](docs/comparison.md) says where each of the others is the better choice.
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/on-top-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/images/on-top-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/on-top-dark.svg">
+  <img width="100%" src="docs/images/on-top.svg" alt="Six buildings on the same row of identical stones: your app, a database, a private network, a front door, containers, Kubernetes.">
+</picture>
+</p>
 
-## Documentation
+Clouds usually come with a list of services. Here you write them. This is a database service, complete:
 
-| | |
-| --- | --- |
-| [Getting started](docs/getting-started.md) | From nothing to your own app, on the laptop and on servers |
-| [Operations](docs/operations.md) | Add, lose and update servers, costs, finding out what is wrong |
-| [Architecture](docs/architecture.md) | How requests, writes, failures and deploys work |
-| [Security](docs/security.md) | Who can do what, and the gaps we know |
-| [Status and roadmap](docs/status.md) | What works, what is planned, what we measured |
-| [Contributing](CONTRIBUTING.md) | Build, test, find your way in the code |
+```js
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+
+// One object is one SQLite database. It wakes up for a query and moves if its machine is gone.
+export class Database extends DurableObject {
+  query(sql, ...values) {
+    return this.ctx.storage.sql.exec(sql, ...values).toArray();
+  }
+}
+
+// What other apps get to see: one function.
+export class Databases extends WorkerEntrypoint {
+  query(name, sql, ...values) {
+    return this.env.DATABASE.get(this.env.DATABASE.idFromName(name)).query(sql, ...values);
+  }
+}
+```
+
+Deploy it like any app. From then on every other app in your cloud can have as many databases as it likes, each one a name:
+
+```js
+await env.DB.query("orders", "INSERT INTO orders (item) VALUES (?)", "one cloud");
+```
+
+No server was set up for this, and there is none to look after. Both halves are in [`examples/database`](examples/database) and [`examples/orders`](examples/orders), ready to deploy.
+
+The same idea goes further down, and that is where this is heading. A script that may also act on the machines can start a program there, join machines to a private network, run containers behind their own wall, or bring up a Kubernetes cluster for software that wants one. The script decides, Linux does the work, and the next app simply uses it. That is why the base knows nothing about any of this: **what you do not like, you replace.**
+
+## How the base works
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/inside-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/images/inside-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/inside-dark.svg">
+  <img width="100%" src="docs/images/inside.svg" alt="Every machine is the same inside: cello runs your code, akua connects, guards and starts it, the disk keeps the data, copied. Everything else stands on top as scripts.">
+</picture>
+</p>
+
+- **`akua`** is the one program you install. It holds the keys, connects the machines, takes deploys and starts the other half, which it carries inside.
+- **[cello](https://github.com/ryuzcorp/cello)** runs the code: Workers, Durable Objects, KV, D1, R2, Queues, Cron. It decides which machine an object lives on and copies its writes.
+- **The disks** of your machines keep the data. As soon as there are two, every write is on both before it counts.
+- **Scripts** do the rest. Even the door that every request passes is one.
+
+**Closed until you open it.** Nothing in your cloud has a public address. You reach it through an encrypted connection that only your key opens.
+
+**A version that does not start never gets in.** Each deploy is tried once where nobody sees it. If it fails there, the old version simply goes on.
+
+**People and agents see the same.** `akua` says what runs, whether a machine may fail now and what to do next. `akua --json` says it to programs.
+
+More pictures and the details: [architecture](docs/architecture.md).
+
+## Where it stands
+
+As of December 29, 2026.
+
+- **Built and tested:** a cloud on one machine, without an account. More machines by invitation. A machine that suddenly fails. Many apps side by side with their own data, staging, WebSockets and Cron. Services that apps offer to each other. Rehearsed deploys. Private access by key.
+- **Next:** your own machines as the only storage, with R2 or S3 as a copy if you want one, always encrypted. Taking a machine out in good order. Growing from whatever machine you started on.
+- **Planned:** scripts that act on machines, and with them private networks, containers and Kubernetes. A public entrance with your own domain and your own rules. Clouds that sleep as a whole. Dangerous steps only with a fingerprint. Updates that nobody notices.
+
+Kubernetes on top has worked in an experiment: a Worker started a whole cluster and kept its state in a Durable Object. It is not part of this repository yet.
+
+**What you should know today**
+
+- **One machine alone** runs on a Mac. **Several machines** need Linux and, until the next step is done, a bucket at R2 or S3 on which they agree. If it is out of reach for more than about five seconds, the apps stop until it is back.
+- **What lies in that bucket is not encrypted yet.** Put nothing in it that must not leak.
+- A Durable Object that has nothing to do stays in memory until memory gets tight.
+- Nobody uses this in production, and it has not run on servers in a data center.
+- The program still speaks German.
+
+The whole list with limits and measurements: [status](docs/status.md).
+
+## What belongs where
+
+**In front:** Cloudflare, or any network like it. What the whole world should get fast belongs to the edge. What should be yours, or closed to everybody else, belongs here. The code is the same.
+
+**On top:** everything you run. New things as Workers. Existing software in containers or in Kubernetes, once they are here.
+
+**Somewhere else:** a public website for the whole world is simpler on Cloudflare itself. Software that needs a disk that stays is at home in a Kubernetes cluster or on a server of its own, today and maybe for good.
+
+More about the neighbours, and when to take them instead: [what belongs where](docs/comparison.md).
+
+## Read on
+
+[Getting started](docs/getting-started.md) · [Operations](docs/operations.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Status](docs/status.md) · [What belongs where](docs/comparison.md) · [Contributing](CONTRIBUTING.md)
 
 ## Standing on
 
-akua is a small layer on top of other people's work. **[cello](https://github.com/ryuzcorp/cello)** by Ryuz Corp. does the hard part. It is based on **[celld](https://github.com/denoland/celld)** by Deno Land Inc. Both follow the programming model of Cloudflare, whose open **[workerd](https://github.com/cloudflare/workerd)** is the measure for compatibility. **[iroh](https://github.com/n0-computer/iroh)** by n0 connects the machines. None of them is involved in or endorses this project.
+akua is a small layer on the work of others. **[cello](https://github.com/ryuzcorp/cello)** by Ryuz Corp. does the hard part. It is based on **[celld](https://github.com/denoland/celld)** by Deno Land Inc. Both follow the programming model of Cloudflare, whose open **[workerd](https://github.com/cloudflare/workerd)** is the measure for compatibility. **[iroh](https://github.com/n0-computer/iroh)** by n0 connects the machines. None of them is involved in this project or endorses it.
 
 ## License
 
-- `cello/` is under the [Apache License 2.0](cello/LICENSE), see its [NOTICE](cello/NOTICE). We changed it: [what and why](docs/cello-changes.md), [which files](cello/MODIFICATIONS.md).
-- For everything else, the license is **not decided yet**. Until it is, no permission to use, copy or change it is given.
+`cello/` is under the [Apache License 2.0](cello/LICENSE), see its [NOTICE](cello/NOTICE). We changed it: [what and why](docs/cello-changes.md), [which files](cello/MODIFICATIONS.md). For everything else the license is **not decided yet**. Until it is, no permission to use, copy or change it is given.

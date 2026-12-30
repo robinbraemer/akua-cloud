@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 class R2Bucket {
   constructor(token, binding, bucketName) {
     if (token !== __r2Create) throw new TypeError("Illegal constructor");
@@ -282,6 +283,8 @@ class Timeout {
   #delay;
   #args;
   #repeat;
+  // When an interval began. All its rounds are one operation.
+  #since = 0;
   #live = false;
   #ctxUnhook = null;
   constructor(id, callback, delay, args, repeat) {
@@ -290,6 +293,7 @@ class Timeout {
     this.#delay = delay;
     this.#args = args;
     this.#repeat = repeat;
+    if (repeat) this.#since = __timer_now();
     this.#arm();
     this.#ctxUnhook = __ctxHookAbort(() => this.#cancel());
     __timerHandles.set(id, this);
@@ -329,7 +333,7 @@ class Timeout {
       }
       this.#callback(...this.#args);
     };
-    __op_timer(op, this.#delay).then(
+    __op_timer(op, this.#delay, this.#since).then(
       () => {
         if (hold === undefined || (hold.state._openNested?.size ?? 0) === 0) fire();
         else {
@@ -364,6 +368,7 @@ class Timeout {
     if (this.#live) this.#cancel();
     this.#id = __timer_alloc();
     __timerHandles.set(this.#id, this);
+    if (this.#repeat) this.#since = __timer_now();
     this.#arm();
     this.#ctxUnhook = __ctxHookAbort(() => this.#cancel());
     return this;

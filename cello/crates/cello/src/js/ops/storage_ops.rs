@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): reaction-aware request resources; binding-forgery enforcement.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -452,15 +453,18 @@ pub(super) fn op_storage_drop_pending_puts_own(
         .remove(&frame.storage);
 }
 
-/// `__storage_drop_pending_puts_reset(cell)`: the abort/reset paths' cancel
-/// for a stub-mediated call, where the executing cell is the caller and the
-/// reset actor is `cell` (its non-writable `_scope`, never a tenant value).
-/// Drops only when the host verifies `cell` is a cell of this isolate that
-/// is being reset: a live instance whose state is already aborted. Both
-/// reset paths set `_aborted` before calling and delete the instance after,
-/// so a wrong scope -- or a call outside a reset -- drops nothing. Only the
-/// harness calls this.
-pub(super) fn op_storage_drop_pending_puts_reset(
+/// `__actor_reset(cell, error)`: the abort/reset paths when `cell` is not the
+/// executing cell: a stub-mediated call, or work an answered event left
+/// behind. No event of `cell` can carry the reset, so the host does it: it
+/// drops the queued puts, fails what the cell still runs with `error`, and
+/// has the actor restart the cell, so the next request meets a fresh object.
+/// `cell` is the reset actor's non-writable `_scope`, never a tenant value,
+/// and the host verifies that it is a cell of this isolate that is being
+/// reset: a live instance whose state is already aborted. Both reset paths
+/// set `_aborted` before calling and delete the instance after, so a wrong
+/// scope -- or a call outside a reset -- does nothing. Only the harness calls
+/// this.
+pub(super) fn op_actor_reset(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
@@ -488,6 +492,11 @@ pub(super) fn op_storage_drop_pending_puts_reset(
         .lock()
         .expect("pending puts lock poisoned")
         .remove(&cell);
+    let handler = super::rejection_value(scope, args.get(1));
+    super::signal_cell_abort(&cell, &handler);
+    if let Some(reset) = crate::host_channels::CELL_RESET.get() {
+        reset(cell);
+    }
 }
 
 pub(super) fn op_sql_ingest(

@@ -1,16 +1,17 @@
 #!/bin/sh
 # Refreshes akua/ and cello/ from the repository where development happens. One way only: edits made to those two folders
-# here are lost with the next run. Takes the last commit there, never uncommitted work.
+# here are lost with the next run. Takes one commit, never uncommitted work: the last one there, or the one you name.
 #
-#   sh scripts/sync.sh ../path/to/the/other/repository
+#   sh scripts/sync.sh ../path/to/the/other/repository [commit]
 set -eu
 from=$(cd "$1" && pwd)
+commit=$(git -C "$from" rev-parse --verify "${2:-HEAD}^{commit}")
 cd "$(dirname "$0")/.."
 upstream=0f9b2b1 # the commit of ryuzcorp/cello that ours is built on, 0.8.0 plus two documentation changes
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -C "$from" archive HEAD akua cello | tar -xf - -C "$work"
+git -C "$from" archive "$commit" akua cello | tar -xf - -C "$work"
 
 # akua: without the scripts that only fit our own machines. README.md is written here.
 (cd "$work/akua" && rm -f README.md bau.sh mac.sh demo.sh)
@@ -29,12 +30,23 @@ done
 sed -i.old '1a\
 AKUA_REPO=$(cd "$(dirname "$0")/.." \&\& pwd)
 ' "$work/akua/tests/volle-platte.sh" && rm "$work/akua/tests/volle-platte.sh.old"
+# The tests can also run on an experiment that is not part of this repository.
+sed -E -i.old -e '/^\/\/!$/d' -e '/^\/\/! With `SPEICHER=knoten`/d' -e 's/if std::env::var\("SPEICHER"\)[^{]*\{ "[^"]*" \} else \{ ("[^"]*") \}/\1/' \
+  -e 's/; systemctl kill -s KILL knoten 2>\/dev\/null; true"/"/' "$work/akua/tests/maschinen/mod.rs"
+sed -E -i.old 's/Mit SPEICHER=knoten haben sie eine zweite Adresse\. Darüber/Haben sie eine zweite Adresse, dann/; s/dann spricht der Speicher weiter/dann spricht darüber der Speicher weiter/' "$work/akua/tests/story_5.rs"
+rm "$work"/akua/tests/*.old "$work"/akua/tests/maschinen/*.old
+! grep -rnE 'SPEICHER|knoten|versuch-' "$work/akua" || { echo "This belongs to the other repository only."; exit 1; }
 
 # cello: Apache-2.0 asks that changed files say so. Their CI and funding files stay with them.
 rm -rf "$work/cello/.github"
-changed=$(git -C "$from" diff --name-status "$upstream" HEAD:cello -- . ':!.github')
+# Files that are new here do not come from its authors, whatever their first line says.
+changed=$(git -C "$from" diff --name-status "$upstream" "$commit:cello" -- . ':!.github')
 echo "$changed" | awk '$1 == "M" && /\.(rs|js)$/ { print $2 }' | while read -r file; do
   { echo "// Modified from ryuzcorp/cello $upstream. See MODIFICATIONS.md."; cat "$work/cello/$file"; } > "$work/file"
+  cat "$work/file" > "$work/cello/$file"
+done
+echo "$changed" | awk '$1 == "A" && /\.(rs|js)$/ { print $2 }' | while read -r file; do
+  { echo "// Not part of ryuzcorp/cello, added here. See MODIFICATIONS.md."; grep -vE '^// Written by Ryuz Corp' "$work/cello/$file"; } > "$work/file"
   cat "$work/file" > "$work/cello/$file"
 done
 {

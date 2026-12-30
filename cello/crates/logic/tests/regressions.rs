@@ -325,6 +325,7 @@ fn poisoned_cell_restarts_on_its_generation() {
     // Same generation, unknown cell: nothing moves.
     let quiet = shell.send(Event::RestartRuntime {
         cell: "no-such-cell".into(),
+        now: false,
     });
     assert!(
         !quiet.iter().any(|effect| matches!(
@@ -333,7 +334,10 @@ fn poisoned_cell_restarts_on_its_generation() {
         )),
         "an unknown cell never starts: {quiet:?}"
     );
-    let effects = shell.send(Event::RestartRuntime { cell: "a".into() });
+    let effects = shell.send(Event::RestartRuntime {
+        cell: "a".into(),
+        now: false,
+    });
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
@@ -342,7 +346,10 @@ fn poisoned_cell_restarts_on_its_generation() {
         "the marked cell restarts on its generation: {effects:?}"
     );
     // The restart is consumed: a second mark is needed to move it again.
-    let again = shell.send(Event::RestartRuntime { cell: "a".into() });
+    let again = shell.send(Event::RestartRuntime {
+        cell: "a".into(),
+        now: false,
+    });
     assert!(
         again.iter().any(|effect| matches!(
             effect,
@@ -2583,7 +2590,10 @@ fn a_failed_swap_restart_closes_the_database_the_swap_left_open() {
         result: Ok(()),
     });
     shell.send(Event::ActivityFinished { request: 1 });
-    let effects = shell.send(Event::RestartRuntime { cell: "c".into() });
+    let effects = shell.send(Event::RestartRuntime {
+        cell: "c".into(),
+        now: false,
+    });
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
@@ -2610,6 +2620,48 @@ fn a_failed_swap_restart_closes_the_database_the_swap_left_open() {
     assert_eq!(
         shell.state.phase("c"),
         Some(&cello_logic::Phase::Dormant { epoch })
+    );
+}
+
+/// `ctx.abort()` resets the object at once. A restart waits for the running
+/// request, which may never end, and one the application asked for cuts it.
+#[test]
+fn a_reset_does_not_wait_for_a_running_request() {
+    let mut shell = Shell::new(2, |_| false);
+    shell.start();
+    shell.send(Event::GenerationChanged {
+        generation: 1,
+        now_mono_ms: MONO_MS,
+        max_age_ms: 60_000,
+        eager_classes: Vec::new(),
+        unchanged: Default::default(),
+    });
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+    let cut = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(effect, Effect::CancelCellActivity { requests, .. } if requests == &[1])
+        })
+    };
+    let effects = shell.send(Event::RestartRuntime {
+        cell: "c".into(),
+        now: false,
+    });
+    assert!(!cut(&effects), "{effects:?}");
+    let effects = shell.send(Event::RestartRuntime {
+        cell: "c".into(),
+        now: true,
+    });
+    assert!(cut(&effects), "{effects:?}");
+    let effects = shell.send(Event::ActivityFinished { request: 1 });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::StartRuntime { cell, .. } if cell == "c")),
+        "{effects:?}"
     );
 }
 
@@ -2959,6 +3011,67 @@ fn released_dormant_cell_never_resumes_same_epoch() {
         Some(&cello_logic::Phase::Resident { epoch: 2 })
     );
     assert_eq!(shell.owners["c"].epoch, 2);
+}
+
+/// Timers, `waitUntil` and held RPC targets are no request, so the core cannot
+/// see them. Without the report an object lost them after its idle time.
+#[test]
+fn a_busy_object_does_not_fall_asleep() {
+    for (idle_isolate_ms, idle_evict_ms) in [(Some(1_000), None), (None, Some(1_000))] {
+        let mut cfg = config(2);
+        cfg.ownership_on_evict = OwnershipOnEvict::Sticky;
+        cfg.idle_isolate_ms = idle_isolate_ms;
+        cfg.idle_evict_ms = idle_evict_ms;
+        let mut shell = Shell {
+            state: State::new("n0", cfg),
+            owners: BTreeMap::new(),
+            next_etag: 1,
+            local_cells: Vec::new(),
+            hold: |_| false,
+            held: Vec::new(),
+            timers: Vec::new(),
+            timer_at_mono: Vec::new(),
+        };
+        shell.start();
+        shell.serve(1, "works");
+        shell.serve(2, "idle");
+        for later in [1_500, 3_000, 4_500] {
+            shell.send(Event::CellsBusy {
+                cells: vec!["works".into(), "gone".into()],
+                now_mono_ms: MONO_MS + later,
+            });
+            shell.send(Event::LoadSampled {
+                load: zero_load(1),
+                now_mono_ms: MONO_MS + later,
+            });
+            let resident = |cell| {
+                matches!(
+                    shell.state.phase(cell),
+                    Some(cello_logic::Phase::Resident { .. })
+                )
+            };
+            assert!(resident("works") && !resident("idle"), "after {later} ms");
+        }
+        shell.send(Event::LoadSampled {
+            load: zero_load(1),
+            now_mono_ms: MONO_MS + 5_400,
+        });
+        assert!(
+            matches!(
+                shell.state.phase("works"),
+                Some(cello_logic::Phase::Resident { .. })
+            ),
+            "the idle time starts when the work ends"
+        );
+        shell.send(Event::LoadSampled {
+            load: zero_load(1),
+            now_mono_ms: MONO_MS + 5_600,
+        });
+        assert!(!matches!(
+            shell.state.phase("works"),
+            Some(cello_logic::Phase::Resident { .. })
+        ));
+    }
 }
 
 #[test]

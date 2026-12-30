@@ -884,14 +884,24 @@ pub enum Event {
     },
     /// The cell's SQLite destroyed a transaction, so its runtime fails every
     /// later event. Restart the runtime at its next safe point, as a swap does.
+    /// `now` cuts what still runs instead: the application reset the object.
     RestartRuntime {
         cell: CellId,
+        now: bool,
     },
     /// Try an explicit eviction now and report admission before its effects
     /// run, so the executor can bind the caller to the accepted operation.
     EvictRequested {
         request: RequestId,
         cell: CellId,
+        now_mono_ms: u64,
+    },
+    /// These objects still work on something, or somebody holds a part of them,
+    /// although no request is open. Sent before each `LoadSampled`. Their idle
+    /// time starts again, so none falls asleep in the middle of its work, and
+    /// under memory pressure they go after the ones that do nothing.
+    CellsBusy {
+        cells: Vec<CellId>,
         now_mono_ms: u64,
     },
     /// A periodic resource sample from the edge.

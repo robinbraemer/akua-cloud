@@ -85,7 +85,7 @@ fn server_dazu() {
     until("Neue Fassung auch dort", Duration::from_secs(5), SECOND, &format!("{HERE}/ | grep -q '<h1>drei<'"));
 
     // Die IP ist nur ein Hinweis: Sie wechselt im laufenden Betrieb, und alle finden ihn wieder.
-    on(SECOND, "old=$(ip -4 -o addr show eth0 | awk '{print $4}') && gateway=$(ip route | awk '/^default/{print $3}') && ip addr add $(echo $old | cut -d. -f1-3).201/24 dev eth0 && ip addr del $old dev eth0 && ip route replace default via $gateway").unwrap();
+    on(SECOND, "old=$(ip -4 -o addr show eth0 | awk '$4 !~ /^10\\.77/ {print $4}') && gateway=$(ip route | awk '/^default/{print $3}') && ip addr add $(echo $old | cut -d. -f1-3).201/24 dev eth0 && ip addr del $old dev eth0 && ip route replace default via $gateway").unwrap();
     until("Der erste Server kennt die neue IP", Duration::from_secs(15), SERVER, "grep -q [.]201: /var/lib/akua/cloud.json");
     write_app("/root/app", &named("vier"));
     on(LAPTOP, DEPLOY).unwrap();

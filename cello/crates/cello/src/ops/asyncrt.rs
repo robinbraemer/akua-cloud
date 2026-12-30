@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): shared Tokio runtime for node-booting unit tests.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -529,6 +530,11 @@ pub type OpFuture = Pin<Box<dyn Future<Output = Result<OpOut, String>> + Send>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OpLifetime {
     Handler,
+    /// One round of a `setInterval()` that began at this monotonic time. In
+    /// every other respect a `Handler` operation.
+    Interval {
+        since_ms: u64,
+    },
     IoContext,
     Unrefed,
 }
@@ -595,6 +601,14 @@ pub fn enqueue<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> u64 {
     enqueue_with_lifetime(future, OpLifetime::Handler)
+}
+
+/// Register one round of an interval that began at `since_ms`.
+pub(crate) fn enqueue_interval<T: Into<OpOut>>(
+    since_ms: u64,
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue_with_lifetime(future, OpLifetime::Interval { since_ms })
 }
 
 /// Register an operation that keeps its `IoContext` alive after the handler ends.

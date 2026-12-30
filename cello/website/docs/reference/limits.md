@@ -73,6 +73,47 @@ services, APIs, and Wrangler configuration.
   - A burst that outruns the reader is bounded earlier, by the per-frame
     staging limit, which closes the socket with `1011`.
 
+## Unfinished work keeps a Durable Object in memory
+
+- With `CELLO_IDLE_ISOLATE_S` or `CELLO_IDLE_EVICT_S` set, an object leaves
+  memory once it had no event for that long. Work that a finished event left
+  behind counts as use: a `ctx.waitUntil()` promise, a `setTimeout()` or
+  `setInterval()`, a running `fetch()`, a service binding or RPC call, an
+  outgoing TCP connection, and `ctx.blockConcurrencyWhile()`. The idle time
+  starts when that work ends.
+- One operation counts for at most `CELLO_OBJECT_WORK_LIMIT_S` (15 minutes by
+  default) from its own start, and a later operation counts from its own. This
+  is the rule Cloudflare applies from compatibility date 2026-10-01 on. Cello
+  applies it for every date.
+- One `setInterval()` is one operation. Its rounds do not extend the time, so
+  an interval alone keeps its object for 15 minutes. Use an alarm for work
+  that has to recur.
+- An RPC target that somebody still holds keeps its object for the same time,
+  counted from its last use. A caller that gave up on its call never gives the
+  target back, so without a limit it would keep the object until the node
+  stops.
+- An open WebSocket that does not hibernate keeps its object for as long as it
+  is open.
+- A `waitUntil()` promise older than the limit that waits for nothing but
+  another request is no longer followed, and the log of the app says so, at
+  most once a minute for each object. If another request settles it later, its
+  reactions still run. While its event has a timer, a timeout signal, a call or
+  a TCP connection open, the promise is followed for longer.
+- One object may have `CELLO_MAX_UNFINISHED_REQUESTS` (5,000 by default)
+  answered events with work still open. Past it, the object answers `fetch()`
+  with `503`, and an RPC call rejects with an error that becomes a `503` if the
+  Worker does not catch it. Other objects are not affected. The log of the app
+  says so once a minute. WebSocket messages and alarms count but are not
+  refused. An app that starts a `setInterval()` with every request and never
+  clears it reaches this limit.
+- Past the limit nothing is cancelled. The object may leave memory from then
+  on, and its work ends when it does. Memory pressure, a move to another node
+  and the end of the process can end work before the limit.
+- Work that ends because its object left memory writes one warning to the log
+  of the app, with the class, the name and what was unfinished.
+- `CELLO_BACKGROUND_BUDGET_S` is the limit of a Worker. It does not end the
+  work of an object.
+
 ## Stream a response for as long as the client listens
 
 - A streaming response body is response work, not background work.
@@ -81,7 +122,7 @@ services, APIs, and Wrangler configuration.
   the client stays connected and the body keeps producing. While a body
   streams, the budget ends the `waitUntil` claim; timers that work already
   started stop one budget window after the body ends. A `fetch()` body read
-  only by `waitUntil` work is background work: it ends at the budget even
+  only by `waitUntil` work of a Worker is background work: it ends at the budget even
   though every received byte refreshes the idle deadline, and the read
   rejects with an `Error` while the upstream request is cancelled. Cloudflare
   cancels the unfinished `waitUntil` promises about 30 seconds after the

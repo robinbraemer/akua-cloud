@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): cross-isolate RPC stubs and streams; operator token for the internal listener; per-node Workers Cache API; tenant egress policy; the full build version for --version; staged invoke modules; the hardening module; nodejs process.env population flag (upstream #296); shared TLS roots module (upstream #230).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -92,7 +93,7 @@ pub use runtime::{
     cell_dispatch, cell_runtime, engine_api, generation, host_channels, host_services,
     isolate_pipe, pool, queue_policy, stub_table, worker_cache,
 };
-pub(crate) use runtime::{cell_host, facet_streams, queue_batching, wasm_builtins};
+pub(crate) use runtime::{cell_host, facet_streams, open_work, queue_batching, wasm_builtins};
 pub use store::{bucket, kv_blob, storage};
 pub(crate) use store::{local_store, r2_store};
 pub use wake::entry as wake_entry;

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): an eviction skips the visibility LISTs its own uploads already prove and the time-based checkpoint before the handoff; an eviction deletes the per-cell L0/L1 objects its handoff snapshot supersedes; bucket-posture group commit: paged gate judges PAGED_FORMAT (0059); bucket-posture group commit: bucket bundle gate, sync pacing and event-driven bundle flush (0060); the eviction guard proves a journaled epoch with a HEAD on the newest journaled key, falling back to the listing on a miss, an error, or an empty journal (0061); bucket-posture group commit: bundled-cell eviction guard, graceful-close per-cell drain, bundle GC without ensemble, linger holds only while the dirty set is shared (0064).; bucket-posture group commit: bucket switch on by default (0070); bucket-posture group commit: a sync worker yields once the bundle loop owns tiering, and a lone-cell round uploads per-cell instead of bundling (0071); bucket-posture group commit: bundle switch defaults off (0075); MergeTree-style lazy handoff: an eviction skips the snapshot for a short chain born in this epoch (0078); local L0/epoch LTX retention on compaction, activation, and startup (upstream #311); unclean-restart prune of live-named epochs (upstream #290); #298 non-collapse pinning test: eight dirty cells upload together and 64 writes over 8 cells finish within 3x the single-cell wall.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -1504,6 +1505,10 @@ pub async fn scan_epochs(
         let (mut newest_ms, mut bytes) = (0_u64, 0_u64);
         while let Some(object) = objects.next().await {
             let object = object?;
+            // `file://` matches raw bytes: listing e1 there also yields e10.
+            if object.location.prefix_match(&path).is_none() {
+                continue;
+            }
             newest_ms = newest_ms.max(object.last_modified.timestamp_millis().max(0) as u64);
             bytes = bytes.saturating_add(object.size);
         }
@@ -4871,9 +4876,12 @@ impl LtxRepl {
             }
         };
         let db = self.db_path(cell, epoch);
-        // The resumable image needs a WAL that holds nothing: the clean close
-        // checkpoints and removes it, and a leftover frame would be dropped
-        // below, taking a local row the position metadata says exists.
+        // A preserved image needs a WAL that holds nothing: the clean close
+        // checkpoints and removes it, and a leftover frame (another connection
+        // held the database, or the checkpoint found no room) is dropped below.
+        // The image then lacks acknowledged rows, and the next activation would
+        // publish it as the newest state. The bucket has every row, so the
+        // cell comes back from there.
         let wal_empty = {
             let mut wal = db.clone().into_os_string();
             wal.push("-wal");
@@ -4884,13 +4892,13 @@ impl LtxRepl {
         };
         let mut keep_meta = false;
         let mut renamed = false;
-        if preserve_local {
+        if preserve_local && wal_empty {
             let preserved = db.with_extension("evicted");
             if let Err(error) = self.ltx_host.rename(&db, &preserved) {
                 warn!(cell, epoch, %error, "preserve local snapshot failed");
             } else {
                 renamed = true;
-                keep_meta = wal_empty && dormant_meta.is_some();
+                keep_meta = dormant_meta.is_some();
                 if let Err(error) = self
                     .preserved
                     .lock()
@@ -5302,23 +5310,25 @@ impl LtxRepl {
         keep: &std::collections::BTreeSet<(String, u64)>,
     ) -> anyhow::Result<usize> {
         self.close_activations_for_reload().await;
-        self.prune_stale_live(keep)
+        self.prune_local(keep)
     }
 
-    /// Delete stale live-named epochs after the runtime has identified and
-    /// closed its exact resident set. Remote replicas remain authoritative.
+    /// Delete every local database outside `keep`, the exact resident set that
+    /// a clean reload closed. Databases of facets stay on the disk, because
+    /// `local_cells` lists root cells only; no activation reuses them. Remote replicas remain authoritative. Preserved
+    /// `.evicted` images go too: nothing in the next process proves them.
     ///
     /// Boot-time only (`prune_unclean_restart`) and for the reload's
     /// `prune_for_reload`: a clean reload must go through `prune_for_reload`,
     /// which closes the activation gate first.
-    pub(crate) fn prune_stale_live(
+    pub(crate) fn prune_local(
         &self,
         keep: &std::collections::BTreeSet<(String, u64)>,
     ) -> anyhow::Result<usize> {
         let stale: Vec<_> = self
             .local_cells()
             .into_iter()
-            .filter(|cell| cell.live && !keep.contains(&(cell.id.clone(), cell.epoch)))
+            .filter(|cell| !keep.contains(&(cell.id.clone(), cell.epoch)))
             .collect();
         for cell in &stale {
             let db = self.db_path(&cell.id, cell.epoch);
@@ -5343,20 +5353,25 @@ impl LtxRepl {
         Ok(stale.len())
     }
 
-    /// Delete every live-named epoch that an unclean predecessor (a crash, or
-    /// a stop without a clean-reload marker) left. Only a clean reload resumes
-    /// a live-named epoch, and a restart claims each cell at a new epoch from
-    /// the bucket, so no activation opens these files again. The caller runs
-    /// this after predecessor recovery and before the core starts.
+    /// Delete every local database that an unclean predecessor (a crash, a
+    /// power loss, or a stop without a clean-reload marker) left. Only the
+    /// marker proves a local file across processes, because it holds for one
+    /// boot of the machine. Waking a cell renames its `.evicted` image without
+    /// an fsync, so after a power loss the old image can be back while the rows
+    /// written since are gone; the next activation would take it for the
+    /// newest state. A restart claims each cell at a new epoch from the bucket.
+    /// The caller runs this after predecessor recovery and before the core
+    /// starts, and must not start the core when it fails.
     pub fn prune_unclean_restart(&self) -> anyhow::Result<usize> {
-        let (live, keep): (Vec<_>, Vec<_>) =
-            self.local_cells().into_iter().partition(|cell| cell.live);
-        let keep = keep.into_iter().map(|cell| (cell.id, cell.epoch)).collect();
         *self
             .pruned_at_boot
             .lock()
-            .expect("boot prune list poisoned") = live;
-        self.prune_stale_live(&keep)
+            .expect("boot prune list poisoned") = self
+            .local_cells()
+            .into_iter()
+            .filter(|cell| cell.live)
+            .collect();
+        self.prune_local(&Default::default())
     }
 
     /// The live-named epochs `prune_unclean_restart` deleted, at most once.

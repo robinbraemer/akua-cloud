@@ -895,7 +895,7 @@ class DurableObjectState {
     if (__currentActorScope() === this._scope)
       __storage_drop_pending_puts_own();
     else
-      __storage_drop_pending_puts_reset(this._scope);
+      __actor_reset(this._scope, error);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celloState === this)
       delete __cell.instances[this._scope];
@@ -921,22 +921,23 @@ class DurableObjectState {
     // registers now runs on a host task of its own; the next run of that
     // facet waits for it before opening the database.
     this.facets._abortAll(reason instanceof Error ? reason : new Error(String(reason)));
-    // Drop this scope's queued puts, not the executing cell's: under a
-    // stub-mediated caller the executing cell is the caller, whose puts
-    // must survive. The host verifies this scope is a resetting cell of
-    // this isolate before dropping.
-    if (__currentActorScope() === this._scope)
-      __storage_drop_pending_puts_own();
-    else
-      __storage_drop_pending_puts_reset(this._scope);
-    const instance = __cell.instances[this._scope];
-    if (instance && instance.__celloState === this)
-      delete __cell.instances[this._scope];
     // workerd stringifies the whole reason (`Error: msg` for an Error) and
     // answers a fixed sentence when none is given (#284 review).
     const message = reason == null
       ? "Application called abort() to reset Durable Object."
       : String(reason);
+    const error = reason instanceof Error ? reason : new Error(message);
+    // Drop this scope's queued puts, not the executing cell's: under a
+    // stub-mediated caller the executing cell is the caller, whose puts
+    // must survive. The host verifies this scope is a resetting cell of
+    // this isolate before it resets it.
+    if (__currentActorScope() === this._scope)
+      __storage_drop_pending_puts_own();
+    else
+      __actor_reset(this._scope, error);
+    const instance = __cell.instances[this._scope];
+    if (instance && instance.__celloState === this)
+      delete __cell.instances[this._scope];
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
@@ -944,8 +945,7 @@ class DurableObjectState {
       __actor_abort(this._scope, message);
       return;
     }
-    __actorBreak(this._scope,
-      reason instanceof Error ? reason : new Error(message));
+    __actorBreak(this._scope, error);
   }
   #ready() { return this._gate; }
   getWebSockets(tag) {

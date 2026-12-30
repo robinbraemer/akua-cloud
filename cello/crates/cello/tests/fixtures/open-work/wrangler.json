@@ -1,0 +1,9 @@
+{
+  "name": "open-work",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["enable_ctx_exports"],
+  "no_bundle": true,
+  "durable_objects": { "bindings": [{ "name": "OBJECTS", "class_name": "Works" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Works"] }]
+}

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): cross-isolate RPC
@@ -27,7 +28,9 @@
 //! retirement releases whatever the freed heap still held, which is the
 //! only backstop, and it fires solely for holders that are provably gone.
 //! There is deliberately no wall-clock expiry: a stub whose holding
-//! invocation is alive stays usable however long it stays quiet.
+//! invocation is alive stays usable however long it stays quiet. It only
+//! stops keeping its idle owner in memory, `open_work::limit_ms` after its
+//! last use, because a holder can forget it without anybody noticing.
 
 use cello_logic::isolate::HeapId;
 use rand::Rng as _;
@@ -274,7 +277,14 @@ pub(crate) struct HostStubTable {
     /// Live entries per owning scope, for the per-scope mint cap and the
     /// per-scope counts in `/state`. Maintained incrementally so mint
     /// stays O(1); every removal goes through [`Self::remove`].
-    scopes: HashMap<String, usize>,
+    scopes: HashMap<String, ScopeStubs>,
+}
+
+#[derive(Debug)]
+struct ScopeStubs {
+    count: usize,
+    /// When one of them was last used, on the monotonic clock.
+    used_ms: u64,
 }
 
 impl HostStubTable {
@@ -292,14 +302,25 @@ impl HostStubTable {
     }
 
     pub(crate) fn count_by_scope(&self) -> HashMap<String, usize> {
-        self.scopes.clone()
+        let counts = self.scopes.iter();
+        counts
+            .map(|(scope, stubs)| (scope.clone(), stubs.count))
+            .collect()
+    }
+
+    /// `id` was minted, received or called. The table has no clock.
+    fn used(&mut self, id: &str, now_ms: u64) {
+        let scope = self.stubs.get(id).map(|stub| &stub.scope);
+        if let Some(stubs) = scope.and_then(|scope| self.scopes.get_mut(scope)) {
+            stubs.used_ms = now_ms;
+        }
     }
 
     fn remove(&mut self, id: &str) -> Option<HostStub> {
         let stub = self.stubs.remove(id)?;
-        if let Some(count) = self.scopes.get_mut(&stub.scope) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(stubs) = self.scopes.get_mut(&stub.scope) {
+            stubs.count = stubs.count.saturating_sub(1);
+            if stubs.count == 0 {
                 self.scopes.remove(&stub.scope);
             }
         }
@@ -323,13 +344,16 @@ impl HostStubTable {
         if self.stubs.len() >= process_cap() {
             return Err(MintRejection::ProcessCap);
         }
-        if self.scopes.get(&scope).copied().unwrap_or(0) >= scope_cap() {
+        if self.scopes.get(&scope).map_or(0, |stubs| stubs.count) >= scope_cap() {
             return Err(MintRejection::ScopeCap);
         }
         self.scopes
             .entry(scope.clone())
-            .and_modify(|count| *count += 1)
-            .or_insert(1);
+            .and_modify(|stubs| stubs.count += 1)
+            .or_insert(ScopeStubs {
+                count: 1,
+                used_ms: 0,
+            });
         self.stubs.insert(
             id,
             HostStub {
@@ -574,7 +598,10 @@ pub fn mint_host_stub(
     for _ in 0..MINT_ATTEMPTS {
         let id = new_host_stub_id();
         match table.mint(id.clone(), scope.clone(), epoch, generation, kind) {
-            Ok(()) => return Ok(id),
+            Ok(()) => {
+                table.used(&id, crate::asyncrt::mono_ms());
+                return Ok(id);
+            }
             Err(MintRejection::Occupied) => continue,
             Err(other) => return Err(other),
         }
@@ -592,10 +619,10 @@ pub fn validate_host_stub(
     resident: Option<ResidentCell>,
     caller: HeapId,
 ) -> Result<ValidatedStub, StubRejection> {
-    host_stubs()
-        .lock()
-        .expect("stub table poisoned")
-        .validate(id, scope, resident, caller)
+    let mut table = host_stubs().lock().expect("stub table poisoned");
+    let validated = table.validate(id, scope, resident, caller)?;
+    table.used(id, crate::asyncrt::mono_ms());
+    Ok(validated)
 }
 
 /// Re-check a validated operation after routing pins the cell. Takes no
@@ -615,16 +642,17 @@ pub fn revalidate_host_stub(
 /// Drop one operation pin, completing a raced release when the last pin
 /// goes on a holderless entry.
 pub fn unpin_host_stub(id: &str) {
-    host_stubs().lock().expect("stub table poisoned").unpin(id);
+    let mut table = host_stubs().lock().expect("stub table poisoned");
+    table.used(id, crate::asyncrt::mono_ms());
+    table.unpin(id);
 }
 
 /// Register one live handle of `holder` for `id`: a revive, or a `dup()`.
 /// Best-effort: false when the entry is already gone.
 pub fn acquire_host_stub(id: &str, holder: HeapId) -> bool {
-    host_stubs()
-        .lock()
-        .expect("stub table poisoned")
-        .acquire(id, holder)
+    let mut table = host_stubs().lock().expect("stub table poisoned");
+    table.used(id, crate::asyncrt::mono_ms());
+    table.acquire(id, holder)
 }
 
 /// Move one hold off the sending isolate for a forwarded handle.
@@ -700,6 +728,17 @@ pub fn release_stub_holder(holder: HeapId) -> Vec<OrphanedStub> {
 /// How many entries the table holds, for `/state` and leak tests.
 pub fn host_stub_count() -> usize {
     host_stubs().lock().expect("stub table poisoned").len()
+}
+
+/// The scopes whose objects somebody else holds and used after `since_ms`.
+/// Facets export under their root, so these are the objects themselves.
+pub(crate) fn scopes_with_used_stubs(since_ms: u64) -> std::collections::BTreeSet<String> {
+    let table = host_stubs().lock().expect("stub table poisoned");
+    let used = table
+        .scopes
+        .iter()
+        .filter(|(_, stubs)| stubs.used_ms > since_ms);
+    used.map(|(scope, _)| scope.clone()).collect()
 }
 
 /// Live entries per owning scope, for `/state`: a count that grows

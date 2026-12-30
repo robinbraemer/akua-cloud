@@ -44,6 +44,12 @@ pub fn cello_file() -> PathBuf {
 pub const SETTINGS: [&str; 8] =
     ["CELLO_BUCKET", "S3_ENDPOINT", "AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "CELLO_OPERATOR_TOKEN", "CELLO_WATCH", "CELLO_EGRESS"];
 
+/// Rules of the house for cello, no question for anybody. They come with every start and not from the file, so a cloud of old gets them too.
+/// What a newer state replaced goes after 30 days. The JavaScript of an object nobody asks for leaves the memory after 2 minutes,
+/// unless it still works on something. Cloudflare: 70 to 140 seconds, and up to 15 minutes for each piece of open work.
+/// Not CELLO_IDLE_EVICT_S: it frees a little more, but an object uploads its whole database each time it falls asleep.
+pub const RULES: [(&str, &str); 2] = [("CELLO_LTX_RETENTION_SECS", "2592000"), ("CELLO_IDLE_ISOLATE_S", "120")];
+
 /// What the first `akua up` needs to know about the bucket.
 pub const BUCKET_HINT: &str = "AKUA_BUCKET=s3://… S3_ENDPOINT=https://… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…";
 
@@ -272,6 +278,7 @@ pub fn settings(token: Option<&str>) -> Result<String> {
 
 /// `after` also means: stopped before. cello says goodbye to its neighbours through akua.
 fn unit(description: &str, command: &str, restart_after: u8, after: &str) -> String {
+    let rules = RULES.map(|(name, value)| format!("{name}={value}")).join(" ");
     format!(
         "[Unit]
 Description={description}
@@ -281,6 +288,7 @@ StartLimitIntervalSec=0
 
 [Service]
 User=akua
+Environment={rules}
 EnvironmentFile={ENV_FILE}
 ExecStart={command}
 LimitNOFILE=1048576
@@ -303,4 +311,15 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program).args(args).output().with_context(|| format!("{program} fehlt"))?;
     ensure!(output.status.success(), "{program} {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_server_gets_the_rules_with_the_unit() {
+        let unit = unit("cello", "cello", 6, "");
+        assert!(unit.contains("\nEnvironment=CELLO_LTX_RETENTION_SECS=2592000 CELLO_IDLE_ISOLATE_S=120\n"), "{unit}");
+    }
 }

@@ -42,7 +42,7 @@ fn app_online() {
 
     // Ein fremder Laptop kommt nicht hinein, und zwar weil der Server ihn abweist.
     assert!(on(LAPTOP, &format!("cd /root/app && AKUA_HOME=/tmp/fremd /root/akua deploy --server {address}")).is_err());
-    on(LAPTOP, "cp /root/.config/akua/servers /tmp/fremd/; AKUA_HOME=/tmp/fremd timeout 4 /root/akua open --port 4499 --no-browser & sleep 1; ! curl -sS -m 2 http://localhost:4499/").unwrap();
+    on(LAPTOP, "cp /root/.config/akua-cloud/servers /tmp/fremd/; AKUA_HOME=/tmp/fremd timeout 4 /root/akua open --port 4499 --no-browser & sleep 1; ! curl -sS -m 2 http://localhost:4499/").unwrap();
     until("Fremder Laptop steht im Protokoll", Duration::from_secs(5), SERVER, "[ $(journalctl -u akua --since -20s | grep -c 'abgelehnt.*kennt dich nicht') -ge 2 ]");
 
     on(LAPTOP, "systemd-run --quiet --unit=offen -E HOME=/root /root/akua open --no-browser").unwrap();

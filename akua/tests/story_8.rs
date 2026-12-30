@@ -95,6 +95,11 @@ fn cloud_on_the_laptop() {
     laptop.akua(&["up"]).unwrap();
     assert_eq!((laptop.number(), laptop.cello().unwrap()), (akua.clone(), cello.clone()));
 
+    // Überholtes geht nach 30 Tagen, und das JavaScript von Objekten, die niemand braucht, nach 2 Minuten aus dem Arbeitsspeicher.
+    let rules = Command::new("ps").args(["-Eww", "-o", "command=", "-p", cello.trim()]).output().unwrap();
+    let rules = String::from_utf8_lossy(&rules.stdout).into_owned();
+    assert!(rules.contains("CELLO_LTX_RETENTION_SECS=2592000") && rules.contains("CELLO_IDLE_ISOLATE_S=120"));
+
     // Von außen klopft niemand an: Alles lauscht nur auf diesem Rechner.
     for number in [&akua, &cello] {
         let open = Command::new("lsof").args(["-nP", "-a", "-i", "-p", number.trim()]).output().unwrap();

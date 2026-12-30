@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): D1 export operator-ingress marker; ported from meln1k/cello: report wake coverage after maintenance (e6cb9a3); shared-cell compat union; WebSocket join tokens; post-response background budget (upstream #275); nodejs process.env population flag (upstream #296).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -1404,9 +1405,10 @@ pub fn handler_budget() -> std::time::Duration {
 /// `waitUntil` limit. A handler that settles but leaves timers or
 /// `waitUntil` pending keeps its affiliation — and its isolate — until they
 /// finish; past this budget the driver ends the background work so a
-/// retiring generation can drain. Applies to cell and stateless drives
-/// alike. The clock starts when the response is fully released (past the
-/// output gate), not when the handler settles.
+/// retiring generation can drain. A Worker's limit only: `open_work` decides
+/// how long work keeps a Durable Object in memory. The clock starts when the
+/// response is fully released (past the output gate), not when the handler
+/// settles.
 pub fn background_budget() -> std::time::Duration {
     #[cfg(test)]
     if let Some(budget) = background_budget_for_test() {

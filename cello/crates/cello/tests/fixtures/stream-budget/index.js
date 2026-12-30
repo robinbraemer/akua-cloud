@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 import { DurableObject, waitUntil } from 'cloudflare:workers';
 
 // Every tick is one write the response pump must deliver. A 2 s background
@@ -86,18 +87,6 @@ export class Streamer extends DurableObject {
     if (url.pathname.endsWith('/state')) {
       return Response.json({ ticks: this.ticks, aborted: this.aborted });
     }
-    if (url.pathname.endsWith('/wait-forever')) {
-      // Leftover background work: the budget still ends it.
-      waitUntil(new Promise(() => {}));
-      return new Response('ok');
-    }
-    if (url.pathname.endsWith('/stream-with-wait-forever')) {
-      // The same entry streams a body and parks a waitUntil that never
-      // settles: the budget must end the background claim without touching
-      // the body.
-      waitUntil(new Promise(() => {}));
-      return openStream(request);
-    }
     request.signal.addEventListener('abort', () => {
       this.aborted = true;
     });
@@ -132,6 +121,13 @@ export default {
       // whether or not another response is streaming.
       waitUntil(new Promise(() => {}));
       return new Response('ok');
+    }
+    if (url.pathname === '/stream-with-wait-forever') {
+      // The same entry streams a body and parks a waitUntil that never
+      // settles: the budget must end the background claim without touching
+      // the body.
+      waitUntil(new Promise(() => {}));
+      return openStream(request);
     }
     if (url.pathname === '/drip-waituntil') {
       // A fetch body read only by `waitUntil` work: the background budget

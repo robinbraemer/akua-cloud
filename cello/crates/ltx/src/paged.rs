@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 //! paged.rs — read-on-demand paging from replica objects.
 //!
 //! The read path of paged restore, ported from Litestream's
@@ -74,7 +75,9 @@ pub async fn fetch_page_index<C: ReplicaClient>(
             tail_len,
         )
         .await?;
-    if (tail.len() as u64) < footer {
+    // Every offset below is computed from the listed size, so a shorter object
+    // would slice past the end of the buffer (litestream #1431).
+    if tail.len() as u64 != tail_len {
         return Err(Error::LTXCorrupted);
     }
 

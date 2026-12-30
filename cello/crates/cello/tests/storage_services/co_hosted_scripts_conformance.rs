@@ -1,3 +1,4 @@
+// Not part of ryuzcorp/cello, added here. See MODIFICATIONS.md.
 // A black-box runner, not node code: it boots the binary, deploys fixtures and
 // polls over HTTP with wall-clock deadlines, so the execution boundary's
 // injected clock/filesystem/async rules do not apply to it.

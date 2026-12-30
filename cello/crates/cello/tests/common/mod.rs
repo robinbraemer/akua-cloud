@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): shared ephemeral-port boot helpers (0077).
@@ -247,6 +248,7 @@ pub struct DevServer {
     child: std::process::Child,
     port: u16,
     internal_port: u16,
+    lines: Arc<Mutex<Vec<String>>>,
 }
 
 #[allow(dead_code)] // Each test binary uses only the helpers it needs.
@@ -291,6 +293,7 @@ impl DevServer {
             child,
             port: 0,
             internal_port: 0,
+            lines: Arc::clone(&lines),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
@@ -341,6 +344,11 @@ impl DevServer {
     /// client other than [`Self::request`].
     pub fn internal_port(&self) -> u16 {
         self.internal_port
+    }
+
+    /// Everything the node logged so far, the apps' `console` lines included.
+    pub fn logs(&self) -> String {
+        self.lines.lock().expect("announce lock").join("\n")
     }
 
     /// GET with raw header lines, including `Connection: close`. `None`

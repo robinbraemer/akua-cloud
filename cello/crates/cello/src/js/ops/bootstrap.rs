@@ -1354,11 +1354,22 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
             .ok_or_else(|| anyhow!("cell release threw"))?;
         Ok(())
     };
+    // Before the script cancels the timers, so that the count is right.
+    let end_open_work = |scope: &str| {
+        crate::open_work::end(
+            scope,
+            storage::get_actor_name(scope).ok().flatten().as_deref(),
+        );
+    };
+    if !owned {
+        end_open_work(cell);
+    }
     call_cell_release(tc, cell).map_err(|_| anyhow!("adopt failed"))?;
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
+            end_open_work(&facet);
             call_cell_release(tc, &facet).map_err(|_| anyhow!("release failed"))?;
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");

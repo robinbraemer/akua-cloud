@@ -51,11 +51,12 @@ pub struct OpenArgs {
     no_browser: bool,
 }
 
+/// Not `~/.config/akua`: that belongs to another program of the same name, with its own settings and secrets.
 pub fn home() -> Result<PathBuf> {
     if let Ok(path) = env::var("AKUA_HOME") {
         return Ok(path.into());
     }
-    Ok(PathBuf::from(env::var("HOME").context("HOME fehlt")?).join(".config/akua"))
+    Ok(PathBuf::from(env::var("HOME").context("HOME fehlt")?).join(".config/akua-cloud"))
 }
 
 pub fn key() -> Result<SecretKey> {

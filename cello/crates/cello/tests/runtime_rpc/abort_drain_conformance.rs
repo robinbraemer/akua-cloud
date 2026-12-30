@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): abort/drain conformance; ephemeral-port boot (0077). Apache-2.0.
@@ -199,14 +200,10 @@ fn abort_during_stub_call_keeps_caller_puts() {
     let outcome = get_json(&node, "/reset-caller-put");
     assert_eq!(outcome["ok"], true, "{outcome}");
     let result = &outcome["result"];
-    // The reset cell stays broken afterwards, proving the abort ran: a
-    // vacuous pass (no abort) would answer 'pong' here.
-    assert!(
-        result["resetState"]
-            .as_str()
-            .is_some_and(|state| state.contains("reset-by-test")),
-        "{result}"
-    );
+    // A fresh object answers at once, and what the old one had in memory is
+    // gone. That proves the abort ran: without one it would still be there.
+    assert_eq!(result["resetState"], "pong", "{result}");
+    assert_eq!(result["remembers"], false, "{result}");
     assert_eq!(result["kept"], "cv", "{result}");
 }
 

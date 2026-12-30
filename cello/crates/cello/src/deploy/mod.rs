@@ -3191,7 +3191,7 @@ async fn publish_activation_queues(
 /// callers decide whether an unreadable manifest warns (convergence,
 /// which heals what it can) or refuses (the pre-commit re-check, which
 /// guards the commit).
-async fn read_identified_manifest(
+pub(crate) async fn read_identified_manifest(
     bucket: &Bucket,
     script: &str,
     version: &str,

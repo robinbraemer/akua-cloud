@@ -79,6 +79,7 @@ pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
 pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
+pub use crate::host_channels::set_cell_reset;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
 pub use crate::host_channels::set_kv_blob_store;
@@ -4375,7 +4376,9 @@ pub struct InFlight {
     completed_cell_event: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
-    ops: std::collections::HashSet<u64>,
+    /// Each with the monotonic time it started, which bounds how long it keeps
+    /// its object in memory. Zero outside a cell, where nobody asks.
+    ops: HashMap<u64, u64>,
     /// The subset of `ops` whose resource owns this event's `IoContext`.
     /// These operations continue after the handler and `waitUntil` settle.
     io_context_ops: std::collections::HashSet<u64>,
@@ -4388,6 +4391,9 @@ pub struct InFlight {
     /// wake for, so the drive parks instead of hot-looping a settled stream
     /// or retiring a detached timer the budget must not reach.
     adopted_ops: std::collections::HashSet<u64>,
+    /// Set once the handler has settled, so that what it leaves behind keeps
+    /// the object in memory. Never set outside a cell.
+    open_work: Option<crate::open_work::OpenWork>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: tokio::time::Instant,
@@ -4694,7 +4700,7 @@ impl InFlight {
 
     /// Whether an operation can keep this event alive.
     pub(crate) fn has_refed_ops(&self) -> bool {
-        self.ops != self.unrefed_ops
+        self.ops.len() != self.unrefed_ops.len()
     }
 
     /// Borrow the reply gate and operation mailbox together. The wake loop
@@ -4816,6 +4822,9 @@ impl InFlight {
     /// on time even while no operation completes to wake it: without the
     /// race an entry parked on a hung adopted op re-checks expiry only on
     /// the next wake, which may be minutes after the budget ran out.
+    ///
+    /// None in a cell: the budget is Cloudflare's limit for a Worker. Work of
+    /// a Durable Object goes on, see `open_work`.
     pub fn background_deadline(&self, budget: Duration) -> Option<tokio::time::Instant> {
         self.background_since.map(|since| since + budget)
     }
@@ -4826,6 +4835,11 @@ impl InFlight {
     /// checks this only once the handler has settled, so the stamp is the
     /// background phase's start, not the event's.
     pub fn background_expired(&mut self, budget: Duration) -> bool {
+        // A Worker's limit. A Durable Object works on for as long as it stays
+        // in memory, and `open_work` decides how long that is.
+        if self.scope.is_some() {
+            return false;
+        }
         let since = *self
             .background_since
             .get_or_insert_with(crate::asyncrt::mono_now);
@@ -5062,7 +5076,7 @@ impl InFlight {
             return;
         }
         let mut promises = self.runtime_state.promises.lock().unwrap();
-        for id in self.ops.drain() {
+        for (id, _) in self.ops.drain() {
             promises.remove(&id);
         }
         for (id, _, _) in handed {
@@ -5175,16 +5189,110 @@ impl InFlight {
     fn record_handed_ops(&mut self, handed: Vec<HandedOp>) -> Vec<Op> {
         let mut ops = Vec::with_capacity(handed.len());
         for (id, future, lifetime) in handed {
-            self.ops.insert(id);
-            if lifetime == asyncrt::OpLifetime::IoContext {
-                self.io_context_ops.insert(id);
-            }
-            if lifetime == asyncrt::OpLifetime::Unrefed {
-                self.unrefed_ops.insert(id);
-            }
+            self.record_op(id, lifetime);
             ops.push((id, future));
         }
         ops
+    }
+
+    fn record_op(&mut self, id: u64, lifetime: asyncrt::OpLifetime) {
+        let started_ms = match lifetime {
+            asyncrt::OpLifetime::Interval { since_ms } => since_ms,
+            _ if self.scope.is_some() => crate::asyncrt::mono_ms(),
+            _ => 0,
+        };
+        self.ops.insert(id, started_ms);
+        match lifetime {
+            asyncrt::OpLifetime::IoContext => self.io_context_ops.insert(id),
+            asyncrt::OpLifetime::Unrefed => self.unrefed_ops.insert(id),
+            _ => false,
+        };
+    }
+
+    /// Once the handler has settled, its request no longer keeps the object in
+    /// memory. From then on what it left open does. Answers a receiver once,
+    /// which resolves with `Ok` when the object leaves memory after all.
+    pub(crate) fn begin_open_work(
+        &mut self,
+        object: impl FnOnce() -> String,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        if self.reply.is_some() || self.open_work.is_some() {
+            return None;
+        }
+        let scope = self.scope.as_deref()?;
+        let (work, ended) = crate::open_work::OpenWork::begin(scope, object());
+        self.open_work = Some(work);
+        Some(ended)
+    }
+
+    /// Say what is still open. Called wherever that may have changed: before
+    /// each wait, and when another event's turn handed this one an operation.
+    /// A listener that cannot keep the event cannot keep the object either.
+    pub(crate) fn report_open_work(&self) {
+        let Some(work) = &self.open_work else {
+            return;
+        };
+        let operations = || {
+            self.ops
+                .iter()
+                .filter(|(id, _)| !self.unrefed_ops.contains(id))
+        };
+        let wait_until = self.background.is_some();
+        let newest = operations()
+            .map(|(_, started_ms)| *started_ms)
+            .chain(wait_until.then(|| self.context.wait_until_since_ms.load(Ordering::Acquire)))
+            .max();
+        work.update(crate::open_work::Pending {
+            operations: operations().count(),
+            wait_until,
+            until_ms: newest.map_or(0, |started_ms| {
+                started_ms.saturating_add(crate::open_work::limit_ms())
+            }),
+        });
+    }
+
+    /// Stop following a `waitUntil()` promise past the limit that waits for
+    /// nothing Cello could deliver. It no longer keeps the object, and an app
+    /// that leaves one behind with every request would fill the memory.
+    /// If another event settles the promise after all, its reactions run in
+    /// that event's turn. Retiring this event ends everything it still has:
+    /// an operation that keeps nothing in memory by itself, such as
+    /// `AbortSignal.timeout()`, and its TCP connections. So it must have none.
+    ///
+    /// Runs in a turn, because the name of the object is in its storage.
+    fn forget_stuck_wait_until(&mut self) {
+        let stuck = self.open_work.is_some()
+            && self.background.is_some()
+            && self.ops.is_empty()
+            && !self.has_response_stream()
+            && !self.context.has_open_tcp()
+            && crate::asyncrt::mono_ms()
+                .saturating_sub(self.context.wait_until_since_ms.load(Ordering::Acquire))
+                >= crate::open_work::limit_ms();
+        if stuck {
+            self.background = None;
+            self.context.seal_wait_until();
+            if let Some(scope) = &self.scope {
+                crate::open_work::forgotten(scope, || {
+                    storage::get_actor_name(scope).ok().flatten()
+                });
+            }
+        }
+    }
+
+    /// How long an answered event may go without a look at what else could end
+    /// it. A hand-off and the end of the object wake it anyway, so what an
+    /// object leaves open for minutes is looked at less and less often.
+    pub(crate) fn look_in_after(&self, tick: Duration) -> Duration {
+        self.open_work.as_ref().map_or(tick, |work| {
+            (work.age() / 10).clamp(tick, Duration::from_secs(10))
+        })
+    }
+
+    /// The object left memory: nothing this event left open can continue.
+    pub(crate) fn end_with_object(&mut self) {
+        self.expire_background();
+        self.context.close_sockets();
     }
 
     fn retire_background_for_shutdown(&mut self) {
@@ -5986,14 +6094,8 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
                             // retired between the sample and the push, so this
                             // live same-cell event drives the op — and the
                             // backstop with it (see `adopted_ops`).
-                            entry.ops.insert(id);
+                            entry.record_op(id, lifetime);
                             entry.adopted_ops.insert(id);
-                            if lifetime == asyncrt::OpLifetime::IoContext {
-                                entry.io_context_ops.insert(id);
-                            }
-                            if lifetime == asyncrt::OpLifetime::Unrefed {
-                                entry.unrefed_ops.insert(id);
-                            }
                             ops.push((id, future));
                         } else {
                             entry.refuse_handed_op(tc, id, lifetime);
@@ -6006,13 +6108,7 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
             // op, so the backstop must cover it (see `adopted_ops`).
             entry.adopted_ops.insert(id);
         }
-        entry.ops.insert(id);
-        if lifetime == asyncrt::OpLifetime::IoContext {
-            entry.io_context_ops.insert(id);
-        }
-        if lifetime == asyncrt::OpLifetime::Unrefed {
-            entry.unrefed_ops.insert(id);
-        }
+        entry.record_op(id, lifetime);
         ops.push((id, future));
     }
     ops
@@ -6156,10 +6252,11 @@ fn begin<'s>(
                 background: None,
                 response_streams: Vec::new(),
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
+                ops: HashMap::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 adopted_ops: std::collections::HashSet::new(),
+                open_work: None,
                 alarm: None,
                 started: crate::asyncrt::mono_now(),
                 background_since: None,
@@ -6263,10 +6360,11 @@ fn begin_entrypoint_rpc(
                 background: None,
                 response_streams: Vec::new(),
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
+                ops: HashMap::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 adopted_ops: std::collections::HashSet::new(),
+                open_work: None,
                 alarm: None,
                 started: event_started,
                 background_since: None,
@@ -6568,10 +6666,11 @@ fn begin_queue(
                 background: None,
                 response_streams: Vec::new(),
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
+                ops: HashMap::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 adopted_ops: std::collections::HashSet::new(),
+                open_work: None,
                 alarm: None,
                 started: crate::asyncrt::mono_now(),
                 background_since: None,
@@ -6758,10 +6857,11 @@ fn start_cell_event<'s>(
                 background: None,
                 response_streams: Vec::new(),
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
+                ops: HashMap::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 adopted_ops: std::collections::HashSet::new(),
+                open_work: None,
                 alarm: None,
                 started: event_started,
                 background_since: None,
@@ -6817,10 +6917,11 @@ fn start_cell_event<'s>(
                     background,
                     response_streams: Vec::new(),
                     completed_cell_event: false,
-                    ops: std::collections::HashSet::new(),
+                    ops: HashMap::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
                     adopted_ops: std::collections::HashSet::new(),
+                    open_work: None,
                     alarm: None,
                     started: event_started,
                     background_since: None,
@@ -8113,6 +8214,12 @@ impl Worker {
         settle_isolate_heap(&mut locker);
     }
 
+    /// The object `scope` is a facet of, or `None` when it is one itself.
+    pub(crate) fn facet_root(&mut self, scope: &str) -> Option<String> {
+        let (_locker, _cells) = self.lock();
+        storage::embedded_root_gate(scope).map(|root| root.cell)
+    }
+
     fn own_embedded_cell(
         &mut self,
         cell: &str,
@@ -8321,6 +8428,7 @@ impl Worker {
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
         let ops = finish_turn(tc, entry, true);
+        entry.forget_stuck_wait_until();
         restore_trace(tc, previous);
         restore_io_context(tc, previous_io_context);
         ops
@@ -8802,7 +8910,7 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
         "__storage_drop_pending_puts" => storage_ops::op_storage_drop_pending_puts,
         "__storage_drop_pending_puts_own" => storage_ops::op_storage_drop_pending_puts_own,
-        "__storage_drop_pending_puts_reset" => storage_ops::op_storage_drop_pending_puts_reset,
+        "__actor_reset" => storage_ops::op_actor_reset,
         "__actor_abort" => op_actor_abort,
         "__actor_fail" => op_actor_fail,
         "__cron_plan" => op_cron_plan,
@@ -8939,6 +9047,7 @@ ops! { OP_NAMES, install_op_functions,
         "__op_timer_unrefed" => op_timer_unrefed,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
+        "__timer_now" => op_timer_now,
         "__io_context_id" => op_io_context_id,
         "__with_input_gate_context" => op_with_input_gate_context,
         "__gate_acquire" => op_gate_acquire,
@@ -13280,7 +13389,18 @@ fn op_request_stream_write(
     rv.set(promise_for(scope, id));
 }
 
-/// Timer op behind `setTimeout`: a promise resolving after `ms`.
+/// `__timer_now()`: the monotonic clock, which JavaScript only hands back to
+/// `__op_timer` to say when an interval began. Never zero.
+fn op_timer_now(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(v8::Number::new(scope, crate::asyncrt::mono_ms().max(1) as f64).into());
+}
+
+/// Timer op behind `setTimeout`: a promise resolving after `ms`. A third
+/// argument says that this is one round of an interval, and when that began.
 fn op_timer(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -13288,16 +13408,21 @@ fn op_timer(
 ) {
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let since_ms = args.get(2).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
-    let id = asyncrt::enqueue(async move {
+    let wait = async move {
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
         timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
-    });
+    };
+    let id = match since_ms {
+        0 => asyncrt::enqueue(wait),
+        since_ms => asyncrt::enqueue_interval(since_ms, wait),
+    };
     let p = promise_for(scope, id);
     rv.set(p);
 }
@@ -14145,12 +14270,30 @@ fn op_log(
             });
         }
     }
-    let displayed = match level.as_str() {
+    show_console_line(&level, body);
+}
+
+fn show_console_line(level: &str, body: String) {
+    let displayed = match level {
         "error" => format!("ERROR {body}"),
         "warn" => format!("WARN {body}"),
         _ => body,
     };
     tracing::info!(target: "cell_console", "{}", displayed);
+}
+
+/// A line the host adds to the app's own log, where `console` writes too.
+pub(crate) fn log_for_app(level: &str, body: String) {
+    if crate::telemetry::active() {
+        crate::telemetry::record_log(crate::telemetry::Log {
+            trace_id: None,
+            span_id: None,
+            time_unix_us: crate::telemetry::now_unix_us(),
+            severity: crate::telemetry::Severity::from_console_level(level),
+            body: body.clone(),
+        });
+    }
+    show_console_line(level, body);
 }
 
 /// `__detail_string(value)` -> V8's no-side-effects description of a value.
@@ -15024,6 +15167,8 @@ pub struct IoContext {
     /// that drips one byte per idle window cannot refresh its way past the
     /// budget (#141).
     background_deadline_ms: AtomicU64,
+    /// When the newest `waitUntil()` promise was handed in.
+    wait_until_since_ms: AtomicU64,
     /// The tee skew budget shared by every tee branch this request creates.
     /// Lazily created on the first tee, so a request that never tees pays
     /// nothing; per-request, so one request's tees can never amplify node
@@ -15371,6 +15516,7 @@ impl IoContext {
             response_streams: Mutex::new(Vec::new()),
             active_response_streams: AtomicUsize::new(0),
             background_deadline_ms: AtomicU64::new(0),
+            wait_until_since_ms: AtomicU64::new(0),
             tee_skew: OnceLock::new(),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
@@ -15408,6 +15554,7 @@ impl IoContext {
             response_streams: Mutex::new(Vec::new()),
             active_response_streams: AtomicUsize::new(0),
             background_deadline_ms: AtomicU64::new(0),
+            wait_until_since_ms: AtomicU64::new(0),
             tee_skew: OnceLock::new(),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
@@ -15466,6 +15613,7 @@ impl IoContext {
             response_streams: Mutex::new(Vec::new()),
             active_response_streams: AtomicUsize::new(0),
             background_deadline_ms: AtomicU64::new(0),
+            wait_until_since_ms: AtomicU64::new(0),
             tee_skew: OnceLock::new(),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
@@ -15663,6 +15811,8 @@ impl IoContext {
     }
 
     fn register_wait_until(&self, promise: v8::Global<v8::Promise>) {
+        self.wait_until_since_ms
+            .store(crate::asyncrt::mono_ms(), Ordering::Release);
         let mut events = self.events.lock().unwrap();
         if let Some(frame) = events.frames.last_mut() {
             frame.wait_until.push(promise);
@@ -15831,6 +15981,11 @@ impl IoContext {
         for id in tcp {
             tcp::free(id);
         }
+    }
+
+    fn has_open_tcp(&self) -> bool {
+        let opened = self.tcp_sockets.lock().unwrap();
+        opened.iter().any(|id| tcp::is_open(*id))
     }
 
     #[doc(hidden)]

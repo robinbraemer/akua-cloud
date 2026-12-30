@@ -220,14 +220,15 @@ fn many_apps_all_private() {
     }
 
     // Die Leitung zwischen den beiden ist weg, und über jeden kommt etwas Neues. Keiner dreht zurück, was über den anderen kam.
+    // Haben sie eine zweite Adresse, dann spricht darüber der Speicher weiter (TCP), iroh aber nicht (UDP).
     let other_ip = on(SECOND, "hostname -I").unwrap().split_whitespace().next().unwrap().to_owned();
-    let cut = on(SERVER, &format!("date +%s; ip route add blackhole {other_ip}/32")).unwrap();
+    let cut = on(SERVER, &format!("date +%s; ip route add blackhole {other_ip}/32; ip rule add to 10.77.0.0/24 ipproto udp blackhole")).unwrap();
     until("Sie hören nichts mehr voneinander", Duration::from_secs(20), SERVER, &format!("journalctl -u akua --since @{} | grep -q 'nicht erreichbar'", cut.trim()));
     for (name, text, over) in [("links", "allein-eins", &over_first), ("links", "allein-zwei", &over_second), ("rechts", "allein-drei", &over_first), ("einsam", "allein-vier", &over_second), ("rechts", "allein-fünf", &over_first)] {
         write_clock(name, &CLOCK.replace("FASSUNG", text));
         println!("{}", deploy_clock(name, over).unwrap().lines().next().unwrap());
     }
-    on(SERVER, &format!("ip route del blackhole {other_ip}/32")).unwrap();
+    on(SERVER, &format!("ip route del blackhole {other_ip}/32; ip rule del to 10.77.0.0/24 ipproto udp blackhole")).unwrap();
     for machine in [SERVER, SECOND] {
         for (app, text) in [("links", "allein-zwei"), ("rechts", "allein-fünf"), ("einsam", "allein-vier")] {
             until(&format!("{app} auf {machine} ist die letzte Fassung"), Duration::from_secs(45), machine, &format!("curl -fsS -m 5 -H 'Host: {app}.localhost' http://127.0.0.1:8080/ | grep -q {text}"));

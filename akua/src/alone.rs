@@ -119,15 +119,23 @@ fn running() -> Option<u32> {
     if file.try_lock_shared().is_ok() {
         return None;
     }
-    // Between taking the lock and writing the number there is a moment.
-    for _ in 0..100 {
+    read_number(&mut file)
+}
+
+/// Between taking the lock and writing the number there is a moment, in which the number is missing or still that of an
+/// earlier `akua`, which may be anybody's by now. So it only counts when it stays the same.
+fn read_number(file: &mut fs::File) -> Option<u32> {
+    let mut before = None;
+    for _ in 0..25 {
         let mut number = String::new();
         file.rewind().ok()?;
         file.read_to_string(&mut number).ok()?;
-        if let Ok(number) = number.parse() {
-            return Some(number);
+        let number = number.parse().ok();
+        if number.is_some() && number == before {
+            return number;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        before = number;
+        std::thread::sleep(Duration::from_millis(20));
     }
     None
 }
@@ -159,7 +167,7 @@ pub async fn keep_cello(own: EndpointId) {
     loop {
         if state("online").exists() {
             let address = own_address(&own).to_string();
-            let ended = Command::new(setup::cello_file()).args(["--listen", &app_address(), "--internal-listen", &address]).env("CELLO_EXIT_WITH_PARENT", "1").stdin(Stdio::null()).kill_on_drop(true).status().await;
+            let ended = Command::new(setup::cello_file()).args(["--listen", &app_address(), "--internal-listen", &address]).env("CELLO_EXIT_WITH_PARENT", "1").envs(setup::RULES).stdin(Stdio::null()).kill_on_drop(true).status().await;
             crate::say(format_args!("cello ist zu Ende: {}", ended.map_or_else(|error| error.to_string(), |status| status.to_string())));
             sleep(Duration::from_secs(1)).await;
         }
@@ -176,4 +184,23 @@ pub async fn ended(cello: &Cello) -> Result<()> {
         bail!("cello antwortet nicht: {error:#}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_number_of_an_earlier_akua_does_not_count() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("pid");
+        fs::write(&path, "11").unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            fs::write(&path, "22").unwrap();
+        });
+        assert_eq!(read_number(&mut file), Some(22));
+        writer.join().unwrap();
+    }
 }

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): single-key LTX deletes with bounded concurrency for the eviction trim; the eviction guard proves replication with a HEAD on a journaled key instead of a prefix LIST.
 //!
 //! Ported (behavior only) from litestream@v0.5.11 `s3/replica_client.go`. We do
@@ -696,10 +697,7 @@ impl ObjectStoreClient {
     /// prefix therefore costs one list request instead of one request for each
     /// compaction level.
     pub async fn has_any_object(&self) -> Result<bool> {
-        let store = self.store().await?;
-        let prefix = ObjPath::from(self.root_prefix());
-        store
-            .list(Some(&prefix))
+        self.list_root(self.store().await?.as_ref())
             .next()
             .await
             .transpose()
@@ -746,14 +744,30 @@ impl ObjectStoreClient {
         format!("{}/", self.config.path)
     }
 
+    /// Every object below this client's own path. A store may match a listing
+    /// prefix as raw bytes (`file://` does), and the path ends in the epoch,
+    /// so `e1` would also yield the objects of `e10` to `e19`. A caller that
+    /// deletes or takes a watermark from what it lists must not see those.
+    fn list_root(
+        &self,
+        store: &dyn ObjectStore,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        let prefix = ObjPath::from(self.root_prefix());
+        store
+            .list(Some(&prefix))
+            .try_filter(move |meta| {
+                futures_util::future::ready(meta.location.prefix_match(&prefix).is_some())
+            })
+            .boxed()
+    }
+
     /// The highest transaction any level holds, from one listing of the
     /// whole path. A caller that only needs the watermark, such as a log
     /// recovery deciding which gathered rows the bucket already covers, pays
     /// one round trip here instead of one per level.
     pub async fn max_txid_all_levels(&self) -> Result<TXID> {
-        let store = self.store().await?;
-        let prefix = ObjPath::from(self.root_prefix());
-        let mut listed = store.list(Some(&prefix));
+        let mut listed = self.list_root(self.store().await?.as_ref());
         let mut max = TXID(0);
         while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
             let name = meta.location.filename().unwrap_or("");
@@ -1201,12 +1215,11 @@ impl ReplicaClient for ObjectStoreClient {
 
     async fn delete_all(&self) -> Result<()> {
         let store = self.store().await?;
-        let prefix = ObjPath::from(self.root_prefix());
 
         // List everything under the path prefix, then batch-delete.
         // (s3/replica_client.go:1104-1148).
-        let keys: Vec<ObjPath> = store
-            .list(Some(&prefix))
+        let keys: Vec<ObjPath> = self
+            .list_root(store.as_ref())
             .map_ok(|m| m.location)
             .map_err(map_os_error)
             .try_collect()

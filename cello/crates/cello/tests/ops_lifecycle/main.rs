@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 #![allow(clippy::disallowed_methods)]
 
 #[allow(dead_code)]
@@ -12,6 +13,7 @@ mod drain_outcome_conformance;
 mod env_probe_conformance;
 mod hermetic_spawn_guardrail;
 mod node_identity_conformance;
+mod open_work_conformance;
 mod retire_leftover_conformance;
 mod shutdown_children_conformance;
 mod staged_invoke;

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): woken-continuation outbound regression fixture (upstream #258); live-ambient adoption legs (#299, #303). Apache-2.0.
 import { DurableObject } from 'cloudflare:workers';
 
@@ -5,9 +6,8 @@ import { DurableObject } from 'cloudflare:workers';
 // resumes after its origin event retired. Under live-ambient adoption the
 // woken continuation runs as the live same-cell event that woke it, so
 // own-cell storage and outbound/facet work settle the way workerd settles
-// them, and adopted work cancels with the adopting event. A continuation
-// with no live same-cell ambient still fails loudly, and one cell's work
-// never charges another cell.
+// them. A continuation with no live same-cell ambient still fails loudly,
+// and one cell's work never charges another cell.
 export class EchoFacet extends DurableObject {
   async ping(x) {
     return `pong:${x}`;
@@ -50,11 +50,13 @@ export class Cell extends DurableObject {
     }
     if (url.pathname === '/start-slow') {
       // Cancellation leg: the waiter settles only through the server side.
-      // The adopted fetch hangs until the adopting event's background
-      // budget drops it; the server observes the client disconnect and
-      // records it here, which is what `/result` reports.
+      // The adopted fetch hangs until its own timeout ends it. The server
+      // observes the client disconnect and records it here, which is what
+      // `/result` reports.
       this.result = 'pending';
-      settle(new Promise((r) => { this.notify = r; }).then(() => this.op('hangfetch', url.origin, url.searchParams.get('name'))));
+      new Promise((r) => { this.notify = r; })
+        .then(() => this.op('hangfetch', url.origin, url.searchParams.get('name')))
+        .catch(() => {});
       return new Response('started\n');
     }
     if (url.pathname === '/notify') {
@@ -63,7 +65,7 @@ export class Cell extends DurableObject {
     }
     if (url.pathname === '/hang') {
       // Never answers on its own: the client is an adopted fetch the
-      // adopting event's budget expiry drops. The disconnect aborts this
+      // fetch timeout ends. The disconnect aborts this
       // request's signal (workerd: a bare sleep is not itself aborted —
       // the timer still resolves at 60s — so the catch below cannot run).
       // The signal listener is the observable proof the server really saw

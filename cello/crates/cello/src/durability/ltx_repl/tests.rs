@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 use super::*;
 
 #[cfg(test)]
@@ -1976,12 +1977,13 @@ mod evict_trim_tests {
     }
 
     /// Upstream #290: an unclean restart deletes every live-named epoch its
-    /// predecessor left — no activation reopens them — while preserved
-    /// snapshots stay cached. The deleted cells still read back once, so
-    /// the ownership confirmation after the first node lease finds the
-    /// cells that were resident when the predecessor died.
+    /// predecessor left — no activation reopens them — and every preserved
+    /// snapshot, which nothing proves across a power loss. The deleted live
+    /// cells still read back once, so the ownership confirmation after the
+    /// first node lease finds the cells that were resident when the
+    /// predecessor died.
     #[test]
-    fn unclean_restart_prunes_live_keeps_snapshots() {
+    fn unclean_restart_prunes_live_and_snapshots() {
         let runtime = asyncrt::shared_test_runtime();
         runtime.block_on(async {
             let _temp = test_watch();
@@ -1994,22 +1996,14 @@ mod evict_trim_tests {
             let snapshot = watch.join("b").join("ltx").join("e5");
             std::fs::create_dir_all(&snapshot).unwrap();
             std::fs::write(snapshot.join("db.evicted"), b"stale").unwrap();
-            assert_eq!(repl.prune_unclean_restart().unwrap(), 2);
+            assert_eq!(repl.prune_unclean_restart().unwrap(), 3);
             assert!(!db_path(&watch, "a", 1).exists(), "the dead e1 dir is gone");
             assert!(!db_path(&watch, "a", 2).exists(), "the dead e2 dir is gone");
             assert!(
-                snapshot.join("db.evicted").exists(),
-                "the preserved snapshot stays"
+                !snapshot.join("db.evicted").exists(),
+                "the preserved snapshot is gone"
             );
-            assert_eq!(
-                repl.local_cells(),
-                vec![cello_logic::LocalCell {
-                    id: "b".to_string(),
-                    epoch: 5,
-                    live: false,
-                }],
-                "the inventory lists only the snapshot"
-            );
+            assert_eq!(repl.local_cells(), vec![]);
             let mut listed = repl.take_pruned_at_boot();
             listed.sort();
             assert_eq!(
@@ -2692,6 +2686,207 @@ mod live_l0_trim_tests {
                 ));
             }
             assert_eq!(row_count(&db_path(&watch, "c", 2)), WRITES + 3);
+            shutdown(repl).await;
+        });
+    }
+
+    /// Another connection keeps the WAL from being checkpointed while the cell
+    /// goes to sleep. The image then lacks the rows that only the WAL held.
+    /// Fail-before: the image is preserved all the same, and epoch 2 starts
+    /// from it, without the acknowledged rows.
+    #[test]
+    fn a_leftover_wal_keeps_no_image() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let repl = dev_repl(
+                &watch,
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap()),
+            );
+            activate_epoch(&repl, "c", 1, true).await;
+            sql_write(&db_path(&watch, "c", 1));
+            let reader = rusqlite::Connection::open(db_path(&watch, "c", 1)).unwrap();
+            reader
+                .execute_batch("BEGIN; SELECT * FROM sqlite_schema;")
+                .unwrap();
+            for _ in 0..4 {
+                sql_write(&db_path(&watch, "c", 1));
+            }
+            assert!(matches!(
+                repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            repl.evict("c", 1, true, None).await.unwrap();
+            drop(reader);
+            activate_epoch(&repl, "c", 2, false).await;
+            assert_eq!(row_count(&db_path(&watch, "c", 2)), 5);
+            shutdown(repl).await;
+        });
+    }
+
+    /// Waking a cell renames its image without an fsync, so a power loss soon
+    /// after can bring the image back and take what was written since. Neither
+    /// may count after the restart. Fail-before: the boot prune keeps the
+    /// image, and epoch 2 starts from it, without the rows written awake.
+    #[test]
+    fn an_image_that_a_power_loss_brought_back_does_not_count() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store =
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap());
+            let write = async |repl: &LtxRepl| {
+                sql_write(&db_path(&watch, "c", 1));
+                assert!(matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            };
+            let repl = dev_repl(&watch, store.clone());
+            activate_epoch(&repl, "c", 1, true).await;
+            write(&repl).await;
+            repl.evict("c", 1, true, None).await.unwrap();
+            let evicted = db_path(&watch, "c", 1).with_extension("evicted");
+            let image = std::fs::read(&evicted).unwrap();
+            repl.activate(ActivationOptions {
+                cell: "c",
+                epoch: 1,
+                fresh: false,
+                took_over: false,
+                resume_local: true,
+                prior: None,
+            })
+            .await
+            .unwrap();
+            write(&repl).await;
+            shutdown(repl).await;
+            std::fs::remove_dir_all(evicted.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(evicted.parent().unwrap()).unwrap();
+            std::fs::write(&evicted, image).unwrap();
+
+            let repl = dev_repl(&watch, store);
+            assert_eq!(repl.prune_unclean_restart().unwrap(), 1);
+            activate_epoch(&repl, "c", 2, false).await;
+            assert_eq!(row_count(&db_path(&watch, "c", 2)), 2);
+            shutdown(repl).await;
+        });
+    }
+
+    /// Epoch GC of e1 must not touch e10 and later. The dev store lists a raw
+    /// byte prefix, and `e1` is one of `e12`, the epoch the owner writes.
+    /// Fail-before: the pass deletes e10..e12, and epoch 13 restores nothing.
+    #[test]
+    fn epoch_gc_of_e1_keeps_e10_and_later() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let repl = dev_repl(
+                &watch,
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap()),
+            );
+            const LAST: u64 = 12;
+            for epoch in 1..=LAST {
+                activate_epoch(&repl, "c", epoch, epoch == 1).await;
+                for _ in 0..epoch {
+                    sql_write(&db_path(&watch, "c", epoch));
+                    assert!(matches!(
+                        repl.sync_wait("c", epoch, Duration::from_secs(10)).await,
+                        SyncWait::Durable
+                    ));
+                }
+                if epoch < LAST {
+                    repl.handoff_gate("c", epoch, true).await.unwrap();
+                    repl.evict("c", epoch, false, None).await.unwrap();
+                }
+            }
+            assert_eq!(
+                repl.client_for("c", 1).max_txid_all_levels().await.unwrap(),
+                TXID(1),
+                "e1 answers for its own rows only"
+            );
+            let outcome = repl
+                .gc_superseded_epochs("c", LAST, 0, || async { Ok(true) })
+                .await
+                .unwrap()
+                .expect("the owner's epoch opens at TXID 1");
+            assert_eq!(outcome.deleted, (1..LAST - 1).collect::<Vec<_>>());
+            assert_eq!(
+                repl.nonempty_epochs("c").await.unwrap(),
+                vec![LAST - 1, LAST]
+            );
+            repl.handoff_gate("c", LAST, true).await.unwrap();
+            repl.evict("c", LAST, false, None).await.unwrap();
+            activate_epoch(&repl, "c", LAST + 1, false).await;
+            assert_eq!(
+                row_count(&db_path(&watch, "c", LAST + 1)),
+                (LAST * (LAST + 1) / 2) as i64
+            );
+            shutdown(repl).await;
+        });
+    }
+
+    /// A power loss right after a clean stop can take the L0 files, which no
+    /// capture fsyncs, and leave the database and the marker. The marker then
+    /// names another boot, so the successor restores from the bucket.
+    /// Fail-before: resuming here starts again at TXID 1 below the L1 the
+    /// bucket holds, and the next restore skips the row written last.
+    #[test]
+    fn clean_reload_position_survives_a_power_loss() {
+        let runtime = asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            let _temp = test_watch();
+            let watch = _temp.path().to_path_buf();
+            let store: Arc<dyn ObjectStore> =
+                Arc::new(crate::local_store::LocalStore::open(watch.join("fleet.sqlite")).unwrap());
+            let repl = dev_repl(&watch, store.clone());
+            activate_epoch(&repl, "c", 1, true).await;
+            let db = db_path(&watch, "c", 1);
+            for _ in 0..5 {
+                sql_write(&db);
+                assert!(matches!(
+                    repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+                    SyncWait::Durable
+                ));
+            }
+            fold_idle(&repl, "c", 1).await;
+            repl.close_for_reload("c", 1).await.unwrap();
+            shutdown(repl).await;
+            crate::clean_reload::write_in_boot(&watch, "n", "g", "before").unwrap();
+            std::fs::remove_dir_all(Db::meta_path_for_path(&db)).unwrap();
+
+            let resume_local =
+                crate::clean_reload::take_in_boot(&watch, "n", Some("after")).is_some();
+            let epoch = if resume_local { 1 } else { 2 };
+            let repl = dev_repl(&watch, store);
+            if !resume_local {
+                assert_eq!(repl.prune_unclean_restart().unwrap(), 1);
+            }
+            repl.activate(ActivationOptions {
+                cell: "c",
+                epoch,
+                fresh: false,
+                took_over: false,
+                resume_local,
+                prior: None,
+            })
+            .await
+            .unwrap();
+            let db = db_path(&watch, "c", epoch);
+            assert_eq!(row_count(&db), 5);
+            sql_write(&db);
+            assert!(matches!(
+                repl.sync_wait("c", epoch, Duration::from_secs(10)).await,
+                SyncWait::Durable
+            ));
+            activate_epoch(&repl, "c", 3, false).await;
+            assert_eq!(
+                row_count(&db_path(&watch, "c", 3)),
+                6,
+                "a restore must hold every acknowledged row"
+            );
             shutdown(repl).await;
         });
     }

@@ -262,7 +262,8 @@ impl Fleet {
             &self.bucket,
             queue,
         ))
-        .expect("read attachment")
+        .expect("read attachment")?
+        .consumer
     }
 
     fn named_pointer_version(&self, script: &str) -> String {
@@ -899,11 +900,7 @@ fn queue_attachments_publish_at_activate_time() {
         .block(cello::deploy::write(&fleet.bucket, &v1))
         .expect("deploy consumer v1");
     let attachment = fleet
-        .block(cello::fleet::load_queue_consumer_attachment(
-            &fleet.bucket,
-            "staged-work",
-        ))
-        .expect("read attachment")
+        .attachment("staged-work")
         .expect("v1 attaches its queue");
     assert_eq!(attachment.version, v1.version);
 
@@ -916,13 +913,7 @@ fn queue_attachments_publish_at_activate_time() {
 
     // The attachment still names v1: an adoption in the staging window
     // resolves the serving deployment, never the staged one.
-    let attachment = fleet
-        .block(cello::fleet::load_queue_consumer_attachment(
-            &fleet.bucket,
-            "staged-work",
-        ))
-        .expect("read attachment")
-        .expect("v1 still attached");
+    let attachment = fleet.attachment("staged-work").expect("v1 still attached");
     assert_eq!(attachment.version, v1.version);
     assert_eq!(fleet.graph().primary.version, v1.version);
 
@@ -933,13 +924,7 @@ fn queue_attachments_publish_at_activate_time() {
             None,
         ))
         .expect("activate");
-    let attachment = fleet
-        .block(cello::fleet::load_queue_consumer_attachment(
-            &fleet.bucket,
-            "staged-work",
-        ))
-        .expect("read attachment")
-        .expect("v2 attached");
+    let attachment = fleet.attachment("staged-work").expect("v2 attached");
     assert_eq!(attachment.version, v2.version);
     assert_eq!(attachment.prefix, v2.prefix);
     assert_eq!(fleet.graph().primary.version, v2.version);
@@ -2231,6 +2216,28 @@ fn an_attachment_of_a_script_that_never_counted_is_ignored() {
         "the script that does consume the queue is found all the same"
     );
 
+    // Nor does one that names nobody: an activation that died while it
+    // released the queue.
+    fleet.block(async {
+        fleet
+            .bucket
+            .put(
+                "deploy/queues/staged-work/consumer.json",
+                br#"{"schema_version":1,"queue":"staged-work","consumer":null}"#.to_vec(),
+            )
+            .await
+            .expect("plant an empty attachment");
+    });
+    let graph = fleet.graph();
+    assert!(
+        graph
+            .cohosted
+            .iter()
+            .any(|one| one.script_name == "staged-consumer"),
+        "an empty attachment does not leave the queue without its consumer"
+    );
+    fleet.skew_attachment("staged-work", "staged-extra", &staged.version);
+
     // It does not keep the queue from anybody else either.
     let other = fleet.project_renamed("other", "consumer", "staged-other");
     let other = Fleet::build(&other);
@@ -2252,6 +2259,44 @@ fn an_attachment_of_a_script_that_never_counted_is_ignored() {
             None,
         ))
         .expect("a consumer that never counted blocks nobody");
+}
+
+#[test]
+fn a_broken_script_does_not_keep_a_queue_from_its_consumer() {
+    // The activation also names a script that has nothing to do with the
+    // queue and whose manifest nobody can read. The search for the consumer
+    // passes it by.
+    let producer = producer_generation();
+    let fleet = &producer.fleet;
+    let broken = fleet.project_renamed("broken", "helper", "staged-broken");
+    let broken = Fleet::build(&broken);
+    let manifest = format!("deploy/staged-broken/{}/manifest.json", broken.version);
+    fleet.block(async {
+        cello::deploy::write_staged(&fleet.bucket, &broken)
+            .await
+            .expect("stage the script");
+        let pins = [version_ref("staged-broken", &broken.version)];
+        cello::deploy::activate(&fleet.bucket, &pins, None)
+            .await
+            .expect("activate the script");
+        fleet
+            .bucket
+            .put(&manifest, b"{".to_vec())
+            .await
+            .expect("break the manifest");
+        fleet
+            .bucket
+            .put(
+                "deploy/queues/staged-work/consumer.json",
+                br#"{"schema_version":1,"queue":"staged-work","consumer":null}"#.to_vec(),
+            )
+            .await
+            .expect("plant an empty attachment");
+    });
+    let graph = fleet.graph();
+    let loaded = |script: &str| graph.cohosted.iter().any(|one| one.script_name == script);
+    assert!(loaded("staged-consumer"));
+    assert!(!loaded("staged-broken"));
 }
 
 #[test]

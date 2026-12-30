@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): cross-isolate RPC stubs and streams; trusted cell RPC; facet open answers the database path only (upstream #292).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -67,6 +68,12 @@ pub(crate) static FACET_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<FacetReq
     OnceLock::new();
 pub fn set_facet_tx(tx: tokio::sync::mpsc::UnboundedSender<FacetReq>) {
     let _ = FACET_TX.set(tx);
+}
+/// Tells the actor that the application reset a resident object.
+type CellReset = Box<dyn Fn(String) + Send + Sync>;
+pub(crate) static CELL_RESET: OnceLock<CellReset> = OnceLock::new();
+pub fn set_cell_reset(reset: impl Fn(String) + Send + Sync + 'static) {
+    let _ = CELL_RESET.set(Box::new(reset));
 }
 pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
     let _ = GATE_TX.set(tx);

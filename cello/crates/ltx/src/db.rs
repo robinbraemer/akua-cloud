@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): a capture before a handoff skips the time-based checkpoint; exact uncaptured-changes probe for the lazy handoff (0078); local L0 retention after L1 compaction (upstream #311).
 //! db.rs — SQLite database lifecycle: WAL-mode setup, the long-running read-lock
 //! checkpoint takeover, the WAL→LTX capture loop, and manual checkpointing.
@@ -1348,6 +1349,10 @@ impl Db {
             None => self.last_page_match_cached(&hdr, prev_wal_offset, frame_size)?,
         };
         if !last_page_match {
+            // The snapshot must hold every frame that is not in the database
+            // file, including the frames before the stale offset (litestream
+            // #1547).
+            info.offset = WAL_HEADER_SIZE as i64;
             info.reason =
                 "last page does not exist in last ltx file, wal overwritten by another process"
                     .to_string();

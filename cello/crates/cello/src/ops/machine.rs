@@ -294,6 +294,41 @@ pub fn ownership_on_evict_from_environment() -> anyhow::Result<OwnershipOnEvict>
     }
 }
 
+/// What the kernel names this boot. A new one after every reboot, the same
+/// for every process until then.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // The kernel's file, not cell storage.
+pub(crate) fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn boot_id() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut len = id.len();
+    let ok = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let id = std::ffi::CStr::from_bytes_until_nul(&id)
+        .ok()?
+        .to_str()
+        .ok()?;
+    (ok == 0 && !id.is_empty()).then(|| id.to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn boot_id() -> Option<String> {
+    None
+}
+
 /// Total memory this process may use: the cgroup limit when one applies
 /// (containers; the process leaf's under `CELLO_MEMORY_SCOPE=self`), the
 /// machine otherwise.

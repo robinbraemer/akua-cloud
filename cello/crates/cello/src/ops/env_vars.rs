@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): validate CELLO_MEMORY_SCOPE; CELLO_CACHE_MAX_BYTES validation; tenant egress policy; CELLO_CACHE_SCOPE validation; CELLO_DEPLOY_AWS_* validation; CELLO_SQLITE_CACHE_KB validation; CELLO_C_TRIM_MB validation; CELLO_BUCKET_BUNDLES startup validation (0070); CELLO_BUCKET_BUNDLES defaults off (0075); CELLO_TMP_MAX_BYTES validation (upstream #280); CELLO_SQL_STATEMENT_MS validation (upstream #274); CELLO_MAX_CELLS_PER_ISOLATE validation (upstream #278).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -298,6 +299,8 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLO_RECOVERY_RETRY_MS",
         "CELLO_RECOVERY_RETRIES",
         "CELLO_MAX_STATELESS_ISOLATES",
+        "CELLO_MAX_UNFINISHED_REQUESTS",
+        "CELLO_OBJECT_WORK_LIMIT_S",
         "CELLO_OPERATION_DEADLINE_MS",
         "CELLO_SQL_STATEMENT_MS",
         "CELLO_PLACEMENT_WEIGHT",

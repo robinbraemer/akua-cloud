@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): woken-continuation outbound conformance (upstream #258); live-ambient adoption legs (#299, #303). Apache-2.0.
 
 // A black-box runner, not node code: it boots the real `cello dev` binary
@@ -261,19 +262,25 @@ fn woken_continuation_outbound_work_settles() {
     assert_eq!(woken_facet, "ok pong:x", "{woken_facet}");
 }
 
-/// Adopted work retires with its adopter: the adopting event's background
-/// budget drops the adopted fetch, and the server observes the client
-/// disconnect. Before adoption the woken fetch threw immediately, so the
+/// Adopted work is driven to its end: the adopted fetch gives up at its own
+/// timeout, and the server observes the client disconnect. Nothing else ends
+/// it, because the background budget is a Worker's and not an object's. Before adoption the woken fetch threw immediately, so the
 /// hanging endpoint was never reached and no cancellation was recorded.
 #[test]
-fn adopted_outbound_cancels_with_adopting_event() {
+fn adopted_outbound_ends_at_its_own_timeout() {
     let dir = tempfile::Builder::new()
         .prefix("cello-woken-cancel-")
         .tempdir()
         .expect("tempdir");
     let project = dir.path().join("app");
     copy_dir(&fixture_dir(), &project);
-    let node = TestNode::boot_with_env(&project, [("CELLO_BACKGROUND_BUDGET_S", "10")]);
+    let node = TestNode::boot_with_env(
+        &project,
+        [
+            ("CELLO_FETCH_TIMEOUT_S", "5"),
+            ("CELLO_BACKGROUND_BUDGET_S", "1"),
+        ],
+    );
 
     let result = run_leg_with_deadline(
         &node,
@@ -284,7 +291,7 @@ fn adopted_outbound_cancels_with_adopting_event() {
     );
     assert!(
         result.starts_with("cancelled:"),
-        "adopted fetch was not cancelled with its adopter: {result}"
+        "the adopted fetch did not end at its timeout: {result}"
     );
     // The cell still serves: dropping the adopted op wedged nothing. The
     // control runs in the cancelled cell itself, so it proves the cell

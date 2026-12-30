@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): CELLO_MEMORY_SCOPE help; operator token for the internal listener; staged activation; staged invoke command; CELLO_DEPLOY_AWS_* help; non-dumpable serving process. bucket-posture group commit: bundle switch help (0070); bundle switch defaults off (0075); CELLO_NODE pinning help (upstream #249); background budget help (upstream #275); CELLO_TMP_MAX_BYTES help (upstream #280); cello versions command (upstream #181); CELLO_SQL_STATEMENT_MS help (upstream #274); CELLO_MAX_CELLS_PER_ISOLATE help (upstream #278).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -472,6 +473,8 @@ TUNING:
   CELLO_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
   CELLO_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
   CELLO_MAX_CELL_REQUESTS         Concurrent fetches per cell (default: 64)
+  CELLO_MAX_UNFINISHED_REQUESTS   Answered events per cell that may still have
+                                  work open (default: 5000)
   CELLO_MAX_REQUEST_BODY_BYTES    Ingress request body limit (default: 1 GiB)
   CELLO_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
   CELLO_MAX_DYNAMIC_WORKER_CODE_BYTES  Loaded module total (default: 64 MiB)
@@ -498,7 +501,10 @@ TUNING:
   CELLO_HTTP_STREAM_IDLE_S        Seconds without bytes that ends a stream
                                   body (default: 60; at most 86400)
   CELLO_HANDLER_BUDGET_S          JavaScript handler budget
-  CELLO_BACKGROUND_BUDGET_S       Post-response background budget (default: 30)
+  CELLO_BACKGROUND_BUDGET_S       Post-response background budget of a Worker
+                                  (default: 30)
+  CELLO_OBJECT_WORK_LIMIT_S       Seconds that one unfinished operation keeps
+                                  its object from idling out (default: 900)
   CELLO_TOKIO_THREADS             Tokio runtime worker threads
   CELLO_DURABILITY                `fleet` acks when every follower holds the
                                   write on disk, or when the bucket upload

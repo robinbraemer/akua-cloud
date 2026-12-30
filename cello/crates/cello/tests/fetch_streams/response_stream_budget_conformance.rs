@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): streaming-response background-budget regression test (upstream #275).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -25,7 +26,7 @@
 //!   must keep delivering frames several budget windows past the head;
 //! * `/wait-forever` parks a never-settling `waitUntil` that the budget must
 //!   still end — while a cell stream stays healthy;
-//! * `/cell/stream-with-wait-forever` parks that claim in the same entry that
+//! * `/stream-with-wait-forever` parks that claim in the same entry that
 //!   streams, so the budget must cut the claim and leave the body flowing;
 //! * dropping the client mid-stream must cancel the producer through the
 //!   request signal, which is the existing disconnect path.
@@ -554,7 +555,7 @@ fn waituntil_is_cut_at_the_budget_while_a_stream_stays_healthy() {
 #[test]
 fn same_entry_waituntil_is_cut_at_the_budget_while_its_body_streams() {
     let (_dir, node) = boot_node();
-    let mut sse = SseStream::open(&node.public, "/cell/stream-with-wait-forever");
+    let mut sse = SseStream::open(&node.public, "/stream-with-wait-forever");
     let mut ticks = Vec::new();
     let deadline = Instant::now() + WAIT_LIMIT;
     let mut ended_at = None;

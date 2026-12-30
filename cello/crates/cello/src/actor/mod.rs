@@ -515,6 +515,10 @@ pub enum Message {
     /// The log tier changed the folded log object the next lease write
     /// must carry (lease-fold): renew now so the change becomes durable.
     NudgeNodeLease,
+    /// `ctx.abort()` or a failed block reset this object outside of an event.
+    CellReset {
+        cell: String,
+    },
     /// Stop new internal routing while a clean same-node reload drains. The
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
@@ -2691,6 +2695,11 @@ impl Actor {
             container_reserved_bytes: crate::container::reserved_memory_bytes(),
         };
         let now_mono_ms = crate::asyncrt::mono_ms();
+        // First, so that the sample already sees them as just used.
+        let cells = crate::open_work::busy(now_mono_ms);
+        if !cells.is_empty() {
+            self.drive(Event::CellsBusy { cells, now_mono_ms }, out);
+        }
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
@@ -3024,8 +3033,11 @@ impl Actor {
                 // A destroyed transaction fails every later event until the
                 // database reopens.
                 if let Some(cell) = broken {
-                    self.drive(Event::RestartRuntime { cell }, out);
+                    self.drive(Event::RestartRuntime { cell, now: false }, out);
                 }
+            }
+            Message::CellReset { cell } => {
+                self.drive(Event::RestartRuntime { cell, now: true }, out);
             }
             Message::WebSocketOpened {
                 cell,

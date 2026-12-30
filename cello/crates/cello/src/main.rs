@@ -4891,6 +4891,10 @@ async fn async_main(
             covered: coverage == cello::runtime::WakeCoverage::Confirmed,
         });
     });
+    let reset_tx = tx.clone();
+    cello::js::set_cell_reset(move |cell| {
+        let _ = reset_tx.send(Message::CellReset { cell });
+    });
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
     // The data directory comes first: the node-session id is pinned beside
     // the follower fragments it recovers, so a restart answers for its
@@ -5522,21 +5526,21 @@ async fn async_main(
             })
             .await?;
             // The predecessor's acked tails are in the bucket now, and the core
-            // has not started, so no runtime holds a local epoch yet. An
-            // unclean predecessor leaves live-named epochs no activation will
-            // ever reopen; delete them now so dead files stop rotting on disk
-            // outside the local-cache budget. The deleted cells stay in the
-            // boot prune list, so ownership confirmation still finds the cells
-            // that were resident when the predecessor died.
+            // has not started, so no runtime holds a local epoch yet. Without a
+            // marker nothing proves a local database: an activation could take
+            // an image that a power loss brought back for the newest state.
+            // Delete them all, and do not start next to one that stays. The
+            // cells that were resident when the predecessor died stay in the
+            // boot prune list, so ownership confirmation still finds them.
             if !clean_reload_candidate {
-                match replication.prune_unclean_restart() {
-                    Ok(pruned) => tracing::info!(
-                        event = "unclean_restart_pruned",
-                        pruned,
-                        "removed live-named epochs that no activation reopens"
-                    ),
-                    Err(error) => tracing::warn!(%error, "unclean restart prune failed"),
-                }
+                let pruned = replication
+                    .prune_unclean_restart()
+                    .context("delete the local databases of an unclean predecessor")?;
+                tracing::info!(
+                    event = "unclean_restart_pruned",
+                    pruned,
+                    "removed the local databases that nothing proves"
+                );
             }
             let mut owner = cello::node_log::DurabilityOwner::new(manager, durability == "fleet");
             owner.start_background(follower.clone());

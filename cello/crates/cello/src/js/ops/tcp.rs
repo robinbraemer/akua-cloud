@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): tenant egress policy; reaction-aware request resources; TCP socket ownership; shared TLS roots with fetch (upstream #230).
 //! Outbound TCP host ops for `cloudflare:sockets` `connect()`.
 //!
@@ -67,6 +68,11 @@ fn next_id() -> u64 {
 /// abandoned socket cannot outlive its event. Idempotent.
 pub(super) fn free(id: u64) {
     registry().lock().unwrap().remove(&id);
+}
+
+/// Whether a connection is still open that its event has to keep.
+pub(super) fn is_open(id: u64) -> bool {
+    registry().lock().unwrap().contains_key(&id)
 }
 
 fn insert(id: u64, stream: Duplex, owner: Weak<IoContext>) {

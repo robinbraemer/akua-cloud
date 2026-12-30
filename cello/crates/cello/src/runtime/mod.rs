@@ -21,6 +21,7 @@ pub mod generation;
 pub mod host_channels;
 pub mod host_services;
 pub mod isolate_pipe;
+pub(crate) mod open_work;
 pub mod pool;
 pub(crate) mod queue_batching;
 pub mod queue_policy;
@@ -1826,7 +1827,12 @@ impl RuntimeManager {
             parent,
             operator_ingress,
         } = request;
-        let admitted = match self.admit_cell_request(&cell)? {
+        let admitted = if crate::open_work::admits(&cell, name.as_deref()) {
+            self.admit_cell_request(&cell)?
+        } else {
+            None
+        };
+        let admitted = match admitted {
             Some(admitted) => admitted,
             None => {
                 return Ok(HttpResponse {
@@ -1883,13 +1889,13 @@ impl RuntimeManager {
         let alarm_reporter = self.alarm_reporter.clone();
         let drive_cancellation = cancellation.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             drive_cell_with_request_cancellation(
                 affiliation,
                 job,
                 Some(alarm_reporter),
                 parent,
                 drive_cancellation,
+                permit,
             )
             .await;
         });
@@ -2170,6 +2176,9 @@ impl RuntimeManager {
         request_id: Option<js::RequestId>,
         trusted: bool,
     ) -> anyhow::Result<js::RpcOutcome> {
+        if !crate::open_work::admits(&cell, name.as_deref()) {
+            return Err(anyhow!(js::CellOverloaded));
+        }
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::Rpc {
             request_id,
@@ -2439,7 +2448,7 @@ impl RuntimeManager {
     /// Reserve one fetch against a published cell and return its isolate
     /// affiliation with the reservation. Returning either value alone would
     /// let a caller run work that the target did not admit or release the
-    /// admission before the event's asynchronous lifetime ended.
+    /// admission before the event answered.
     fn admit_cell_request(&self, cell: &str) -> anyhow::Result<Option<AdmittedCellRequest>> {
         let cells = self.cells.lock().expect("cell registry poisoned");
         let handle = cells
@@ -2963,6 +2972,7 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
         // this driver here rather than through `adopt`, because the turn that
         // took it belongs to another entry. See `js::adopt`.
         adopt(ops, entry.take_handed_ops());
+        entry.report_open_work();
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
         // An unreferenced signal listener cannot make progress and must not
@@ -3064,7 +3074,13 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                             // on nothing and abandoning the work
                             // (denoland/celld#300). Throttled like the
                             // unanswered empty-ops path.
-                            asyncrt::sleep(CANCELLATION_TICK).await;
+                            let tick = entry.look_in_after(CANCELLATION_TICK);
+                            let context = entry.io_context();
+                            asyncrt::select_biased! {
+                                "a mailbox hand-off wins a tie with a look-in";
+                                _ = context.handed_ready() => continue,
+                                _ = asyncrt::sleep(tick) => {}
+                            }
                             return Wake::Poll;
                         }
                         return Wake::Idle;
@@ -3073,8 +3089,14 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                     None => continue,
                 }
             };
+            let tick = entry.look_in_after(CANCELLATION_TICK);
+            let context = entry.io_context();
             let next = if ops.is_empty() {
-                asyncrt::sleep(CANCELLATION_TICK).await;
+                asyncrt::select_biased! {
+                    "a mailbox hand-off wins a tie with a look-in";
+                    _ = context.handed_ready() => continue,
+                    _ = asyncrt::sleep(tick) => {}
+                }
                 // A lifecycle cancellation must still retire the background
                 // work (denoland/celld#300): sample it before concluding
                 // the entry only needs a look-in, or shutdown spins here
@@ -3104,7 +3126,8 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                         Some((op, result)) => Wake::Op(op, result),
                         None => Wake::Idle,
                     }),
-                    _ = asyncrt::sleep(CANCELLATION_TICK) => None,
+                    _ = context.handed_ready() => continue,
+                    _ = asyncrt::sleep(tick) => None,
                 }
             };
             if let Some(next) = next {
@@ -3927,6 +3950,7 @@ pub async fn drive_cell(
         parent,
         js::handler_budget(),
         cancellation,
+        None,
     )
     .await;
 }
@@ -3983,6 +4007,7 @@ pub(crate) async fn drive_alarm(
         None,
         js::handler_budget(),
         cancellation,
+        None,
     )
     .await
 }
@@ -3993,6 +4018,7 @@ async fn drive_cell_with_request_cancellation(
     report: Option<AlarmReporter>,
     parent: Option<crate::telemetry::TraceContext>,
     cancellation: Option<Arc<RequestCancellationLifetime>>,
+    permit: CellRequestPermit,
 ) {
     assert_eq!(
         job.request_id(),
@@ -4006,6 +4032,7 @@ async fn drive_cell_with_request_cancellation(
         parent,
         js::handler_budget(),
         cancellation,
+        Some(permit),
     )
     .await;
 }
@@ -4047,6 +4074,7 @@ async fn drive_cell_inner(
     parent: Option<crate::telemetry::TraceContext>,
     budget: Duration,
     request_cancellation: Option<Arc<RequestCancellationLifetime>>,
+    mut permit: Option<CellRequestPermit>,
 ) -> anyhow::Result<Option<u64>> {
     let _request_cancellation = request_cancellation.map(RequestCancellationGuard::shared);
     // Held to the end of this function: the event's claim on the isolate
@@ -4128,6 +4156,7 @@ async fn drive_cell_inner(
         Some(CellJob::WsMessage { started, .. }) => started.take(),
         _ => None,
     };
+    let mut facet_root = None;
     let (begun, started, moves) = loop {
         let mut waiting = None;
         let taken = slot
@@ -4139,6 +4168,7 @@ async fn drive_cell_inner(
                     return None;
                 }
                 let (begun, started) = worker.turn_begin_cell(job, trace);
+                facet_root = begun.is_some().then(|| worker.facet_root(&scope)).flatten();
                 Some((begun, started, worker.take_alarm_moves()))
             })
             .await;
@@ -4197,7 +4227,11 @@ async fn drive_cell_inner(
     enum Next {
         Wake(Wake),
         Aborted(Option<crate::engine_api::CellHandlerError>),
+        /// The object left memory while this answered event had work open.
+        Released,
     }
+    // Resolves when the object leaves memory. None until the handler settled.
+    let mut released = None;
     let mut _abort_guard: Option<CellAbortGuard> = None;
     let mut abort_rx: Option<tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>> =
         None;
@@ -4247,20 +4281,37 @@ async fn drive_cell_inner(
             _abort_guard = Some(guard);
             abort_rx = Some(receiver);
         }
-        let next = if abort_closed {
-            Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await)
-        } else {
-            match abort_rx.as_mut() {
-                Some(rx) => asyncrt::select_biased! {
-                    "an aborted cell fails its suspended drives before they observe anything else";
-                    abort = &mut *rx => {
-                        abort_closed = true;
-                        Next::Aborted(abort.ok())
-                    }
-                    wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget) => Next::Wake(wake),
+        if let Some(ended) =
+            entry.begin_open_work(|| facet_root.clone().unwrap_or_else(|| scope.clone()))
+        {
+            released = Some(ended);
+        }
+        // The limit is for concurrent requests. Work the request left behind
+        // may last as long as the object does.
+        if released.is_some() && !entry.has_response_stream() {
+            drop(permit.take());
+        }
+        let wake = async {
+            let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget);
+            match released.as_mut() {
+                Some(released) => asyncrt::select_biased! {
+                    "work of an object that left memory ends before it observes anything else";
+                    _ = released => Next::Released,
+                    wake = wake => Next::Wake(wake),
                 },
-                None => Next::Wake(wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await),
+                None => Next::Wake(wake.await),
             }
+        };
+        let next = match abort_rx.as_mut() {
+            Some(rx) if !abort_closed => asyncrt::select_biased! {
+                "an aborted cell fails its suspended drives before they observe anything else";
+                abort = &mut *rx => {
+                    abort_closed = true;
+                    Next::Aborted(abort.ok())
+                }
+                next = wake => next,
+            },
+            _ => wake.await,
         };
         let (started, moves) = match next {
             Next::Wake(wake) => match wake {
@@ -4347,6 +4398,11 @@ async fn drive_cell_inner(
                     (started, worker.take_alarm_moves())
                 })
                 .await
+            }
+            Next::Released => {
+                entry.end_with_object();
+                abort_ops(&mut ops, &mut entry);
+                break;
             }
             // The abort sender went away without sending: no abort happened.
             // Re-wait; the receiver stays closed so this arm runs once.

@@ -575,6 +575,9 @@ struct Cell {
     /// The swap pump moves this cell even on the current generation, because
     /// its runtime cannot serve until the restart reopens its database.
     restart: bool,
+    /// The next swap of this cell does not wait for a safe point. Cleared with
+    /// `swapping`, and when the runtime starts.
+    restart_now: bool,
     /// A forced swap already cancelled this cell's activity. It asks once.
     swap_cancelled: bool,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -759,6 +762,7 @@ impl Default for Cell {
             generation: 0,
             swapping: false,
             restart: false,
+            restart_now: false,
             swap_cancelled: false,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -5468,6 +5472,7 @@ impl State {
                 cell.generation = generation;
                 // Every start opens the database again, so a pending restart is moot.
                 cell.restart = false;
+                cell.restart_now = false;
                 let next = self.cell_op(&id);
                 set_phase(
                     &mut self.occupied,
@@ -6084,9 +6089,9 @@ impl State {
     ///
     /// A cell that never reaches a safe point — a regular WebSocket, an
     /// endless request — is forced once the maximum age has passed, or at
-    /// once when its class is eager: its activity is cancelled, which is what
-    /// a Cloudflare deployment does to every object unconditionally. The
-    /// hibernatable sockets survive either way.
+    /// once when its class is eager or the application reset it: its activity
+    /// is cancelled, which is what a Cloudflare deployment does to every
+    /// object unconditionally. The hibernatable sockets survive either way.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
         // Before any announcement only a marked restart is stale.
         if self.draining || self.fenced || !self.node_authoritative() {
@@ -6135,7 +6140,7 @@ impl State {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
                 };
-                if !(forced_by_age || eager) || cell.swap_cancelled {
+                if !(forced_by_age || eager || cell.restart_now) || cell.swap_cancelled {
                     continue;
                 }
                 let requests = self
@@ -6283,8 +6288,9 @@ impl State {
 
     /// Mark a resident cell for the swap pump. A cell already on the swap
     /// path, or leaving residency, reopens its database without this.
-    fn restart_runtime(&mut self, id: &str) {
+    fn restart_runtime(&mut self, id: &str, now: bool) {
         if let Some(cell) = self.cells.get_mut(id) {
+            cell.restart_now |= now && matches!(cell.phase, Phase::Resident { .. });
             if matches!(cell.phase, Phase::Resident { .. })
                 && !cell.swapping
                 && !cell.quiescing
@@ -7900,6 +7906,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::AlarmObserved { now_mono_ms, .. }
         | Event::AlarmFinished { now_mono_ms, .. }
         | Event::LoadSampled { now_mono_ms, .. }
+        | Event::CellsBusy { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
     }
@@ -8098,9 +8105,16 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             &mut effects,
         ),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
-        Event::RestartRuntime { cell } => state.restart_runtime(&cell),
+        Event::RestartRuntime { cell, now } => state.restart_runtime(&cell, now),
         Event::EvictRequested { request, cell, .. } => {
             state.evict_requested(request, cell, &mut effects)
+        }
+        Event::CellsBusy { cells, now_mono_ms } => {
+            for id in cells {
+                if let Some(cell) = state.cells.get_mut(&id) {
+                    cell.last_used_mono_ms = now_mono_ms;
+                }
+            }
         }
         Event::LoadSampled { load, now_mono_ms } => {
             state.load_sampled(load, now_mono_ms, &mut effects)
@@ -8256,6 +8270,7 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     ) {
         cell.swapping = false;
         cell.swap_cancelled = false;
+        cell.restart_now = false;
     }
     match (
         phase_occupies_capacity(&cell.phase),

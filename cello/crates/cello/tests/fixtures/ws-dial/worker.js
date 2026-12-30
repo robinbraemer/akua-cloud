@@ -1,3 +1,4 @@
+// Not part of ryuzcorp/cello, added here. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): a dialed WebSocket returned as the response. Apache-2.0.
 import { DurableObject } from "cloudflare:workers";
 

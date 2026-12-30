@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): abort/drain conformance fixture. Apache-2.0.
 import { DurableObject, RpcStub, WorkerEntrypoint } from 'cloudflare:workers';
 
@@ -14,10 +15,14 @@ export class Reset extends DurableObject {
   async publish() {
     const ctx = this.ctx;
     publishedAbort = (reason) => ctx.abort(new Error(reason));
+    this.published = true;
     return 'published';
   }
   async ping() {
     return 'pong';
+  }
+  async remembers() {
+    return this.published === true;
   }
 }
 
@@ -43,12 +48,14 @@ export class Caller extends DurableObject {
     }
     const kept = await this.ctx.storage.get('ck');
     let resetState;
+    let remembers;
     try {
       resetState = await this.env.RESET.getByName('r').ping();
+      remembers = await this.env.RESET.getByName('r').remembers();
     } catch (error) {
       resetState = `${error.name}: ${error.message}`;
     }
-    return { abortError, kept, resetState };
+    return { abortError, kept, resetState, remembers };
   }
 }
 

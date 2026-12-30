@@ -1394,7 +1394,7 @@ pub async fn load_named_worker(
 pub async fn load_queue_consumer_attachment(
     bucket: &Bucket,
     queue: &str,
-) -> anyhow::Result<Option<crate::protocol::QueueConsumerDeployment>> {
+) -> anyhow::Result<Option<crate::protocol::QueueConsumerAttachment>> {
     let key = crate::protocol::queue_consumer_attachment_key(queue)
         .with_context(|| format!("invalid queue name {queue:?} in deployment manifest"))?;
     let Some((body, _)) = bucket.get(&key).await? else {
@@ -1403,7 +1403,7 @@ pub async fn load_queue_consumer_attachment(
     let attachment: crate::protocol::QueueConsumerAttachment = serde_json::from_slice(&body)
         .with_context(|| format!("decode queue consumer attachment {key}"))?;
     crate::protocol::validate_queue_consumer_attachment(queue, &attachment)?;
-    Ok(attachment.consumer)
+    Ok(Some(attachment))
 }
 
 pub async fn load_queue_consumer_worker(

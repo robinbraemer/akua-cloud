@@ -38,8 +38,12 @@ pub fn named(name: &str) -> String {
     APP.replace("Mein Laden", name)
 }
 
+fn storage() -> &'static str {
+    "http://testbed-bucket.orb.local:7070"
+}
+
 pub fn bucket_access(bucket: &str, secret: &str) -> String {
-    format!("AKUA_BUCKET={bucket} S3_ENDPOINT=http://testbed-bucket.orb.local:7070 AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=testbed-test AWS_SECRET_ACCESS_KEY={secret}")
+    format!("AKUA_BUCKET={bucket} S3_ENDPOINT={} AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=testbed-test AWS_SECRET_ACCESS_KEY={secret}", storage())
 }
 
 pub fn until(what: &str, limit: Duration, machine: &str, script: &str) {
@@ -53,7 +57,7 @@ pub fn until(what: &str, limit: Duration, machine: &str, script: &str) {
 
 /// What the bucket tells all servers to run.
 pub fn active(bucket: &str) -> String {
-    on("testbed-bucket", &format!("cat /srv/eimer/{}/deploy/current.json", bucket.trim_start_matches("s3://"))).unwrap()
+    on(LAPTOP, &format!("curl -fsS -m 5 --aws-sigv4 aws:amz:us-east-1:s3 -u testbed-test:testbed-test-geheim {}/{}/deploy/current.json", storage(), bucket.trim_start_matches("s3://"))).unwrap()
 }
 
 /// Machines as if `akua` had never been there.
@@ -61,7 +65,7 @@ pub fn wipe(machines: &[&str]) {
     for machine in machines {
         on(machine, "systemctl disable akua akua-cello.path akua-cello 2>/dev/null; systemctl kill -s KILL akua akua-cello 2>/dev/null
             systemctl stop akua akua-cello.path akua-cello offen besucher 2>/dev/null; systemctl reset-failed
-            rm -rf /opt/akua /var/lib/akua /etc/akua /etc/systemd/system/akua* /root/.config/akua /root/app /root/app2 /root/uhr; systemctl daemon-reload; userdel akua 2>/dev/null; true").unwrap();
+            rm -rf /opt/akua /var/lib/akua /etc/akua /etc/systemd/system/akua* /root/.config/akua-cloud /root/app /root/app2 /root/uhr; systemctl daemon-reload; userdel akua 2>/dev/null; true").unwrap();
     }
 }
 

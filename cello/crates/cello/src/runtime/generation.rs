@@ -333,18 +333,42 @@ impl DeploymentGraph {
                         // activation on its way, or to one that died halfway, and
                         // must not keep this node from what does count.
                         // It still tells that the queue has a consumer. When it names
-                        // the wrong one, the right one is looked for.
+                        // the wrong one or nobody, the right one is looked for.
                         let (None, Some(attached)) = (declared_by, attached) else {
                             continue;
                         };
-                        let named = generation.get_key_value(&attached.script_name);
-                        if named.is_none_or(|(_, pinned)| pinned.version != attached.version) {
-                            tracing::warn!(%queue, script = %attached.script_name, version = %attached.version, "queue attachment disagrees with the activated generation; the generation counts");
+                        let attached = attached.consumer;
+                        let named = attached
+                            .as_ref()
+                            .and_then(|consumer| generation.get_key_value(&consumer.script_name));
+                        if attached.as_ref().map(|consumer| &consumer.version)
+                            != named.map(|(_, pinned)| &pinned.version)
+                        {
+                            tracing::warn!(%queue, ?attached, "queue attachment disagrees with the activated generation; the generation counts");
                         }
-                        let others = generation.iter();
-                        let others = others.filter(|(script, _)| **script != attached.script_name);
+                        let others = generation
+                            .iter()
+                            .filter(|(script, _)| named.is_none_or(|(named, _)| *script != named));
                         for (script, pinned) in named.into_iter().chain(others) {
                             if loaded_scripts.contains_key(script) {
+                                continue;
+                            }
+                            // Only its manifest: this script may have nothing to
+                            // do with the queue, and one that is broken must not
+                            // keep the others from starting.
+                            let Some(manifest) = crate::deploy::read_identified_manifest(
+                                bucket,
+                                script,
+                                &pinned.version,
+                                &pinned.prefix,
+                            )
+                            .await?
+                            else {
+                                tracing::warn!(%queue, %script, version = %pinned.version, "no readable manifest; not the consumer of this queue");
+                                continue;
+                            };
+                            let mut consumers = manifest.queue_consumers.iter();
+                            if !consumers.any(|consumer| consumer.queue == queue) {
                                 continue;
                             }
                             let pointer = DeployPointer {
@@ -361,18 +385,16 @@ impl DeploymentGraph {
                                     .with_context(|| {
                                         format!("load consumer for queue {queue:?}")
                                     })?;
-                            let queues = consumed_queues(&loaded.options);
-                            if queues.contains(&queue) {
-                                loaded_scripts.insert(script.clone(), loaded.prefix.clone());
-                                loaded_consumers.insert(script.clone(), queues);
-                                dependencies.extend(dependencies_of(&loaded));
-                                cohosted.push(loaded);
-                                break;
-                            }
+                            loaded_scripts.insert(script.clone(), loaded.prefix.clone());
+                            loaded_consumers
+                                .insert(script.clone(), consumed_queues(&loaded.options));
+                            dependencies.extend(dependencies_of(&loaded));
+                            cohosted.push(loaded);
+                            break;
                         }
                         continue;
                     }
-                    let Some(consumer) = attached else {
+                    let Some(consumer) = attached.and_then(|attached| attached.consumer) else {
                         if let Some(script) = declared_by {
                             anyhow::bail!(
                                 "script {script:?} consumes queue {queue:?}, but the queue has no active consumer attachment; re-run `cello activate` (or `cello deploy` for a single script) to converge the queue attachments"

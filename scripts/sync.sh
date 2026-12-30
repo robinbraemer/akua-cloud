@@ -46,7 +46,7 @@ echo "$changed" | awk '$1 == "M" && /\.(rs|js)$/ { print $2 }' | while read -r f
   cat "$work/file" > "$work/cello/$file"
 done
 echo "$changed" | awk '$1 == "A" && /\.(rs|js)$/ { print $2 }' | while read -r file; do
-  { echo "// Not part of ryuzcorp/cello, added here. See MODIFICATIONS.md."; grep -vE '^// Written by Ryuz Corp' "$work/cello/$file"; } > "$work/file"
+  { echo "// Not part of ryuzcorp/cello, added here. See MODIFICATIONS.md."; grep -vE '^// (Written by Ryuz Corp|Not part of ryuzcorp)' "$work/cello/$file"; } > "$work/file"
   cat "$work/file" > "$work/cello/$file"
 done
 {

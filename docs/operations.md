@@ -25,7 +25,7 @@ The JSON has `state`, `summary`, `apps`, `may_lose_a_server`, `servers` and `tod
 | `akua open [APP] [--port N] [--no-browser]` | your machine | Opens an app through an encrypted connection |
 | `akua invite` | your machine | Prints the command for one more machine |
 
-`AKUA_HOME` chooses the folder for keys and data on your machine. The default is `~/.config/akua`.
+`AKUA_HOME` chooses the folder for keys and data on your machine. The default is `~/.config/akua-cloud`.
 
 ## Machines
 
@@ -53,6 +53,14 @@ Run the new `akua` on each machine with `sudo ./akua up`, one after another. It 
 
 On the Mac, run `akua up` with the new program.
 
+## What goes by itself
+
+- **Old states go after 30 days.** Whenever an object moves or its machine restarts, it begins a new set of files in the storage. The old set stays for 30 days. Then the machine that owns the object deletes it, and only after it has checked that the new one is complete. The last one before always stays. This keeps the storage from growing without end. It is not an undo: there is no command that goes back to an older state yet.
+- **Objects fall asleep after 2 minutes** in which nobody asks them and nothing is left to do, much as on Cloudflare. What an object only keeps in a variable is gone then, what it stored stays. The next request wakes it, in about a millisecond in our measurement. WebSockets with the hibernation API stay open, and alarms ring.
+- **An object with open work stays awake:** a `waitUntil()`, a timer, a `fetch()`, a call to somebody else. Each keeps it awake for at most 15 minutes from its own start. For anything longer, or anything that comes back, use an alarm. If work ends because its object had to leave memory, the log says so.
+
+You set none of this. The rules come with the program, also for a cloud you already have: on the Mac when it starts next, on Linux with the next `sudo ./akua up`.
+
 ## The bucket
 
 This chapter is about clouds of several Linux machines, and only for now: the [next step](status.md#roadmap) is that the machines keep everything themselves. Until then they agree through the bucket, so it matters more than any single machine.
@@ -70,7 +78,7 @@ This chapter is about clouds of several Linux machines, and only for now: the [n
 | A machine stays in "starting" | `journalctl -u akua-cello` there, most often the bucket or a full disk |
 | `akua up` complains about the bucket | Address, keys, and whether the bucket can [write conditionally](https://cello.ryuzcorp.com/guides/storage) |
 | A deploy is refused | The reason is in the message. Nothing has changed, the old version runs |
-| `akua up` on the Mac does not start | `tail ~/.config/akua/cloud/log` |
+| `akua up` on the Mac does not start | `tail ~/.config/akua-cloud/cloud/log` |
 | Port 4400 is taken | `akua open --port 4401` |
 
 A full disk was tested on the Mac: nothing is confirmed while it is full, and the cloud returns by itself once there is space, with everything that was confirmed.
@@ -79,10 +87,10 @@ A full disk was tested on the Mac: nothing is confirmed while it is full, and th
 
 | | Mac | Linux |
 | --- | --- | --- |
-| Key and list of servers | `~/.config/akua/key`, `servers` | `/var/lib/akua/key`, `cloud.json` |
-| Data | `~/.config/akua/cloud/` | the bucket, with working copies in `/var/lib/akua/cello` |
+| Key and list of servers | `~/.config/akua-cloud/key`, `servers` | `/var/lib/akua/key`, `cloud.json` |
+| Data | `~/.config/akua-cloud/cloud/` | the bucket, with working copies in `/var/lib/akua/cello` |
 | Settings with the keys of the bucket | none | `/etc/akua/cello.env` |
-| Programs | `~/.config/akua/cloud/programm/` | `/opt/akua/` |
-| Log | `~/.config/akua/cloud/log` | `journalctl -u akua -u akua-cello` |
+| Programs | `~/.config/akua-cloud/cloud/programm/` | `/opt/akua/` |
+| Log | `~/.config/akua-cloud/cloud/log` | `journalctl -u akua -u akua-cello` |
 
-Keep a copy of your key (`~/.config/akua/key`). It is the only one that may command your cloud, and there is no second way in yet.
+Keep a copy of your key (`~/.config/akua-cloud/key`). It is the only one that may command your cloud, and there is no second way in yet.

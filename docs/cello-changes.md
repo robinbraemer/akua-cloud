@@ -16,9 +16,30 @@ The rule for every change: behave like Cloudflare, stay small, bring a test. The
 - `cello activate --expect` makes versions count only if nobody else changed them in between.
 - `POST /reload` names the version of every script, and does nothing if there is nothing new.
 
+**Losses we found and fixed**
+
+These came up when we compared cello with today's [Litestream](https://github.com/benbjohnson/litestream), whose way of copying SQLite it follows, and when we tried what happens if things go wrong. We made them happen in tests, we have not met them in use.
+
+- **Deleting old states took current ones along.** An object starts a new epoch, a folder of its own in the storage, whenever its machine restarts or it moves. With `file://` as bucket, deleting epoch 1 also deleted epochs 10 to 19, because the names begin the same. In our test 396 of 660 confirmed writes were gone. S3 is not affected. The deleting is off in cello unless you ask for it. akua does.
+- **An object that had left memory could wake up with an old file** after a crash or a power cut: 74 of 120 writes missing in one test, 132 of 400 in another. A local file now counts only if it was complete, and after a restart only if cello stopped in good order.
+- **A clean stop, then a power cut:** the files on the disk could be older than cello believed, and new writes were lost later. The note "stopped in good order" now counts only until the machine boots again (Litestream #1344).
+- **A full state could miss writes** when the log on the disk had jumped back. We found it in the code and never reached it in a running cloud (Litestream #1547).
+- **A file that is too short** ended the whole process instead of failing one request (Litestream #1431).
+- **A queue could stay without its reader** because of an empty entry or some other broken app.
+
+The power cuts were staged: we took away the files that could be missing afterwards. We have not pulled a real plug for this.
+
+**Objects that sleep, and work that is still open**
+
+- cello can let objects fall asleep, but did not look whether they still worked on something. Now a `waitUntil()`, a timer, a `fetch()`, a TCP connection or a call keeps its object awake, each for at most 15 minutes from its start. That is [Cloudflare's rule](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/), here for every compatibility date.
+- Work in an object no longer ends after 30 seconds. That is the limit of a Worker, not of an object.
+- Work that has to end all the same leaves a line in the log of the app.
+- One object may have 5,000 answered requests with something still open. Past that it answers 503, so that an app with a leak does not take the memory of its neighbours.
+- After a late `ctx.abort()`, for example from a timer, the next request gets a fresh object. Before, every request after it failed.
+
 **On a single machine**
 
-- A cloud of its own with a file as bucket (`file://…`), which survives a power cut on a Mac.
+- A cloud of its own with a file as bucket (`file://…`). On a Mac, a write counts only once the drive itself has it, so it should survive a power cut. We have not tried a real one.
 - cello ends when the program that started it ends, also on a Mac.
 
 **Restarts**

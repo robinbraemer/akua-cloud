@@ -21,7 +21,7 @@ On a Mac with Apple silicon, one command is enough. On Linux a cloud needs a buc
 akua up
 ```
 
-This starts akua in the background, without root, and akua starts cello. Everything listens on `127.0.0.1` only and lives in `~/.config/akua`. Run it again whenever you like: what runs already is left alone. After a restart of the Mac, run it once more.
+This starts akua in the background, without root, and akua starts cello. Everything listens on `127.0.0.1` only and lives in `~/.config/akua-cloud`. Run it again whenever you like: what runs already is left alone. After a restart of the Mac, run it once more.
 
 ```sh
 akua deploy examples/guestbook
@@ -112,7 +112,7 @@ Build `akua` on one of them with `sh scripts/build.sh` and copy the file `akua/t
 **1. On your machine, ask for the first command.** Each `AKUA_HOME` steers one cloud. Give this one a folder of its own, and set it in every terminal in which you mean it:
 
 ```sh
-export AKUA_HOME=~/.config/akua-machines
+export AKUA_HOME=~/.config/akua-cloud-machines
 akua
 ```
 

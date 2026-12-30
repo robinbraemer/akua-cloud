@@ -102,7 +102,7 @@ Private networks, a front door for the public, containers and even Kubernetes ar
 **Before you rely on it:**
 
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
-- **Several machines still need a bucket at R2 or S3.** What lies in it is not encrypted yet, so put nothing in there that must not leak. An experiment without a bucket went well, but it is [not built in yet](docs/status.md#measurements).
+- **Several machines still need a bucket at R2 or S3.** What lies in it is not encrypted yet, so put nothing in there that must not leak. Doing without it is the [next step](docs/status.md#roadmap).
 - **The program still speaks German.** We're on it.
 
 All of it, with limits and numbers: [status](docs/status.md).

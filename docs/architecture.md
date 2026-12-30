@@ -40,6 +40,8 @@ A Durable Object lives on exactly one machine at a time and has its own SQLite d
 
 **Today** several machines also share a bucket at R2 or S3. Finished files go there, and it is the referee that says which machine owns which object. **Next** the machines do both by themselves, and the bucket turns into a copy you may have. Your apps will not notice the difference.
 
+What nobody needs gives its memory back: after 2 minutes without a request and without open work, the JavaScript of an object leaves memory, and its database stays open on the disk. States that a newer one replaced are deleted after 30 days. [The details](operations.md#what-goes-by-itself).
+
 ## A request
 
 <p>

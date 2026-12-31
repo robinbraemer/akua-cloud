@@ -9,7 +9,7 @@ This page is for a **Mac with Apple silicon**. On Linux a cloud needs a storage 
 There is no download yet. You need [Rust](https://rustup.rs) and a C compiler (`xcode-select --install`).
 
 ```sh
-git clone git@github.com:robinbraemer/akua-cloud.git && cd akua-cloud
+git clone https://github.com/robinbraemer/akua-cloud.git && cd akua-cloud
 sh scripts/build.sh
 export PATH="$PWD/akua/target/release:$PATH"
 ```

@@ -19,7 +19,7 @@ Every command takes `--help`. `akua --version` prints the version. The program s
 ## `akua`
 
 ```sh
-akua            # what runs, may a machine fail, what is there to do
+akua            # what is running, whether a machine can fail, what to do next
 akua --json     # the same for programs and agents
 ```
 

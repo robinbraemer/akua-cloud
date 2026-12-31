@@ -3,7 +3,7 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/hero-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/hero-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
-  <img width="100%" src="docs/images/hero.svg" alt="You already own a cloud. Switch it on. At the bottom are your machines, from a small computer on a desk to a rack, all with the same program. A big switch, akua up, is on. Above them stands one cloud, and in it are your apps: a shop, a team chat, orders. Two more, access and scaling, will manage the cloud itself. They are dashed, because they are still coming.">
+  <img width="100%" src="docs/images/hero.svg" alt="You already own a cloud. Switch it on. At the bottom are your machines, from a small computer on a desk to a rack, all with the same program. A big switch, akua up, is on. Above them stands one cloud, and in it are your apps, for example a shop, a team chat, orders. Two more, access and scaling, will manage the cloud itself. They are dashed, because they are still coming.">
 </picture>
 </p>
 
@@ -15,11 +15,9 @@ akua deploy  # your app runs in it
 akua open    # see it in your browser
 ```
 
-**To try it today:** one Mac with Apple silicon is a whole cloud, without any account. Several machines have to run Linux for now and share a storage bucket at R2 or S3. It runs apps written in JavaScript, no Docker images yet.
+**To try it today:** one Mac with Apple silicon is a whole cloud, and your data stays on it. Several machines have to run Linux and share a rented storage bucket at R2 or S3 for now. Your data is in there too, and not encrypted yet. Apps are written in JavaScript, no Docker images yet.
 
-*Early days: made for trying out, not for production yet. [Where it stands](#where-it-stands). This sign, or a dashed line in a picture, means planned, not working yet:* <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle">
-
-A cloud used to be a place you rent. Now it's a program you start. Write your apps the way you do for Cloudflare Workers, and change them whenever you like, by hand or by asking your AI agent.
+*Early days: made for trying out, not for production yet. [Where it stands](#where-it-stands). Two signs mark what is not in akua yet:* <img src="docs/images/tried.svg" alt="tried" height="18" align="absmiddle"> *ran in an [experiment](docs/status.md#tried-in-experiments),* <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> *is planned.*
 
 ## Go on, pull the plug.
 
@@ -36,11 +34,11 @@ Sharks almost never bite internet cables. People trip over them all the time. So
 
 **And the data?** While two machines run, an order only counts as confirmed once both have it. So whichever one is left already holds everything, and there is nothing to restore. Switch the other one back on, and it joins again by itself.
 
-This was one run on two virtual machines, not a real power cut yet. Losing both at once, or a damaged disk, is too much today: then confirmed orders can be missing. [What happens in a failure](docs/architecture.md#a-failure) · [How we measured](docs/status.md#measurements)
+This was one run on two virtual machines, not a real power cut yet. If both go down at once, or a disk gets damaged, confirmed orders can still be lost today. [What happens in a failure](docs/architecture.md#a-failure) · [How we measured](docs/status.md#measurements)
 
 ## What you get
 
-**An app is a folder.** This is a whole one, next to a line of [settings](docs/getting-started.md#5-write-your-own). `akua deploy` puts it into your cloud, and only you can open it.
+**An app is a folder.** You write it the way you do for Cloudflare Workers. This is a whole one, next to one line of [settings](docs/getting-started.md#5-write-your-own). `akua deploy` puts it into your cloud, and only you can open it.
 
 ```js
 export default {
@@ -60,40 +58,40 @@ export class Counter extends DurableObject {
 }
 ```
 
-**An app can serve the others.** Then it's a service, and you can write one before lunch. [Our database](examples/database) has about ten lines, and with it every app can have as many databases as it likes.
+**An app can serve the others.** Then it's a service, and you can write one before lunch. [Our database service](examples/database) is about ten lines of code, and it gives every app as many databases as it likes.
 
 ```js
 await env.DB.query("orders", "INSERT INTO orders (item) VALUES (?)", "one cloud");
 ```
 
-**Your agent finds its way.** It uses the same five commands as you, and `akua --json` tells it what runs and what is to do.
+**Your agent finds its way.** It uses the same commands as you, and it can ask your cloud how things are.
 
 ```sh
-akua --json   # what runs, may a machine fail, what is there to do
+akua --json   # what is running, whether a machine can fail, what to do next
 ```
 
 All of this runs today.
 
 ## How it works
 
-There are only two things in it: a few primitives, and apps.
+There are only two things in it: a few primitives, and apps. The apps in the picture are examples. akua comes with none of them, but there are [three small ones](examples) to start from.
 
 <p>
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/layers-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/layers-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/layers-dark.svg">
-  <img width="100%" src="docs/images/layers.svg" alt="Three layers. At the bottom a few primitives: run code, keep data, connect machines. On top the apps people use: a shop, a team chat, orders. In between, dashed because they are still coming, the apps that manage the cloud itself: releases, access, scaling.">
+  <img width="100%" src="docs/images/layers.svg" alt="Three layers. At the bottom a few primitives: run code, keep data, connect machines. On top the apps people use: a shop, a team chat, orders. These are only examples. In between are the apps that manage the cloud itself. One of them, releases, ran in an experiment. Access and scaling are dashed, because they are still coming.">
 </picture>
 </p>
 
 **The primitives** run code, keep data and connect machines. Everything leans on them, so there are few of them and they rarely change. Every machine has them all, and none is in charge.
 
-**Everything else is meant to be an app.** Some are for people: the shop, the team chat. Others will manage the cloud itself: who may do what, how a new version goes live, when to add a server. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> You will get simple ones that work from the start, and you will be able to change or replace every one. [Look inside](docs/architecture.md)
+**Everything else is meant to be an app.** Some are for people: the shop, the team chat. Others will manage the cloud itself: who may do what, how a new version goes live, when to add a server. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> You will get simple ones that work from the start, and you will be able to change or replace each of them. [Look inside](docs/architecture.md)
 
 ## One sentence is enough
 
-<img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Say you want to see every new version before your visitors do. You will tell your agent, once:
+Say you want to see every new version before your visitors do. You will tell your agent, once:
 
 > From now on, show me every new version first.
 
@@ -102,44 +100,37 @@ There are only two things in it: a few primitives, and apps.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/change-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/change-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/change-dark.svg">
-  <img width="100%" src="docs/images/change.svg" alt="You tell your agent: from now on, show me every new version first. It adds two lines to releases.js, the app that handles every new version. It shows you the new guestbook. You say yes, and it goes live. Dashed, because this is still coming.">
+  <img width="100%" src="docs/images/change.svg" alt="You tell your agent: from now on, show me every new version first. It adds two lines to releases.js, the app that handles every new version. It shows you the new guestbook. You say yes, and it goes live. The app in the middle ran in an experiment. The rest is dashed, because it is still coming.">
 </picture>
 </p>
 
 Two lines will change in one small app, and your whole cloud will behave differently. No feature request, no waiting for us.
 
+<img src="docs/images/tried.svg" alt="tried" height="18" align="absmiddle"> The app in the middle ran in an experiment. It showed a preview, waited for the yes, and only then went live, even though we killed it while it was waiting. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Still missing: the real switch to live, and a yes that only you can give.
+
 ## What becomes possible
 
-We won't build all of this into akua. Most of it will be apps: take one, change it, or write your own.
-
-**Your own GitHub.** <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Your code will live next to the app. When you push, an app of yours will build it, test it and show a preview. Your team works another way? Change that app.
-
-<p>
-<picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/code-narrow-dark.svg">
-  <source media="(max-width: 600px)" srcset="docs/images/code-narrow.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.svg">
-  <img width="100%" src="docs/images/code.svg" alt="You push a commit. An app called push.js builds and tests it and makes a preview for the branch. On your team's own page every branch is listed: main is live, new-prices has a preview, dark-mode has a failing test. Dashed, because this is still coming.">
-</picture>
-</p>
-
-**And six more** that we can't wait to see:
+Most of this will not be part of akua. It will be apps: take one, change it, or write your own.
 
 <p>
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/possible-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/possible-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/possible-dark.svg">
-  <img width="100%" src="docs/images/possible.svg" alt="Six things your cloud could do, all of them still coming. Start on your laptop: add a server when it grows, then take the laptop out. Self-ordering servers: two more on a busy night, gone in the morning. Kubernetes that sleeps: a whole cluster that wakes up when you need it. Your software in your customer's cloud: you propose the update, they say yes. Yesterday's error, again: with the code and data of that moment. One private network: the laptop, the office and the servers, as if in one room.">
+  <img width="100%" src="docs/images/possible.svg" alt="Four things your cloud could do. Your own GitHub (ran in an experiment): Push, and an app tests it and shows a preview. Every branch got its own preview, and main went live only after a yes. Private networks (ran in an experiment): One for the shop, another for the office. Two networks with the same addresses shared two machines and stayed apart. Yesterday's error, again (coming): With the code and the data of that moment. When an object moves, its old state is already kept for 30 days. A finer history is missing. Start on your laptop (coming): Add servers when it grows, then take the laptop out. In an experiment, a small cloud moved from one Linux machine to another, with all its data.">
 </picture>
 </p>
+
+[What exactly ran](docs/status.md#tried-in-experiments), and what those experiments don't show.
+
+Further out: <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Postgres, Kubernetes that sleeps when nobody needs it, and servers that an app rents on a busy night. [Roadmap](docs/status.md#roadmap)
 
 ## Try it yourself
 
 There is no download yet, so you build it once, on a Mac with Apple silicon. You need [Rust](https://rustup.rs) and the Xcode command line tools. It took us about seven minutes and 3 GB of disk, because a JavaScript engine is part of it.
 
 ```sh
-git clone git@github.com:robinbraemer/akua-cloud.git && cd akua-cloud
+git clone https://github.com/robinbraemer/akua-cloud.git && cd akua-cloud
 sh scripts/build.sh
 export PATH="$PWD/akua/target/release:$PATH"
 
@@ -148,26 +139,28 @@ akua deploy examples/guestbook
 akua open guestbook
 ```
 
-That is a whole cloud, with storage that survives a crash. No account, no questions. [Getting started](docs/getting-started.md) goes on from here, up to an app of your own. For more than one machine: [step by step](docs/guides/machines.md).
+That is a whole cloud, with storage that survives a crash. akua asks for no account. [Getting started](docs/getting-started.md) goes on from here, up to an app of your own. For more than one machine: [step by step](docs/guides/machines.md).
 
 ## Where it stands
 
-| What you have | What you can do with it |
+| What about | Today |
 | --- | --- |
-| **One Mac** with Apple silicon | A whole cloud, today |
-| **Several Linux machines** and a bucket at R2 or S3 | One cloud that survives a dead machine, today. Tried on ARM virtual machines, with a small S3 server of our own |
-| **A Mac and Linux machines** together | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Today each is a cloud of its own |
-| **Several machines, no bucket** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Your own disks as the only storage. This is what we work on now |
+| **One Mac** with Apple silicon | A whole cloud |
+| **Several Linux machines** and a bucket at R2 or S3 | One cloud that survives a dead machine. Tested on ARM virtual machines, with a small S3 server of our own |
+| **A Mac and Linux machines** together | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> For now each is a cloud of its own |
+| **Several machines, no bucket** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Your own disks as the only storage. We are working on it now |
 | **A Raspberry Pi** | Nobody has tried it yet |
 | **Docker images** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Containers, as an app on top |
-| **Visitors from the internet** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> A public address. Today only you can open your apps |
+| **Visitors from the internet** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> A public address. For now only you can open your apps |
+| **Passwords and API keys** for your apps | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> There is no safe place for them yet |
+| **A backup** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> One command. For now you [copy a folder](docs/guides/backup.md) on a Mac |
 
 **Before you rely on it:**
 
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
 - **Confirmed writes can still get lost** in a few cases we know. The worst two: two machines go down together, or the data on the disk of one gets damaged. [All of them](docs/status.md#known-limits).
 - **A machine that was once part of your cloud cannot be shut out.** [What that means](docs/security.md#known-gaps).
-- **What lies in the bucket is not encrypted yet.** Put nothing in there that must not leak.
+- **The bucket is not encrypted yet.** With several machines, all your data is in there. Don't put in anything that must not leak.
 - **The program still speaks German.** We're on it.
 
 What works, what comes next and every number: [status](docs/status.md).

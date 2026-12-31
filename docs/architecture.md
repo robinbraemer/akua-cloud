@@ -29,7 +29,7 @@ akua and cello are two processes, so that one can restart or crash without the o
 </picture>
 </p>
 
-## What belongs into the base
+## What belongs in the base
 
 Only what must be there before a script can run. Three questions decide it:
 
@@ -80,6 +80,10 @@ A Durable Object lives on exactly one machine at a time and has its own SQLite d
 Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. This keeps a machine that was only cut off, not dead, from writing to an object that has moved on. Two [gaps](status.md#known-limits) are known: a machine that was frozen for a while, and one whose clock is wrong.
 
 The other machine first adds the writes it kept as a copy, then continues. Requests that arrive in between wait.
+
+**Does it still accept writes when only one is left?** Yes. In [our test](status.md#measurements) orders went on after the pause. There is no second machine to hold a copy now, so each write waits until the bucket has it, which is slower. Until the other one is back, nothing else may fail.
+
+**What is where?** With several machines, the bucket holds everything: the code of your apps, their settings, all data, and who owns what. The disk of each machine holds a working copy of the objects that live there, and the newest writes of its neighbour until they have reached the bucket. On a single Mac there is no bucket, and everything is on its disk.
 
 No machine leads. Today the lease and the count are in the bucket, which is why it must support conditional writes. The price: without the bucket the machines do not dare to continue. See [about the bucket](guides/machines.md#about-the-bucket).
 

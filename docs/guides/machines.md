@@ -17,7 +17,7 @@ For now this is a cloud of its own. It does not take over what you started on a 
 
 - **Linux machines** with systemd and root. We test on ARM (arm64). x86-64 should build the same way, but nobody has tried it yet.
 - **UDP port 7443** open between them, and from the machine you type on. No other port.
-- **A bucket that can write conditionally**, with an access key for only this bucket. Amazon S3 and Cloudflare R2 can. [Backblaze B2, Hetzner and DigitalOcean Spaces cannot](https://cello.ryuzcorp.com/guides/storage), and akua refuses them. We tested with a small S3 server of our own, not with a real provider yet. **What lies in the bucket is not encrypted**, see [security](../security.md#known-gaps).
+- **A bucket that can write conditionally**, with an access key for only this bucket. Amazon S3 and Cloudflare R2 can. [Backblaze B2, Hetzner and DigitalOcean Spaces cannot](https://cello.ryuzcorp.com/guides/storage), and akua refuses them. We tested with a small S3 server of our own, not with a real provider yet. **The bucket is not encrypted**, see [security](../security.md#known-gaps).
 - **A clock that is right** on each of them, for example with `systemd-timesyncd` or `chrony`. If one is seconds ahead, readers can get [old values](../status.md#known-limits).
 - **akua on each of them.** Build it on one with `sh scripts/build.sh` and copy `akua/target/release/akua` to the others.
 

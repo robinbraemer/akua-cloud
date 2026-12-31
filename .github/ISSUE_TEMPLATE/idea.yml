@@ -17,4 +17,4 @@ body:
     id: app
     attributes:
       label: Could it be an app?
-      description: "What an app can do does not go into akua. What would the app be missing? See [the three questions](https://github.com/robinbraemer/akua-cloud/blob/main/docs/architecture.md#what-belongs-into-the-base)."
+      description: "What an app can do does not go into akua. What would the app be missing? See [the three questions](https://github.com/robinbraemer/akua-cloud/blob/main/docs/architecture.md#what-belongs-in-the-base)."

@@ -1,30 +1,52 @@
-// Apps as windows, and what is in them. What does not exist yet is dashed.
+// Apps as windows, and what is in them. Solid works today. Pale ran in an experiment, dashed is planned.
 import { at, box, dot, line, onFront, poly, rect, width, write, type Look } from "./kit";
 
 export const quiet = (c: Look) => (c.name === "light" ? "#5f6977" : c.soft);
 export const tint = (c: Look) => (c.name === "light" ? "#e3ebff" : "#24315c");
 export const deep = (c: Look) => (c.name === "light" ? "#0f43bd" : "#a9c2ff");
+export type Stage = "today" | "tried" | "coming";
 export type Content = (c: Look) => string;
 
 /** A window that stands upright, 126 wide, with a name one can read from afar. `s` scales it. */
 export const WIDE = 126;
-export const pane = (c: Look, x: number, y: number, z: number, name: string, content: Content, s: number, coming = false, h = 78) => {
-  const b = WIDE;
+export const pane = (
+  c: Look,
+  x: number,
+  y: number,
+  z: number,
+  name: string,
+  content: Content,
+  s: number,
+  stage: Stage = "today",
+  h = 78,
+) => {
+  const b = WIDE,
+    now = stage === "today",
+    tried = stage === "tried";
   const face = onFront(
     x,
     y + 6,
     z + h * s,
-    `<g transform="scale(${s})">${rect(0, 0, b, 21, c.blue, 0, coming ? 'opacity=".12"' : "")}${[0, 1, 2].map((i) => dot(8 + i * 6.2, 10.5, 1.8, coming ? c.blue : "#ffffff", 'opacity=".75"')).join("")}${write(name, 30, 14.8, 13, coming ? deep(c) : "#ffffff", "i6")}${content(c)}</g>`,
+    `<g transform="scale(${s})">${rect(0, 0, b, 21, c.blue, 0, now ? "" : `opacity="${tried ? 0.24 : 0.12}"`)}${[0, 1, 2].map((i) => dot(8 + i * 6.2, 10.5, 1.8, now ? "#ffffff" : c.blue, 'opacity=".75"')).join("")}${write(name, 30, 14.8, 13, now ? "#ffffff" : deep(c), "i6")}${content(c)}</g>`,
   );
-  if (!coming)
-    return box(c, x, y, z, b * s, 6, h * s, { front: c.card, side: c.blueSide, top: c.blueTop, edge: c.blue, highlight: "" }) + face;
+  if (now) return box(c, x, y, z, b * s, 6, h * s, { front: c.card, side: c.blueSide, top: c.blueTop, edge: c.blue, highlight: "" }) + face;
   const edge = [at(x, y + 6, z), at(x + b * s, y + 6, z), at(x + b * s, y + 6, z + h * s), at(x, y + 6, z + h * s)];
-  return poly(edge, c.card) + face + poly(edge, "none", c.blue, 2.2, 'stroke-dasharray="7 5"');
+  return poly(edge, c.card) + face + poly(edge, "none", c.blue, 2.2, tried ? "" : 'stroke-dasharray="7 5"');
 };
-/** The one sign for everything that is not there yet. It is explained in the first picture. */
-export const coming = (c: Look, x: number, y: number, size: number, rows: readonly string[] = ["coming"]) =>
-  rect(x, y - size * 0.86, size * 1.7, size * 1.1, c.card, 4, `stroke="${c.blue}" stroke-width="1.8" stroke-dasharray="5 4"`) +
+/** The signs for what is not in akua yet. They mean the same everywhere. */
+export const sign = (c: Look, x: number, y: number, size: number, stage: "tried" | "coming", rows: readonly string[]) =>
+  rect(x, y - size * 0.86, size * 1.7, size * 1.1, c.card, 4) +
+  rect(
+    x,
+    y - size * 0.86,
+    size * 1.7,
+    size * 1.1,
+    stage === "tried" ? tint(c) : "none",
+    4,
+    `stroke="${c.blue}" stroke-width="1.8"${stage === "tried" ? "" : ' stroke-dasharray="5 4"'}`,
+  ) +
   rows.map((row, i) => write(row, x + size * 2.2, y + i * size * 1.3, size, quiet(c), "i5")).join("");
+export const TRIED = "ran in an experiment";
 
 export const shop: Content = (c) =>
   [0, 1, 2]
@@ -129,32 +151,6 @@ export const shown: Content = (c) =>
   rect(24, 61.8, 52, 2.4, c.soft, 1) +
   rect(82, 78, 38, 16, c.blue, 7) +
   write("Yes.", 101 - width("Yes.", 9.6, "i6") / 2, 89.5, 9.6, "#ffffff", "i6");
-export const pushed: Content = (c) =>
-  line(
-    [
-      [15, 36],
-      [15, 84],
-    ],
-    c.faint,
-    1.6,
-  ) +
-  ["First version", "Free shipping", "Try new prices"]
-    .map((text, i) => {
-      const y = 35 + i * 24.5,
-        last = i === 2;
-      return (
-        (last ? rect(5, y - 10, 116, 20, tint(c), 4) : "") +
-        dot(15, y, 4, last ? c.blue : c.faint) +
-        write(text, 26, y + 3.4, 9.8, last ? deep(c) : c.soft, last ? "i6" : "i5")
-      );
-    })
-    .join("");
-export const reacts: Content = (c) =>
-  write("push {", 9, 36, 9, c.soft, "m") +
-  ["build it", "test it", "show a preview"]
-    .map((text, i) => rect(5, 41 + i * 15, 116, 13, tint(c), 3) + write(text, 14, 50.6 + i * 15, 9, deep(c), "m"))
-    .join("") +
-  write("}", 9, 94, 9, c.soft, "m");
 export const branches: Content = (c) =>
   (
     [

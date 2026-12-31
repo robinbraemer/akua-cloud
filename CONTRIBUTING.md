@@ -40,7 +40,7 @@ cello has tests of its own, see [its guide](cello/CONTRIBUTING.md).
 ## What we look for
 
 - **Like Cloudflare.** We look at how Cloudflare does it first, and differ only for a good reason.
-- **A script instead of a feature.** If an app can do it, it does not belong into the base. [The three questions](docs/architecture.md#what-belongs-into-the-base)
+- **A script instead of a feature.** If an app can do it, it does not belong in the base. [The three questions](docs/architecture.md#what-belongs-in-the-base)
 - **One test that uses it like a person would,** for every feature.
 - **Numbers with a story.** How it was measured, how often, and what it does not prove.
 - **Small and simple before complete.**

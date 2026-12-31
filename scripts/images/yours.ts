@@ -1,6 +1,6 @@
 // Two pictures about changing your cloud: the three layers, and three windows one after another.
 import { at, box, floor, group, led, line, n, onFront, picture, rect, width, write, type Look } from "./kit";
-import { asked, branches, changed, chat, coming, pane, pushed, quiet, reacts, rows, sales, shop, shown, type Content } from "./windows";
+import { asked, changed, chat, pane, quiet, rows, sales, shop, shown, sign, TRIED, type Content, type Stage } from "./windows";
 
 const spot = (x: number, y: number, rx: number, ry: number) => {
   const [a, b] = at(x, y);
@@ -9,17 +9,17 @@ const spot = (x: number, y: number, rx: number, ry: number) => {
 
 const B = 700,
   T = 150;
-const row = (c: Look, list: readonly (readonly [string, Content])[], ahead = false) =>
-  list.map(([name, inside], i) => pane(c, 20 + i * 228, 62, 0, name, inside, 1.62, ahead)).join("");
+const row = (c: Look, list: readonly (readonly [string, Content, Stage?])[]) =>
+  list.map(([name, inside, stage], i) => pane(c, 20 + i * 228, 62, 0, name, inside, 1.62, stage)).join("");
 const people3 = [
   ["shop", shop],
   ["team chat", chat],
   ["orders", sales],
 ] as const;
 const managing = [
-  ["releases", rows("New version?", "Show Ana first.", "Live after a yes.")],
-  ["access", rows("Who may do what?", "Ana: everything.", "Agent: the shop.")],
-  ["scaling", rows("Getting busy?", "Add a server.", "Quiet? Remove it.")],
+  ["releases", rows("New version?", "Show Ana first.", "Live after a yes."), "tried"],
+  ["access", rows("Who may do what?", "Ana: everything.", "Agent: the shop."), "coming"],
+  ["scaling", rows("Getting busy?", "Add a server.", "Quiet? Remove it."), "coming"],
 ] as const;
 const slab = (c: Look, h: number) => floor(c, 0, 0, B, T, h);
 const blueSlab = (c: Look) =>
@@ -65,7 +65,7 @@ const posts = (c: Look, down: number) =>
     })
     .join("");
 const texts = [
-  [["Your apps"], ["What people use."]],
+  [["Your apps"], ["What people use, for example."]],
   [
     ["Apps that manage", "your cloud"],
     ["They decide how it behaves.", "You can change every one."],
@@ -73,7 +73,7 @@ const texts = [
   [["A few primitives"], ["Small, and they stay put."]],
 ] as const;
 export const layersTitle =
-  "Three layers. At the bottom a few primitives: run code, keep data, connect machines. On top the apps people use: a shop, a team chat, orders. In between, dashed because they are still coming, the apps that manage the cloud itself: releases, access, scaling.";
+  "Three layers. At the bottom a few primitives: run code, keep data, connect machines. On top the apps people use: a shop, a team chat, orders. These are only examples. In between are the apps that manage the cloud itself. One of them, releases, ran in an experiment. Access and scaling are dashed, because they are still coming.";
 const says = (c: Look, i: number, x: number, y: number, g: number) => {
   const [head, more] = texts[i]!;
   return (
@@ -81,14 +81,14 @@ const says = (c: Look, i: number, x: number, y: number, g: number) => {
       .map((text, k) => write(text, x, y + g * k * 1.12, g, i === 1 ? (c.name === "light" ? c.blue : c.blueTop) : c.ink, "i6", -0.02))
       .join("") +
     more.map((text, k) => write(text, x, y + g * (1.25 + (head.length - 1) * 1.12 + k * 0.92), g * 0.68, quiet(c), "i4")).join("") +
-    (i === 1 ? coming(c, x, y + g * 4.6, g * 0.66) : "")
+    (i === 1 ? sign(c, x, y + g * 4.55, g * 0.62, "tried", [TRIED]) + sign(c, x, y + g * 5.5, g * 0.62, "coming", ["coming"]) : "")
   );
 };
 const stack = (c: Look, x: number, y: readonly [number, number, number], s: number, posts1: number, posts2: number) =>
   group(x, y[1], posts(c, posts2), s) +
   group(x, y[2], spot(350, 90, 460, 100) + base(c), s) +
   group(x, y[0], posts(c, posts1), s) +
-  group(x, y[1], spot(350, 80, 520, 130) + blueSlab(c) + row(c, managing, true), s) +
+  group(x, y[1], spot(350, 80, 520, 130) + blueSlab(c) + row(c, managing), s) +
   group(x, y[0], slab(c, 14) + row(c, people3), s);
 export const layers = {
   wide: (c: Look) =>
@@ -111,7 +111,8 @@ export const layers = {
       stack(c, 50, [230, 640, 980], s, 420, 370) +
         says(c, 0, 40, 62, 38) +
         write("Apps that manage your cloud", 40, 480, 38, c.name === "light" ? c.blue : c.blueTop, "i6", -0.02) +
-        coming(c, 40, 520, 25, ["coming. Yours to change."]) +
+        sign(c, 40, 524, 25, "tried", [TRIED]) +
+        sign(c, 420, 524, 25, "coming", ["coming"]) +
         says(c, 2, 40, 880, 38),
     );
   },
@@ -148,7 +149,7 @@ const tag = (c: Look, x: number, y: number, z: number, text: string, size: numbe
 };
 const arrow = (c: Look, from: number, to: number, y: number) =>
   line([at(from, y), at(to, y)], c.blue, 3.2) + line([at(to - 9, y - 9), at(to, y), at(to - 9, y + 9)], c.blue, 3.2);
-type Step = readonly [says: string, app: string, content: Content];
+type Step = readonly [says: string, app: string, content: Content, stage: Stage];
 const H = 100;
 const story = (title: string, three: readonly Step[]) => ({
   wide: (c: Look) =>
@@ -165,23 +166,25 @@ const story = (title: string, three: readonly Step[]) => ({
           spot(500, 90, 520, 110) +
           arrow(c, 262, 366, 128) +
           arrow(c, 610, 714, 128) +
-          three.map(([, name, content], i) => pane(c, 30 + i * 350, 112, 0, name, content, 1.82, true, H)).join("") +
+          three.map(([, name, content, stage], i) => pane(c, 30 + i * 350, 112, 0, name, content, 1.82, stage, H)).join("") +
           three.map(([text], i) => tag(c, 143 + i * 350, 115, 212, text, 21)).join(""),
         0.92,
-      ) + coming(c, 1130, 52, 22),
+      ) +
+        sign(c, 1000, 40, 19, "tried", [TRIED]) +
+        sign(c, 1000, 70, 19, "coming", ["coming"]),
     ),
   narrow: (c: Look) =>
     picture(
       c,
       720,
-      1500,
+      1560,
       0,
       title,
       three
-        .map(([text, name, content], i) =>
+        .map(([text, name, content, stage], i) =>
           group(
             88,
-            336 + i * 482,
+            396 + i * 482,
             ground(
               c,
               510,
@@ -193,25 +196,20 @@ const story = (title: string, three: readonly Step[]) => ({
               ][i]!,
             ) +
               spot(250, 90, 260, 80) +
-              pane(c, 76, 86, 0, name, content, 2.72, true, H) +
+              pane(c, 76, 86, 0, name, content, 2.72, stage, H) +
               tag(c, 250, 89, 300, text, 31),
             0.9,
           ),
         )
-        .join("") + coming(c, 560, 44, 26),
+        .join("") +
+        sign(c, 48, 50, 25, "tried", [TRIED]) +
+        sign(c, 430, 50, 25, "coming", ["coming"]),
     ),
 });
 export const changeTitle =
-  "You tell your agent: from now on, show me every new version first. It adds two lines to releases.js, the app that handles every new version. It shows you the new guestbook. You say yes, and it goes live. Dashed, because this is still coming.";
+  "You tell your agent: from now on, show me every new version first. It adds two lines to releases.js, the app that handles every new version. It shows you the new guestbook. You say yes, and it goes live. The app in the middle ran in an experiment. The rest is dashed, because it is still coming.";
 export const change = story(changeTitle, [
-  ["You say it", "your agent", asked],
-  ["The app changes", "releases.js", changed],
-  ["You say yes", "your agent", shown],
-]);
-export const codeTitle =
-  "You push a commit. An app called push.js builds and tests it and makes a preview for the branch. On your team's own page every branch is listed: main is live, new-prices has a preview, dark-mode has a failing test. Dashed, because this is still coming.";
-export const code = story(codeTitle, [
-  ["You push", "shop", pushed],
-  ["An app reacts", "push.js", reacts],
-  ["Your team sees it", "our code", branches],
+  ["You say it", "your agent", asked, "coming"],
+  ["The app changes", "releases.js", changed, "tried"],
+  ["You say yes", "your agent", shown, "coming"],
 ]);

@@ -12,12 +12,23 @@ Each point but the last two has an automatic test that uses akua the way a perso
 | Bring an app online, replace it while people use it | Linux, Mac |
 | Add a machine with an invitation | Linux |
 | Lose a machine without losing a confirmed write | Linux |
-| See what runs and what is to do, as text and JSON | Linux, Mac |
+| See what is running and what to do next, as text and JSON | Linux, Mac |
 | Many apps side by side, staging, `script_name`, WebSockets, Cron in every app | Linux |
 | A service that apps use through a binding: [`examples/database`](../examples/database) and [`examples/orders`](../examples/orders) | Mac, by hand |
 | Most features of Cloudflare Workers: [the list](reference/workers.md) | Mac, by hand, a few calls each |
 
 "Linux" means three ARM machines in OrbStack on one Mac, with a small S3 server on a fourth. Machines in a data center, a real storage provider, x86-64 and Intel Macs have not been tried.
+
+## Tried in experiments
+
+These things ran, but they are not in akua. The code of the experiments is not in this repository. Each one worked on a small scale, which shows that it can be done, not that it is done.
+
+| | What ran | Runs | What it does not show |
+| --- | --- | --- | --- |
+| **An app that handles new versions** | It showed a preview, waited for a yes and only then went live. We killed it with `kill -9` while it was waiting, and it went on waiting | 2 | The switch to live was a stand-in that only took notes. One Mac. Nobody checked who gave the yes |
+| **Your own GitHub** | We pushed with the normal `git`. An app tested the code, made a preview for each branch, and listed them on a page of its own. `main` went live after a yes. If a test failed, nothing came out | 3 | The same stand-in. One Mac, small projects, no containers |
+| **Private networks** | Two networks with the same addresses and names across two Linux machines. Neither saw the other, and a removed one was gone at once | 2 | Set up by a script as root, not by an app. No firewall inside a network. Virtual machines |
+| **Moving a small cloud** | Stopped on one Linux machine, copied, started on another. 200 of 200 entries were there, and it went on writing | 3 | From a Mac to Linux. While it is running. Large data |
 
 ## Roadmap
 
@@ -45,7 +56,7 @@ An order, not a promise. There are no dates.
 - **The clocks of all machines must be right.** With one clock 3 or 6 seconds ahead, readers got old values for a moment in 6 of 8 runs. No confirmed write was missing. This too was a slightly newer cello.
 - **A machine that was frozen for a while,** for example a paused virtual machine, can confirm a write to an object that has moved on in the meantime. If the other machine also loses its disk then, the write is gone. It can also answer with old values for a moment after it wakes up. The first is fixed in development, the second is not.
 - **None of these fixes is in this version yet.** When we switched off one machine and the data on the other was sound, no confirmed write was missing.
-- Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. What lies in it is not encrypted.
+- Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. It is not encrypted.
 - There is no backup command, and no way back to an earlier moment.
 
 **Machines**

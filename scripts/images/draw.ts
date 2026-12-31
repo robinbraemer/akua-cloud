@@ -41,8 +41,8 @@ import {
   type Look,
   type Point,
 } from "./kit";
-import { chat, coming, deep, growing, pane, people, quiet, sales, shop, tint, WIDE } from "./windows";
-import { change, code, layers } from "./yours";
+import { branches, chat, deep, growing, pane, people, quiet, sales, shop, sign, TRIED, WIDE } from "./windows";
+import { change, layers } from "./yours";
 
 const glow = (x: number, y: number, rx: number, ry: number) => {
   const [a, b] = at(x, y);
@@ -67,7 +67,7 @@ const book = (c: Look, last = "nice cloud") => guests(c, ["Ada was here", "hi fr
 
 // The picture at the very top: you switch it on, and the machines are a cloud --------------------------------------------
 
-/** A big switch lying on the floor. It is drawn on. The classes let it start off. */
+/** A big switch lying on the floor. It is on, from the first moment. */
 const bigSwitch = (c: Look, x: number, y: number, b: number, t: number) => {
   const foot = 20,
     knob = 26,
@@ -90,39 +90,29 @@ const bigSwitch = (c: Look, x: number, y: number, b: number, t: number) => {
     return out;
   };
   const disc = (z: number) => ring(x + b - r, y + r, r - 11, z);
-  const word = (text: string, px: number, k: string) =>
-    `<g class="${k}">${onTop(x, y, foot, write(text, px, t / 2 + t * 0.2, t * 0.56, "#ffffff", "i6", -0.03))}</g>`;
-  const off = c.name === "light" ? "#98a2b1" : "#4a505c";
   return (
-    poly(pill(0, 14), c.glow, "none", 0, `class="lit" opacity="${c.glowA}" filter="url(#near)"`) +
+    poly(pill(0, 14), c.glow, "none", 0, `opacity="${c.glowA}" filter="url(#near)"`) +
     pile(0, foot, pill, c.blueSide) +
     poly(pill(foot), c.blue, c.blueTop, 2) +
-    word("on", r * 0.62, "lit") +
-    `<g class="unlit">${pile(0, foot, pill, c.name === "light" ? "#7c8695" : "#33373f")}${poly(pill(foot), off, off, 2.6)}${onTop(x, y, foot, write("off", b - r * 0.55 - width("off", t * 0.56, "i6", -0.03), t / 2 + t * 0.2, t * 0.56, "#ffffff", "i6", -0.03))}</g>` +
-    `<g class="knob">${poly(
+    onTop(x, y, foot, write("on", r * 0.62, t / 2 + t * 0.2, t * 0.56, "#ffffff", "i6", -0.03)) +
+    poly(
       disc(foot).map(([a, d]) => [a - 3, d + 7] as const),
       "#0b1b4a",
       "none",
       0,
       'opacity=".35" filter="url(#near)"',
-    )}${pile(foot, foot + knob, disc, c.name === "light" ? "#bccbf1" : "#a5b5e2")}${poly(disc(foot + knob), "#ffffff", "#dbe4fb")}</g>`
+    ) +
+    pile(foot, foot + knob, disc, c.name === "light" ? "#bccbf1" : "#a5b5e2") +
+    poly(disc(foot + knob), "#ffffff", "#dbe4fb")
   );
 };
-/** Runs once when the picture appears and ends on the picture as it is drawn. Whoever asked for less motion sees only that. */
-const switchOn = (dx: number, dy: number) =>
-  `.unlit{opacity:0}@media (prefers-reduced-motion:no-preference){.knob{animation:knob .4s .8s cubic-bezier(.3,0,.2,1) backwards}.unlit{animation:unlit .2s 1s linear backwards}.lit{animation:lit .2s 1s linear backwards}.cloud{animation:cloud .8s 1.1s linear backwards}.apps{animation:apps .4s 1.7s cubic-bezier(.2,0,0,1) backwards}}@keyframes knob{from{transform:translate(${n(dx)}px,${n(dy)}px)}}@keyframes unlit{from{opacity:1}}@keyframes lit{from{opacity:0}}@keyframes cloud{0%{opacity:.1}15%{opacity:.7}28%{opacity:.25}50%{opacity:.95}62%{opacity:.7}100%{opacity:1}}@keyframes apps{from{opacity:0;transform:translateY(10px)}}`;
-const switchMove = (b: number, t: number) => {
-  const [dx, dy] = at(t - b, 0);
-  return switchOn(dx, dy);
-};
-const part = (k: string, content: string) => `<g class="${k}">${content}</g>`;
 
 const crowd = (c: Look, x: number, z: number, s: number, gap: number) => {
   const step = WIDE * s + gap,
     up = z + 78 * s + gap;
   return (
-    pane(c, x + step / 2, 34, up, "access", people, s, true) +
-    pane(c, x + step * 1.5, 34, up, "scaling", growing, s, true) +
+    pane(c, x + step / 2, 34, up, "access", people, s, "coming") +
+    pane(c, x + step * 1.5, 34, up, "scaling", growing, s, "coming") +
     pane(c, x, 36, z, "shop", shop, s) +
     pane(c, x + step, 36, z, "team chat", chat, s) +
     pane(c, x + step * 2, 36, z, "orders", sales, s)
@@ -145,18 +135,16 @@ const stage = (c: Look) => {
   ]);
   return (
     floor(c, 0, 0, 760, 292) +
-    part("lit", glow(380, 50, 470, 100)) +
-    part("cloud", cloud(c, 2, 6, 0, shape, 24)) +
-    part("apps", crowd(c, 114, 124, 1.3, 13)) +
-    part(
-      "lit",
-      wire(c, [
-        [100, 150],
-        [100, 166],
-        [668, 166],
-        [668, 150],
-      ]) + line([at(360, 166), at(360, 190)], c.blue, 3.2),
-    ) +
+    glow(380, 50, 470, 100) +
+    cloud(c, 2, 6, 0, shape, 24) +
+    crowd(c, 114, 124, 1.3, 13) +
+    wire(c, [
+      [100, 150],
+      [100, 166],
+      [668, 166],
+      [668, 150],
+    ]) +
+    line([at(360, 166), at(360, 190)], c.blue, 3.2) +
     atDesk(c, 24, 46) +
     server(c, 266, -4) +
     rack(c, 510, 56, 0, 122, 92, 0) +
@@ -166,9 +154,9 @@ const stage = (c: Look) => {
   );
 };
 const heroTitle =
-  "You already own a cloud. Switch it on. At the bottom are your machines, from a small computer on a desk to a rack, all with the same program. A big switch, akua up, is on. Above them stands one cloud, and in it are your apps: a shop, a team chat, orders. Two more, access and scaling, will manage the cloud itself. They are dashed, because they are still coming.";
+  "You already own a cloud. Switch it on. At the bottom are your machines, from a small computer on a desk to a rack, all with the same program. A big switch, akua up, is on. Above them stands one cloud, and in it are your apps, for example a shop, a team chat, orders. Two more, access and scaling, will manage the cloud itself. They are dashed, because they are still coming.";
 const says = [
-  ["Your apps", ["Running with one command.", "You or your agent can change them."], 214, [681, 340]],
+  ["Your apps", ["You write them. These are examples.", "One command puts them in."], 214, [681, 340]],
   ["One cloud", ["If a machine dies, it goes on."], 366, [801, 392]],
   ["Your machines", ["One program on each of them."], 484, [768, 474]],
 ] as const;
@@ -205,8 +193,7 @@ const hero = {
               more.map((s, k) => write(s, 914, y + 30 + k * 26, 19.5, quiet(c), "i4")).join(""),
           )
           .join("") +
-        coming(c, 914, 584, 19.5, ["coming: apps that manage", "the cloud itself"]),
-      switchMove(...SWITCH),
+        sign(c, 914, 584, 19.5, "coming", ["coming: apps that manage", "the cloud itself"]),
     ),
   narrow: (c: Look) => {
     const shape = outline([
@@ -218,18 +205,16 @@ const hero = {
     ]);
     const scene =
       floor(c, 0, 0, 552, 252) +
-      part("lit", glow(276, 50, 360, 100)) +
-      part("cloud", cloud(c, 4, 6, 0, shape, 24)) +
-      part("apps", crowd(c, 34, 122, 1.24, 9)) +
-      part(
-        "lit",
-        wire(c, [
-          [100, 150],
-          [100, 166],
-          [480, 166],
-          [480, 150],
-        ]) + line([at(280, 166), at(280, 182)], c.blue, 3.2),
-      ) +
+      glow(276, 50, 360, 100) +
+      cloud(c, 4, 6, 0, shape, 24) +
+      crowd(c, 34, 122, 1.24, 9) +
+      wire(c, [
+        [100, 150],
+        [100, 166],
+        [480, 166],
+        [480, 150],
+      ]) +
+      line([at(280, 166), at(280, 182)], c.blue, 3.2) +
       atDesk(c, 20, 46) +
       rack(c, 430, 56, 0, 122, 92, 0) +
       bigSwitch(c, 40, 164, ...SWITCH) +
@@ -276,8 +261,7 @@ const hero = {
       headline(c, 720, ["You already own a cloud.", "Switch it on."], 1, 58, 58) +
         group(72, 562, scene, 0.93) +
         chain +
-        coming(c, 48, 856, 23, ["coming: apps that manage the cloud itself"]),
-      switchMove(...SWITCH),
+        sign(c, 48, 856, 23, "coming", ["coming: apps that manage the cloud itself"]),
     );
   },
 };
@@ -533,25 +517,23 @@ const onTopOf = {
 // Step by step: a few scenes next to each other, or below each other on a narrow page -------------------------------------
 
 type Scene = { draw: (c: Look) => string; title: string; text: readonly string[] };
-const steps = (title: string, scenes: readonly Scene[], columns = scenes.length, extra = (_: Look, _W: number) => "") => {
+const steps = (title: string, scenes: readonly Scene[]) => {
   const page = (columns: number, W: number, scale: number, big: number, small: number) => (c: Look) => {
     const lines = Math.max(...scenes.map((scene) => scene.text.length)),
       cell = (W - 40) / columns,
       high = 250 * scale,
-      row = high + big * 1.5 + small * 1.42 * lines + 26,
-      top = scenes.length > 4 ? 34 : 0; // room for the sign
+      row = high + big * 1.5 + small * 1.42 * lines + 26;
     return picture(
       c,
       W,
-      Math.ceil(Math.ceil(scenes.length / columns) * row + 24 + top),
+      Math.ceil(Math.ceil(scenes.length / columns) * row + 24),
       0,
       title,
       more(c) +
-        extra(c, W) +
         scenes
           .map((scene, i) => {
             const x = 20 + (i % columns) * cell,
-              y = 8 + top + Math.floor(i / columns) * row,
+              y = 8 + Math.floor(i / columns) * row,
               middle = x + cell / 2;
             return (
               group(middle - 134 * scale, y + 144 * scale, floor(c, 0, 0, 250, 130, 14) + scene.draw(c), scale) +
@@ -563,7 +545,7 @@ const steps = (title: string, scenes: readonly Scene[], columns = scenes.length,
     );
   };
   return {
-    wide: page(columns, 1280, columns > 3 ? 0.86 : 1, 24, 17.5),
+    wide: page(scenes.length, 1280, scenes.length > 3 ? 0.86 : 1, 24, 17.5),
     narrow: scenes.length > 3 ? page(2, 720, 0.95, 29, 22.5) : page(1, 720, 1.5, 38, 29),
   };
 };
@@ -734,10 +716,9 @@ const deploy = steps(
   ],
 );
 
-// What could stand on it. All of it is still coming, so all of it is dashed.
+// What it could become: four scenes, and for each of them why we think it can be done ------------------------------------
+
 const red = (c: Look) => (c.name === "light" ? "#d92d20" : "#ff9d92");
-const later = (c: Look, x: number, z: number) =>
-  dashed(box(c, x, 24, z, 92, 80, 26, planned(c))) + onFront(x, 104, z + 26, write("server", 8, 18, 14.5, deep(c), "i6"));
 const laptop = (c: Look, x: number) =>
   dashed(
     box(c, x, 30, 0, 92, 72, 7, planned(c)) +
@@ -748,87 +729,97 @@ const laptop = (c: Look, x: number) =>
         rect(0, 0, 92, 64, c.card, 4, `stroke="${c.blue}" stroke-width="1.8"`) + rect(8, 9, 40, 7, c.blue, 2, 'opacity=".35"'),
       ),
   );
-const possible = steps(
-  "Six things your cloud could do, all of them still coming. Start on your laptop: add a server when it grows, then take the laptop out. Self-ordering servers: two more on a busy night, gone in the morning. Kubernetes that sleeps: a whole cluster that wakes up when you need it. Your software in your customer's cloud: you propose the update, they say yes. Yesterday's error, again: with the code and data of that moment. One private network: the laptop, the office and the servers, as if in one room.",
-  [
-    {
-      title: "Start on your laptop",
-      text: ["Add a server when it grows,", "then take the laptop out."],
-      draw: (c) => laptop(c, L) + miniPc(c, S, 24, 0) + page(c, S),
-    },
-    {
-      title: "Self-ordering servers",
-      text: ["Two more on a busy night.", "In the morning they are gone."],
-      draw: (c) => pc(c, L) + later(c, S, 0) + later(c, S, 27),
-    },
-    {
-      title: "Kubernetes that sleeps",
-      text: ["A whole cluster, there when you", "need it, asleep when you don't."],
-      draw: (c) =>
-        cluster(c, 60, 34) + [17, 23, 30].map((g, i) => onFront(178 + i * 13, 60, 72 + i * 19, write("z", 0, 0, g, c.blue, "i6"))).join(""),
-    },
-    {
-      title: "In your customer's cloud",
-      text: ["You propose version 2.", "They look at it and say yes."],
-      draw: (c) =>
-        pane(
-          c,
-          48,
-          62,
-          0,
-          "their cloud",
-          (l) =>
-            write("Version 2 is ready.", 9, 39, 10.5, l.ink, "i5") +
-            rect(9, 50, 44, 19, l.blue, 6) +
-            centered("Yes", 31, 63, 10.5, "#ffffff", "i6") +
-            rect(59, 50, 54, 19, tint(l), 6) +
-            centered("Not now", 86, 63, 10.5, deep(l), "i5"),
-          1.2,
-          true,
-        ),
-    },
-    {
-      title: "Yesterday's error, again",
-      text: ["With the code and data of that", "moment, until you see why."],
-      draw: (c) =>
-        pane(
-          c,
-          48,
-          62,
-          0,
-          "yesterday",
-          (l) =>
-            write("order failed", 9, 39, 10.5, red(l), "m") +
-            rect(9, 52, 108, 3, l.faint, 1.5) +
-            rect(9, 52, 66, 3, l.blue, 1.5) +
-            dot(75, 53.5, 5, l.blue) +
-            write("play again", 9, 71, 10, deep(l), "i6"),
-          1.2,
-          true,
-        ),
-    },
-    {
-      title: "One private network",
-      text: ["Laptop, office and servers,", "as if they stood in one room."],
-      draw: (c) =>
-        network(c, 62, 46) +
-        (
-          [
-            ["laptop", 122, 96, 18, 5],
-            ["office", 76, 26, -66, 6],
-            ["server", 166, 34, 19, 8],
-          ] as const
-        )
-          .map(([text, x, z, dx, dy]) => {
-            const [a, b] = at(x, 76, z);
-            return write(text, a + dx, b + dy, 15, deep(c), "i5");
-          })
-          .join(""),
-    },
-  ],
-  3,
-  (c, W) => (W > 1000 ? coming(c, 1130, 44, 20) : coming(c, 578, 44, 24)),
-);
+/** Two private networks across the same two machines. Each has its own colour. */
+const twoNetworks = (c: Look) => {
+  const net = (y: number, up: number, colour: string, name: string) => {
+    const [a, b] = [at(L + 46, y, 26), at(S + 46, y, 26)] as const,
+      x = (a[0] + b[0]) / 2,
+      top = (a[1] + b[1]) / 2 - up,
+      text = width(name, 13, "i6");
+    return (
+      `<path d="M${n(a[0])} ${n(a[1])}Q${n(x)} ${n(top - up)} ${n(b[0])} ${n(b[1])}" fill="none" stroke="${colour}" stroke-width="3.4"/>` +
+      dot(a[0], a[1], 6, colour) +
+      dot(b[0], b[1], 6, colour) +
+      rect(x - text / 2 - 9, top - 10.5, text + 18, 21, c.card, 10, `stroke="${colour}" stroke-width="1.6"`) +
+      write(name, x - text / 2, top + 4.5, 13, colour, "i6")
+    );
+  };
+  return pc(c, L) + pc(c, S) + net(40, 74, c.blue, "shop") + net(84, 38, c.name === "light" ? "#0b8f5a" : "#3ddc97", "office");
+};
+type Dream = { title: string; text: string; stage: "tried" | "coming"; why: readonly string[]; draw: (c: Look) => string };
+const dreams: readonly Dream[] = [
+  {
+    title: "Your own GitHub",
+    text: "Push, and an app tests it and shows a preview.",
+    stage: "tried",
+    why: ["Every branch got its own preview, and", "main went live only after a yes."],
+    draw: (c) => pane(c, 36, 62, 0, "our code", branches, 1.36, "tried", 100),
+  },
+  {
+    title: "Private networks",
+    text: "One for the shop, another for the office.",
+    stage: "tried",
+    why: ["Two networks with the same addresses", "shared two machines and stayed apart."],
+    draw: twoNetworks,
+  },
+  {
+    title: "Yesterday's error, again",
+    text: "With the code and the data of that moment.",
+    stage: "coming",
+    why: ["When an object moves, its old state is already", "kept for 30 days. A finer history is missing."],
+    draw: (c) =>
+      pane(
+        c,
+        36,
+        62,
+        0,
+        "yesterday",
+        (l) =>
+          write("order failed", 9, 40, 11, red(l), "m") +
+          rect(9, 52, 108, 3, l.faint, 1.5) +
+          rect(9, 52, 66, 3, l.blue, 1.5) +
+          dot(75, 53.5, 5, l.blue) +
+          write("play again", 9, 71, 10, deep(l), "i6"),
+        1.36,
+        "coming",
+      ),
+  },
+  {
+    title: "Start on your laptop",
+    text: "Add servers when it grows, then take the laptop out.",
+    stage: "coming",
+    why: ["In an experiment, a small cloud moved from one", "Linux machine to another, with all its data."],
+    draw: (c) => laptop(c, L) + miniPc(c, S, 24, 0) + page(c, S),
+  },
+];
+const possibleTitle = `Four things your cloud could do. ${dreams.map((d) => `${d.title} (${d.stage === "tried" ? TRIED : "coming"}): ${d.text} ${d.why.join(" ")}`).join(" ")}`;
+const tiles = (columns: number, W: number, H: number, row: number, scale: number, big: number, small: number) => (c: Look) =>
+  picture(
+    c,
+    W,
+    H,
+    0,
+    possibleTitle,
+    more(c) +
+      dreams
+        .map((d, i) => {
+          const cell = (W - 40) / columns,
+            middle = 20 + (i % columns) * cell + cell / 2,
+            y = Math.floor(i / columns) * row,
+            under = y + 262 * scale,
+            word = d.stage === "tried" ? TRIED : "coming",
+            left = middle - (small * 2.2 + width(word, small, "i5")) / 2;
+          return (
+            group(middle - 134 * scale, y + 156 * scale, floor(c, 0, 0, 250, 130, 14) + d.draw(c), scale) +
+            centered(d.title, middle, under + big, big, c.ink, "i6", -0.02) +
+            centered(d.text, middle, under + big + small * 1.7, small, c.ink) +
+            sign(c, left, under + big + small * 3.7, small, d.stage, [word]) +
+            d.why.map((words, k) => centered(words, middle, under + big + small * (5.3 + k * 1.35), small, quiet(c))).join("")
+          );
+        })
+        .join(""),
+  );
+const possible = { wide: tiles(2, 1280, 1064, 528, 1.24, 30, 20), narrow: tiles(1, 720, 2420, 600, 1.3, 40, 26) };
 
 // A machine from the inside -----------------------------------------------------------------------------------------------
 
@@ -1079,7 +1070,6 @@ const pictures = {
   failure,
   layers,
   change,
-  code,
   "failure-steps": failureSteps,
   possible,
   "on-top": onTopOf,
@@ -1095,12 +1085,16 @@ for (const [name, forms] of Object.entries(pictures))
   for (const [form, drawn] of Object.entries(forms))
     for (const look of [light, dark])
       await Bun.write(`${out}/${name}${form === "narrow" ? "-narrow" : ""}${look === dark ? "-dark" : ""}.svg`, drawn(look));
-// The same sign, small enough to stand in a line of text. Its colours work on light and on dark.
-const sign = "#4f7dff";
-await Bun.write(
-  `${out}/coming.svg`,
-  `<svg xmlns="http://www.w3.org/2000/svg" width="62" height="20" viewBox="0 0 62 20" role="img" aria-label="coming"><rect x="1" y="1" width="60" height="18" rx="6" fill="none" stroke="${sign}" stroke-width="1.4" stroke-dasharray="4 3"/>${centered("coming", 31, 13.8, 11.5, sign, "i6")}</svg>\n`,
-);
+// The same signs, small enough to stand in a line of text. Their colours work on light and on dark.
+const ink = "#4f7dff";
+for (const [word, wide, more] of [
+  ["tried", 48, `fill-opacity=".14"`],
+  ["coming", 62, `fill-opacity="0" stroke-dasharray="4 3"`],
+] as const)
+  await Bun.write(
+    `${out}/${word}.svg`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${wide}" height="20" viewBox="0 0 ${wide} 20" role="img" aria-label="${word}"><rect x="1" y="1" width="${wide - 2}" height="18" rx="6" fill="${ink}" stroke="${ink}" stroke-width="1.4" ${more}/>${centered(word, wide / 2, 13.8, 11.5, ink, "i6")}</svg>\n`,
+  );
 for (const [name, [wide, , drawn]] of Object.entries(share))
   await Bun.write(
     `${out}/share/${name}.png`,

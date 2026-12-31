@@ -21,6 +21,14 @@ An invitation is a random secret, valid for one hour and one machine. The cloud 
 - **In the browser:** the door answers only to names under `localhost`, and refuses form posts, WebSockets and embedded content from foreign pages. Otherwise any website you visit could use your private apps.
 - **Outwards:** apps reach the internet, but no private addresses. cello itself enforces this, not a firewall.
 
+## Where your data is
+
+- **On a single Mac:** in one folder on its disk, nowhere else.
+- **On several machines:** on their disks and, all of it, in the bucket. The provider of the bucket can read it, see [known gaps](#known-gaps).
+- **Nowhere else.** akua talks to your machines and your bucket. There is no server of ours, no account and no usage data. What your apps send out themselves is up to them.
+
+**Can everything stay in Europe, without an American company?** Your machines can be anywhere. The bucket is the hard part: Amazon and Cloudflare are American companies, and Hetzner's storage [cannot do what cello needs](https://cello.ryuzcorp.com/guides/storage). You can run an S3 server of your own, which is what we did in all our tests, with [versitygw](https://github.com/versity/versitygw). It is then one more machine to look after, and if it is out of reach, your apps stop. We have not tried a European provider. Doing without the bucket is the [next step](status.md#roadmap).
+
 ## On the wire
 
 All machines, yours included, speak QUIC with TLS 1.3 through iroh. In a test with the same settings the key exchange was X25519 with ML-KEM-768, which is meant to resist quantum computers. The signatures (Ed25519) are not. Connections to the bucket use HTTPS if your `S3_ENDPOINT` does.

@@ -345,8 +345,7 @@ export const picture = (
   band: number,
   title: string,
   content: string,
-  style = "",
-) => `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="t"><title id="t">${title}</title>${style && `<style>${style}</style>`}
+) => `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="t"><title id="t">${title}</title>
 <defs>${gradient("front", c.front)}${gradient("side", c.side)}${gradient("top", c.top)}${gradient("floor", c.floor)}${gradient("floorfront", c.floorFront)}${gradient("glass", c.glass)}${gradient("cloud", c.cloud)}${gradient("wood", c.wood)}
 <linearGradient id="shine" x2="1" y2="1"><stop stop-color="#fff" stop-opacity=".16"/><stop offset=".42" stop-color="#fff" stop-opacity=".03"/><stop offset=".43" stop-color="#fff" stop-opacity="0"/></linearGradient>
 <linearGradient id="grow" x2="0" y2="1"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".25" stop-color="#fff" stop-opacity=".5"/><stop offset=".6" stop-color="#fff"/></linearGradient><mask id="m"><rect y="${band}" width="${W}" height="${H - band}" fill="url(#grow)"/></mask>

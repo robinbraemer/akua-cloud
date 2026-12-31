@@ -33,7 +33,6 @@ import {
   rack,
   rect,
   server,
-  shadow,
   shark,
   tower,
   width,
@@ -118,151 +117,258 @@ const switchMove = (b: number, t: number) => {
 };
 const part = (k: string, content: string) => `<g class="${k}">${content}</g>`;
 
-const tiles = (c: Look, x: number, y: number, b: number, t: number, s = 48) => {
-  let out = "";
-  for (let i = 0; i <= b / s; i++) out += line([at(x + i * s, y), at(x + i * s, y + t)], c.faint, 1, 'opacity=".8"');
-  for (let i = 0; i <= t / s; i++) out += line([at(x, y + i * s), at(x + b, y + i * s)], c.faint, 1, 'opacity=".8"');
-  return out;
-};
-const rug = (c: Look, x: number, y: number, b: number, t: number) =>
-  onTop(
+const tint = (c: Look) => (c.name === "light" ? "#e3ebff" : "#24315c");
+const deep = (c: Look) => (c.name === "light" ? "#0f43bd" : "#a9c2ff");
+/** An app in the big cloud, with a name one can read from afar. What does not exist yet is dashed. */
+const WINDOW = [126, 78] as const;
+const inCloud = (c: Look, x: number, y: number, z: number, name: string, content: string, s: number, coming = false) => {
+  const [b, h] = WINDOW,
+    bar = coming ? rect(0, 0, b, 21, c.blue, 0, 'opacity=".12"') : rect(0, 0, b, 21, c.blue);
+  const face = onFront(
     x,
-    y,
-    0,
-    rect(0, 0, b, t, c.wash, 10, `stroke="${c.blueTop}" stroke-opacity=".45"`) +
-      rect(7, 7, b - 14, t - 14, "none", 6, `stroke="${c.blueTop}" stroke-opacity=".35" stroke-dasharray="2 5" stroke-width="1.4"`),
+    y + 6,
+    z + h * s,
+    `<g transform="scale(${s})">${bar}${[0, 1, 2].map((i) => dot(8 + i * 6.2, 10.5, 1.8, coming ? c.blue : "#ffffff", 'opacity=".75"')).join("")}${write(name, 30, 14.8, 13, coming ? deep(c) : "#ffffff", "i6")}${content}</g>`,
   );
-/** What is written on the front of the floor. */
-const place = (c: Look, x: number, y: number, text: string, size = 14.5) =>
-  onFront(x, y, 0, write(text, 0, 13 + size * 0.42, size, quiet(c), "m"));
-/** A desk with a small computer on it and a bigger one below. */
-const corner = (c: Look, x: number, y: number, b = 226) => {
-  const leg = (a: number, d: number) => box(c, x + a, y + d, 0, 6, 6, 97, { highlight: "" });
+  if (!coming)
+    return box(c, x, y, z, b * s, 6, h * s, { front: c.card, side: c.blueSide, top: c.blueTop, edge: c.blue, highlight: "" }) + face;
+  const edge = [at(x, y + 6, z), at(x + b * s, y + 6, z), at(x + b * s, y + 6, z + h * s), at(x, y + 6, z + h * s)];
+  return poly(edge, c.card, "none", 0, 'opacity=".72"') + face + poly(edge, "none", c.blue, 2.2, 'stroke-dasharray="7 5"');
+};
+const shop = (c: Look) =>
+  [0, 1, 2]
+    .map(
+      (i) =>
+        rect(8 + i * 38, 27, 34, 27, tint(c), 3) +
+        dot(25 + i * 38, 40, 7.5, i === 1 ? c.blue : c.blueTop) +
+        rect(8 + i * 38, 59, 24, 3.4, c.soft, 1.7) +
+        rect(8 + i * 38, 66, 15, 3.4, c.faint, 1.7),
+    )
+    .join("");
+const chat = (c: Look) => rect(8, 27, 66, 12, tint(c), 6) + rect(44, 43, 74, 12, c.blue, 6) + rect(8, 59, 50, 12, tint(c), 6);
+const sales = (c: Look) =>
+  [16, 26, 21, 34, 30, 42]
+    .map((h, i) => rect(11 + i * 18, 71 - h, 13, h, i === 5 ? c.blue : c.blueTop, 1.5, i === 5 ? "" : 'opacity=".55"'))
+    .join("");
+const tick = (c: Look, x: number, y: number) =>
+  line(
+    [
+      [x - 3.4, y],
+      [x - 0.8, y + 2.8],
+      [x + 4, y - 3.2],
+    ],
+    c.blue,
+    2,
+  );
+/** The old version, the new one, and an arrow: what a deploy is. */
+const versions = (c: Look) =>
+  rect(10, 34, 36, 28, tint(c), 4) +
+  write("v1", 20, 52, 12, c.soft, "i6") +
+  line(
+    [
+      [53, 48],
+      [70, 48],
+    ],
+    c.blue,
+    2.2,
+  ) +
+  line(
+    [
+      [65, 43],
+      [70, 48],
+      [65, 53],
+    ],
+    c.blue,
+    2.2,
+  ) +
+  rect(78, 34, 38, 28, c.blue, 4) +
+  write("v2", 89, 52, 12, "#ffffff", "i6");
+const people = (c: Look) =>
+  [
+    ["Ana", true],
+    ["Agent", true],
+    ["Others", false],
+  ]
+    .map(
+      ([who, may], i) =>
+        dot(14, 32 + i * 16.5, 4.8, may ? c.blueTop : c.faint) +
+        write(String(who), 25, 36 + i * 16.5, 11, c.ink, "i5") +
+        (may
+          ? tick(c, 110, 32 + i * 16.5)
+          : line(
+              [
+                [106.5, 32 + i * 16.5],
+                [113.5, 32 + i * 16.5],
+              ],
+              c.lo,
+              2,
+            )),
+    )
+    .join("");
+const crowd = (c: Look, x: number, z: number, s: number, gap: number) => {
+  const step = WINDOW[0] * s + gap,
+    up = z + WINDOW[1] * s + gap;
   return (
-    shadow(c, x, y, b, 104, 0, 20) +
-    leg(5, 5) +
-    leg(b - 11, 5) +
-    tower(c, x + b - 92, y + 2, 0, 82) +
-    leg(5, 93) +
-    leg(b - 11, 93) +
-    box(c, x, y, 97, b, 104, 7, { top: "url(#wood)" }) +
-    plant(c, x + 34, y + 46, 104, 0.84) +
-    miniPc(c, x + 70, y + 10, 104) +
-    mug(c, x + b - 32, y + 66, 104)
+    inCloud(c, x + step / 2, 34, up, "deploy", versions(c), s, true) +
+    inCloud(c, x + step * 1.5, 34, up, "access", people(c), s, true) +
+    inCloud(c, x, 36, z, "shop", shop(c), s) +
+    inCloud(c, x + step, 36, z, "team chat", chat(c), s) +
+    inCloud(c, x + step * 2, 36, z, "orders", sales(c), s)
   );
 };
-const orders = (c: Look, x: number, y: number, z: number, s: number) =>
-  app(
-    c,
-    x,
-    y,
-    z,
-    "orders",
-    [12, 22, 30, 26, 38, 44].map((h, i) => rect(10 + i * 14, 78 - h, 9, h, i % 2 ? c.blue : c.blueTop, 1.5)).join(""),
-    108,
-    86,
-    s,
-  );
+/** A low desk with a small computer, a plant and a mug. */
+const atDesk = (c: Look, x: number, y: number) =>
+  desk(c, x, y, 0, 184, 92, 56) + plant(c, x + 26, y + 36, 56, 0.6) + miniPc(c, x + 54, y + 4, 56) + mug(c, x + 166, y + 56, 56);
+const command = (c: Look, x: number, y: number, size: number) =>
+  onTop(x, y, 0, write("akua", 0, 0, size, deep(c), "m") + write("up", size * 2.8, 0, size, deep(c), "m"));
 
-const SWITCH = [312, 128] as const;
+const SWITCH = [220, 84] as const;
 const stage = (c: Look) => {
   const shape = outline([
-    [112, 104, 104],
-    [270, 196, 118],
-    [478, 222, 160],
-    [694, 214, 122],
-    [828, 118, 118],
+    [98, 140, 96],
+    [262, 262, 112],
+    [396, 276, 126],
+    [512, 252, 112],
+    [654, 140, 98],
   ]);
-  const [sx, sy] = at(0, 0, -26);
   return (
-    floor(c, 0, 0, 960, 236) +
-    group(sx, sy, floor(c, 284, 236, 392, 170, 22)) +
-    part("lit", glow(480, 50, 560, 110)) +
-    rug(c, 22, 74, 280, 146) +
-    tiles(c, 622, 32, 328, 192) +
-    part("cloud", cloud(c, 6, 8, 0, shape, 24)) +
-    part("apps", orders(c, 454, 34, 220, 1.25) + app(c, 332, 40, 168, "guestbook", book(c), 126, 92, 1.25)) +
+    floor(c, 0, 0, 760, 262) +
+    part("lit", glow(380, 50, 470, 100)) +
+    part("cloud", cloud(c, 2, 6, 0, shape, 24)) +
+    part("apps", crowd(c, 114, 124, 1.3, 13)) +
     part(
       "lit",
       wire(c, [
-        [96, 206],
-        [96, 224],
-        [900, 224],
-        [900, 190],
-      ]) +
-        wire(c, [
-          [384, 224],
-          [384, 150],
-        ]) +
-        wire(c, [
-          [684, 224],
-          [684, 186],
-        ]) +
-        wire(c, [
-          [792, 224],
-          [792, 186],
-        ]) +
-        line([at(480, 224), at(480, 236), at(480, 236, -26), at(480, 262, -26)], c.blue, 5),
+        [100, 150],
+        [100, 166],
+        [668, 166],
+        [668, 150],
+      ]) + line([at(380, 166), at(380, 182)], c.blue, 3.2),
     ) +
-    corner(c, 44, 82) +
-    server(c, 330, 46) +
-    rack(c, 630, 82, 0, 226, 96, 0) +
-    rack(c, 740, 82, 0, 226, 96, 1) +
-    rack(c, 850, 82, 0, 169, 96, 2) +
-    place(c, 26, 236, "at the desk") +
-    place(c, 740, 236, "in the rack") +
-    group(sx, sy, bigSwitch(c, 324, 258, ...SWITCH))
+    atDesk(c, 24, 46) +
+    server(c, 276, 6) +
+    rack(c, 510, 56, 0, 122, 92, 0) +
+    rack(c, 622, 56, 0, 122, 92, 1) +
+    bigSwitch(c, 262, 170, ...SWITCH) +
+    command(c, 502, 232, 42)
   );
 };
 const heroTitle =
-  "You already own a cloud. Switch it on. A big switch is on, and a cloud lights up behind quite different machines: small computers at a desk, a server, and a row of racks, all with the same label. Two apps live in the cloud, not on any one of the machines.";
+  "You already own a cloud. Switch it on. At the bottom are your machines, from a small computer on a desk to a rack, all with the same program. A big switch, akua up, is on. Above them stands one cloud, and in it are your apps: a shop, a team chat, orders. Two more, deploy and access, will run the cloud itself. They are dashed, because they are still coming.";
+const coming = (c: Look, x: number, y: number, size: number) =>
+  rect(x, y - size * 0.86, size * 1.7, size * 1.1, c.card, 4, `stroke="${c.blue}" stroke-width="1.8" stroke-dasharray="5 4"`) +
+  write("coming: apps that run the cloud", x + size * 2.2, y, size, quiet(c), "i5");
+const says = [
+  ["Your apps", ["Online with one command.", "You or your agent can change them."], 214, [681, 340]],
+  ["One cloud", ["If a machine dies, it goes on."], 366, [801, 392]],
+  ["Your machines", ["One program on each of them."], 484, [768, 474]],
+] as const;
+const oneLine = (c: Look, W: number, y: number, size: number) => {
+  const [first, second] = ["You already own a cloud.", " Switch it on."],
+    whole = width(first + second, size, "i6", -0.035),
+    x = (W - whole) / 2;
+  return write(first, x, y, size, c.ink, "i6", -0.035) + write(second, x + width(first, size, "i6", -0.035), y, size, c.soft, "i6", -0.035);
+};
 const hero = {
   wide: (c: Look) =>
     picture(
       c,
       1280,
-      846,
-      186,
+      640,
+      96,
       heroTitle,
-      headline(c, 1280, ["You already own a cloud.", "Switch it on."], 1, 78) + group(143, 540, stage(c), 0.88),
+      oneLine(c, 1280, 70, 60) +
+        group(74, 444, stage(c), 0.82) +
+        says
+          .map(
+            ([what, more, y, [a, b]], i) =>
+              line(
+                [
+                  [900, y - 11],
+                  [882, y - 11],
+                  [a, b],
+                ],
+                c.blue,
+                1.6,
+              ) +
+              dot(a, b, 4, c.blue) +
+              write(what, 914, y, 32, i === 1 ? c.blue : c.ink, "i6", -0.02) +
+              more.map((s, k) => write(s, 914, y + 30 + k * 26, 19.5, quiet(c), "i4")).join(""),
+          )
+          .join("") +
+        coming(c, 914, 598, 19.5),
       switchMove(...SWITCH),
     ),
   narrow: (c: Look) => {
     const shape = outline([
-        [96, 110, 96],
-        [262, 226, 150],
-        [430, 200, 104],
-        [500, 104, 96],
-      ]),
-      [sx, sy] = at(0, 0, -30);
+      [98, 150, 100],
+      [186, 262, 108],
+      [290, 272, 118],
+      [380, 252, 108],
+      [458, 146, 100],
+    ]);
     const scene =
-      floor(c, 0, 0, 606, 226, 30) +
-      group(sx, sy, floor(c, 100, 226, 400, 176, 22)) +
-      part("lit", glow(300, 50, 380, 110)) +
-      rug(c, 16, 60, 270, 130) +
-      tiles(c, 420, 32, 176, 144) +
-      part("cloud", cloud(c, 4, 8, 0, shape, 24)) +
-      part("apps", app(c, 184, 40, 186, "guestbook", book(c), 126, 92, 1.42)) +
+      floor(c, 0, 0, 552, 252) +
+      part("lit", glow(276, 50, 360, 100)) +
+      part("cloud", cloud(c, 4, 6, 0, shape, 24)) +
+      part("apps", crowd(c, 34, 122, 1.24, 9)) +
       part(
         "lit",
         wire(c, [
-          [96, 190],
-          [96, 212],
-          [540, 212],
-          [540, 186],
-        ]) + line([at(300, 212), at(300, 226), at(300, 226, -30), at(300, 256, -30)], c.blue, 5),
+          [100, 150],
+          [100, 166],
+          [480, 166],
+          [480, 150],
+        ]) + line([at(280, 166), at(280, 182)], c.blue, 3.2),
       ) +
-      corner(c, 34, 74) +
-      rack(c, 452, 82, 0, 226, 96, 0) +
-      group(sx, sy, bigSwitch(c, 136, 248, 328, 134));
+      atDesk(c, 20, 46) +
+      rack(c, 430, 56, 0, 122, 92, 0) +
+      bigSwitch(c, 40, 164, ...SWITCH) +
+      command(c, 288, 224, 50);
+    const words = [
+      ["Your machines", c.ink],
+      ["one cloud", c.blue],
+      ["your apps", c.ink],
+    ] as const;
+    let x = 48;
+    const chain = words
+      .map(([text, colour], i) => {
+        const start = x + (i ? 44 : 0);
+        x = start + width(text, 31, "i6", -0.02);
+        return (
+          (i
+            ? line(
+                [
+                  [start - 32, 803],
+                  [start - 12, 803],
+                ],
+                c.blue,
+                3,
+              ) +
+              line(
+                [
+                  [start - 19, 796],
+                  [start - 12, 803],
+                  [start - 19, 810],
+                ],
+                c.blue,
+                3,
+              )
+            : "") + write(text, start, 814, 31, colour, "i6", -0.02)
+        );
+      })
+      .join("");
     return picture(
       c,
       720,
-      1090,
-      330,
+      880,
+      150,
       heroTitle,
-      headline(c, 720, ["You already", "own a cloud.", "Switch it on."], 2, 104, 104) + group(66, 786, scene, 0.84),
-      switchMove(328, 134),
+      headline(c, 720, ["You already own a cloud.", "Switch it on."], 1, 58, 58) +
+        group(72, 562, scene, 0.93) +
+        chain +
+        coming(c, 48, 856, 23),
+      switchMove(...SWITCH),
     );
   },
 };
@@ -955,21 +1061,8 @@ const share = {
     1200,
     (c: Look) => picture(c, 1200, 1200, 0, "Cloud facts", more(c) + board(c, 204, 48, 3.41) + signed(c, 526, 1144, 1.1)),
   ],
-  "social-preview": [
-    1280,
-    640,
-    (c: Look) =>
-      picture(
-        c,
-        1280,
-        640,
-        0,
-        heroTitle,
-        headline(c, 1280, ["You already own a cloud. Switch it on."], 1, 58, 82).replaceAll(`fill="${c.soft}"`, `fill="${c.ink}"`) +
-          group(244, 404, stage(c), 0.69),
-        ".unlit{opacity:0}",
-      ),
-  ],
+  // The picture at the very top, as other sites show it.
+  "social-preview": [1280, 640, hero.wide],
 } as const;
 
 // Write them all ------------------------------------------------------------------------------------------------------------

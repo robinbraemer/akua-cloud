@@ -3,23 +3,21 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/hero-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/hero-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
-  <img width="100%" src="docs/images/hero.svg" alt="You already own a cloud. Switch it on. A big switch is on, and a cloud lights up behind quite different machines: small computers at a desk, a server and a row of racks, all with the same label.">
+  <img width="100%" src="docs/images/hero.svg" alt="You already own a cloud. Switch it on. At the bottom are your machines, from a small computer on a desk to a rack, all with the same program. A big switch, akua up, is on. Above them stands one cloud, and in it are your apps: a shop, a team chat, orders. Two more, deploy and access, will run the cloud itself. They are dashed, because they are still coming.">
 </picture>
 </p>
 
-**A cloud used to be a place you rent. Now it's a program you start.**
-
-It's called akua. Start it on a computer you have, and that computer is a cloud: you deploy an app with one command, and it runs. Start it on more of them, and together they are still one cloud. Your apps don't have to know which machine they are on.
+**akua makes one private cloud out of the computers you already have.** You start the same program on each of them. Your apps run in that cloud and not on one machine, so when a machine dies, another one carries on.
 
 ```sh
 akua up      # this is a cloud now
-akua deploy  # your app is online
+akua deploy  # your app is online in it
 akua open    # only you can see it
 ```
 
-You write apps the way you do for Cloudflare Workers.
+A cloud used to be a place you rent. Now it's a program you start. Write your apps the way you do for Cloudflare Workers, and change them whenever you like, by hand or by asking your AI agent.
 
-*Early days, not for production. We have tried it on one Mac and on virtual machines, not in a data center yet. [Where it stands](#where-it-stands).*
+*Early days: made for trying out, not for production yet. [Where it stands](#where-it-stands).*
 
 ## Just add machines.
 

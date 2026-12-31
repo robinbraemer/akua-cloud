@@ -121,3 +121,11 @@ Unless required by applicable law or agreed to in writing, software distributed
 under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
 CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
+
+## Additional Permission
+
+The licensor adds this permission to the license above. The Limitations above still apply.
+
+You may distribute the Software together with a product of your own, and have it run that
+product for your customers, also for money, as long as you sell your product and do not sell
+the Software itself or a cloud on which others run their own software.

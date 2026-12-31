@@ -198,6 +198,7 @@ What works, what comes next and every number: [status](docs/status.md).
 Everything else is under the [Fair Core License](LICENSE.md), `FCL-1.0-ALv2`. In short, and only the license itself counts:
 
 - **Use it, change it, run your company on it.** That is free, also in production.
+- **Ship it with your own product.** Also fine, as long as you sell your product and not a cloud.
 - **Don't sell it as a competing product or cloud.**
 - **Two years after we publish a version, it becomes Apache 2.0.**
 

@@ -103,7 +103,7 @@ Private networks, a front door for the public, containers and even Kubernetes ar
 **Before you rely on it:**
 
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
-- **Both machines at once is too many.** If two go down together, confirmed writes can be missing afterwards, even if both come back. The fix is not in this version yet. [What we measured](docs/status.md#known-limits).
+- **Both machines at once is too many.** If two go down together, confirmed writes can be missing afterwards, even if both come back. [What we measured](docs/status.md#known-limits).
 - **Several machines still need a bucket at R2 or S3.** What lies in it is not encrypted yet, so put nothing in there that must not leak. Doing without it is the [next step](docs/status.md#roadmap).
 - **The program still speaks German.** We're on it.
 

@@ -37,7 +37,7 @@ An order, not a promise. There are no dates.
 
 **Data**
 
-- **If two machines go down together, confirmed writes can be missing, even if both return.** In our test 1,097 of 7,353 were gone after both had been off for 30 seconds, and `akua` said that all was well. The same can happen if both restart and cannot reach each other. When one machine failed while the other one ran, nothing was missing in any test. We have fixed this in development, and it is not in this version yet.
+- **If two machines go down together, confirmed writes can be missing, even if both return.** In our test 1,097 of 7,353 were gone after both had been off for 30 seconds, and `akua` said that all was well. The same can happen if both restart and cannot reach each other. When one machine failed while the other one ran, nothing was missing in any test. In development nothing is missing any more when both return (0 of 4,963, one run). If only one returns, writes can still be missing there, but `akua` says so. None of this is in this version yet.
 - **A machine that was frozen for a while,** for example a paused virtual machine, can confirm a write to an object that has moved on in the meantime. Fixed in development too, not in this version yet.
 - Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. What lies in it is not encrypted.
 - There is no backup command, and no way back to an earlier moment.

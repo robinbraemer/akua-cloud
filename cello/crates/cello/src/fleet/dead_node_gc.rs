@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Compatibility garbage collection for dead cello process generations.
@@ -7,7 +8,9 @@
 //! node-session records left in fleet buckets shared with cello.
 
 use crate::bucket::Bucket;
+use crate::ownership_store::LeaseClockWire;
 use anyhow::Context as _;
+use cello_logic::lease_life::{LeaseLife, LeaseLives, LeaseRead};
 use futures_util::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde::Serialize;
@@ -16,6 +19,10 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 const MARKER_GC_CONCURRENCY: usize = 64;
+
+/// How long the record of a node that names no clock must stand still. Longer
+/// than any lease such a node writes, because retirement is never urgent.
+const UNNAMED_CLOCK_GRANT_MS: u64 = 300_000;
 
 #[derive(Deserialize, Serialize)]
 struct NodeWire {
@@ -48,6 +55,34 @@ impl NodeWire {
             &self.generation
         }
     }
+
+    /// Whether this record's lease is provably over. A retired record frees
+    /// every cell of its node, so an expiry that only this node's wall clock
+    /// claims must not retire a node that still serves.
+    fn is_dead(&self, key_node: &str, read: LeaseRead, lives: &mut LeaseLives) -> bool {
+        let clock = self
+            .rest
+            .get("load")
+            .and_then(|load| load.get("lease_clock"))
+            .and_then(|clock| LeaseClockWire::deserialize(clock).ok());
+        let lease = cello_logic::NodeLeaseRecord {
+            node: self.node.clone(),
+            addr: String::new(),
+            expires_ms: self.expires_ms,
+            clock: LeaseClockWire::clock(clock),
+            peer_protocol: 0,
+            generation: self.generation().to_string(),
+            log_state: None,
+            etag: String::new(),
+        };
+        key_node == self.node
+            && lives.judge(&lease, read, UNNAMED_CLOCK_GRANT_MS) == LeaseLife::Over
+    }
+}
+
+/// Both clocks before a read of a node record.
+fn before_read() -> LeaseRead {
+    LeaseRead::before(crate::ownership_store::now_ms(), crate::asyncrt::mono_ms())
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +112,8 @@ struct MarkerGcSummary {
 pub struct DeadNodeGc {
     swept: BTreeSet<String>,
     retries: BTreeMap<String, (String, u32, u64)>,
+    /// How long each record has stood still, from pass to pass.
+    lives: LeaseLives,
 }
 
 impl DeadNodeGc {
@@ -137,7 +174,7 @@ impl DeadNodeGc {
     /// One GC pass. Returns the live node sessions the pass observed.
     async fn run_pass(&mut self, bucket: &Bucket, tick_ms: u64) -> BTreeSet<String> {
         let observed_ms = crate::ownership_store::now_ms();
-        let NodeScan { dead, live } = scan_nodes(bucket, observed_ms).await;
+        let NodeScan { dead, live } = scan_nodes(bucket, observed_ms, &mut self.lives).await;
         let dead_names: BTreeSet<&str> = dead.iter().map(|record| record.node.as_str()).collect();
         self.swept.retain(|node| dead_names.contains(node.as_str()));
         self.retries
@@ -224,7 +261,7 @@ impl DeadNodeGc {
                 self.retries.remove(&node);
                 self.swept.insert(node.clone());
             }
-            match retire_dead_node(bucket, &node, observed_ms).await {
+            match retire_dead_node(bucket, &node, &mut self.lives).await {
                 Ok(true) => {
                     self.swept.remove(&node);
                 }
@@ -239,7 +276,9 @@ impl DeadNodeGc {
 /// The node sessions with a live lease, for a caller that has no GC pass to
 /// take them from (the boot-time wake scan).
 pub async fn live_nodes(bucket: &Bucket, now_ms: u64) -> BTreeSet<String> {
-    scan_nodes(bucket, now_ms).await.live
+    scan_nodes(bucket, now_ms, &mut LeaseLives::default())
+        .await
+        .live
 }
 
 /// The fleet's node records, split by lease state at one instant.
@@ -252,7 +291,7 @@ struct NodeScan {
     live: BTreeSet<String>,
 }
 
-async fn scan_nodes(bucket: &Bucket, now_ms: u64) -> NodeScan {
+async fn scan_nodes(bucket: &Bucket, now_ms: u64, lives: &mut LeaseLives) -> NodeScan {
     let mut dead = Vec::new();
     let mut live = BTreeSet::new();
     let objects = match bucket.list("nodes/").await {
@@ -270,21 +309,17 @@ async fn scan_nodes(bucket: &Bucket, now_ms: u64) -> NodeScan {
         else {
             continue;
         };
-        match read_node(bucket, key).await {
-            Ok(Some((record, _)))
-                if cello_logic::dead_node_reconciliation::node_record_is_dead(
-                    node,
-                    &record.node,
-                    record.expires_ms,
-                    now_ms,
-                ) =>
-            {
+        let read = before_read();
+        let record = read_node(bucket, key).await;
+        let read = read.answered(crate::asyncrt::mono_ms());
+        match record {
+            Ok(Some((record, _))) if record.is_dead(node, read, lives) => {
                 dead.push(DeadNode {
                     node: node.to_string(),
                     generation: record.generation().to_string(),
                 });
             }
-            Ok(Some((record, _))) if record.node == node => {
+            Ok(Some((record, _))) if record.node == node && record.expires_ms > now_ms => {
                 live.insert(node.to_string());
             }
             Ok(_) => {}
@@ -353,17 +388,18 @@ async fn gc_markers(
     summaries
 }
 
-async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::Result<bool> {
+async fn retire_dead_node(
+    bucket: &Bucket,
+    node: &str,
+    lives: &mut LeaseLives,
+) -> anyhow::Result<bool> {
     let key = format!("nodes/{node}.json");
+    let read = before_read();
     let Some((record, etag)) = read_node(bucket, &key).await? else {
         return Ok(true);
     };
-    if !cello_logic::dead_node_reconciliation::node_record_is_dead(
-        node,
-        &record.node,
-        record.expires_ms,
-        now_ms,
-    ) {
+    let read = read.answered(crate::asyncrt::mono_ms());
+    if !record.is_dead(node, read, lives) {
         return Ok(false);
     }
     // A folded record is never deleted. Two reasons compose. An unsealed log
@@ -417,4 +453,43 @@ async fn read_node(bucket: &Bucket, key: &str) -> anyhow::Result<Option<(NodeWir
     let record = serde_json::from_slice(&bytes)
         .with_context(|| format!("decode {}://{}/{key}", bucket.scheme(), bucket.name))?;
     Ok(Some((record, etag)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// This node's wall clock is an hour ahead of the owner's, or the owner is
+    /// gone: one look cannot tell. Deleting the record of a living owner
+    /// frees its cells while it still answers. Fail-before: one look was
+    /// enough.
+    #[tokio::test]
+    async fn a_record_is_retired_only_once_it_stood_still() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime
+            .spawn(async {
+                let bucket = Bucket::for_test();
+                let record = |until_ms: u64| {
+                    serde_json::to_vec(&serde_json::json!({
+                        "node": "n1",
+                        "expires_ms": 1,
+                        "probe_public_key": "g1",
+                        "load": { "lease_clock": { "id": 7, "until_ms": until_ms, "for_ms": 200 } },
+                    }))
+                    .unwrap()
+                };
+                let mut lives = LeaseLives::default();
+                bucket.put("nodes/n1.json", record(1_000)).await.unwrap();
+                assert!(!retire_dead_node(&bucket, "n1", &mut lives).await.unwrap());
+                tokio::time::sleep(Duration::from_millis(210)).await;
+                // The owner renewed in the meantime.
+                bucket.put("nodes/n1.json", record(1_100)).await.unwrap();
+                assert!(!retire_dead_node(&bucket, "n1", &mut lives).await.unwrap());
+                tokio::time::sleep(Duration::from_millis(210)).await;
+                assert!(retire_dead_node(&bucket, "n1", &mut lives).await.unwrap());
+                assert!(bucket.get("nodes/n1.json").await.unwrap().is_none());
+            })
+            .await
+            .unwrap();
+    }
 }

@@ -35,6 +35,15 @@ use std::sync::Mutex;
 
 use anyhow::anyhow;
 use anyhow::Context;
+use cello_logic::lease_life::LeaseLife;
+use cello_logic::lease_life::LeaseRead;
+use cello_logic::log_recovery;
+use cello_logic::log_recovery::Answer;
+use cello_logic::log_recovery::LifeSign;
+use cello_logic::log_recovery::Mode;
+use cello_logic::log_recovery::Recovery;
+use cello_logic::log_recovery::Step;
+use cello_logic::log_recovery::Stop;
 use cello_logic::log_tier;
 use cello_logic::log_tier::LogState;
 use tracing::info;
@@ -567,33 +576,170 @@ const RECOVERY_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5
 /// How long a boot waits behind another node's live claim before it says
 /// so again in the log.
 const RECOVERY_WAIT_REPORT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long recovery asks a silent ensemble member before it gives up the
+/// rows only that member may hold. Never below three lease lifetimes. After
+/// the bucket failed, a member that boots can need up to about 20 s until its
+/// next attempt, so a grace near this default leaves little room for that.
+pub const DEFAULT_WITNESS_GRACE_S: u64 = 20;
+/// How often a boot asks a silent member again. The member answers seconds
+/// after its power is back, and the boot goes on at once.
+const WITNESS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// See [`log_recovery::Timing::ask_gap_ms`]. A sweep asks every
+/// [`LOG_MAINTENANCE_TICK_MS`].
+const WITNESS_ASK_GAP_MS: u64 = 3 * LOG_MAINTENANCE_TICK_MS;
+/// How often a node that boots looks for logs the others left behind.
+const BOOT_SWEEP: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// What a recovery does when another node holds a live claim on the log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecoverMode {
-    /// A maintenance sweep: another node is on it, so there is nothing to
-    /// do here. Every peer used to take the claim over after a fixed wait
-    /// and repeat the same gather.
-    Sweep,
-    /// A boot, or a cold route that needs the seal: this node cannot go on
-    /// until the log is sealed, so it waits behind the claimant and takes
-    /// the claim over only once its heartbeat is stale.
-    Boot,
+/// What a boot is waiting for. An operator who reads it switches the node on.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WitnessWait {
+    pub servers: Vec<Awaited>,
+    pub waited_ms: u64,
 }
 
-/// The claimant's heartbeat while it gathers, beaten cooperatively at each
-/// step of the gather and the upload, and while a tail streams. A
-/// cooperative beat cannot race the seal, and it is deterministic under the
-/// simulated clock.
-struct ClaimBeat {
-    last_mono_ms: u64,
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Awaited {
+    /// Where recovery reached for it.
+    pub addr: String,
+    /// After this long recovery goes on without it. `None` while the bucket
+    /// shows that it is up, or while it answers: it is not given up then.
+    pub gives_up_in_ms: Option<u64>,
+    /// What it answers instead of its rows.
+    pub error: Option<String>,
 }
 
-impl ClaimBeat {
-    fn new() -> Self {
+/// What an operator has to know about acknowledged writes.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RecoveryReport {
+    /// This node does not start before another one is back, or given up.
+    pub waiting: Option<WitnessWait>,
+    /// This node does not start because the bucket takes nothing from it, or
+    /// does not answer. This is what it says.
+    pub bucket_error: Option<String>,
+    /// The cells that do not open on this node because an acknowledged write
+    /// of theirs is not safe, and why.
+    pub closed: BTreeMap<String, String>,
+    /// The cells that stay closed on every node until somebody decides, and
+    /// what goes missing then. `POST /recovery/reopen?cell=` decides it.
+    pub disputed: BTreeMap<String, crate::ltx_repl::Disputed>,
+    /// The dead nodes whose log this one cannot bring back, by address, and
+    /// why. None of their cells opens until it can.
+    pub failing: BTreeMap<String, String>,
+    /// `None` while the bucket fails.
+    pub losses: Option<Vec<DeclaredLoss>>,
+    /// The addresses of the nodes whose lease is live, reachable or not.
+    pub alive: Vec<String>,
+}
+
+/// The latest loss declared for one node of this fleet.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DeclaredLoss {
+    /// The address of the node whose acknowledged writes may be missing, if
+    /// its lease still exists.
+    pub server: Option<String>,
+    pub at_ms: u64,
+}
+
+pub fn witness_grace_ms_from_env() -> anyhow::Result<u64> {
+    let seconds =
+        crate::env_vars::positive_or("CELLO_LOG_WITNESS_GRACE_S", DEFAULT_WITNESS_GRACE_S)?;
+    Ok(seconds.saturating_mul(1_000))
+}
+
+/// By cell and cell epoch.
+pub(crate) type GatheredRows = BTreeMap<(String, u64), log_tier::TailRows<Vec<u8>>>;
+
+/// The cell epochs that lack rows: what the bucket has and how far to look.
+pub(crate) type Wanted = BTreeMap<(String, u64), (u64, u64)>;
+
+/// The first wanted row without a certain copy.
+pub(crate) fn first_missing<'a>(
+    wanted: &'a Wanted,
+    rows: &'a GatheredRows,
+) -> impl Iterator<Item = (&'a (String, u64), u64)> {
+    wanted.iter().filter_map(|(key, (covered, acked))| {
+        let none = log_tier::TailRows::default();
+        let missing = rows.get(key).unwrap_or(&none).missing(*covered, *acked);
+        Some((key, missing?))
+    })
+}
+
+/// Every row that a fold or a recovery finds on a disk, at another node or in a
+/// bundle comes in here, and a damaged copy counts as none. `false`: it is one.
+/// Two sound copies that differ close this cell and no other.
+pub(crate) fn offer_row(
+    rows: &mut GatheredRows,
+    cell: &str,
+    epoch: u64,
+    txid: u64,
+    bytes: Vec<u8>,
+) -> bool {
+    let position = cello_ltx::TXID(txid);
+    let checked = cello_ltx::ltx::check_file(&bytes, position, position);
+    if let Err(error) = &checked {
+        warn!(cell, epoch, txid, %error, "a copy of a row is damaged");
+    }
+    let sound = checked.ok().map(|checksum| (checksum, bytes));
+    let is_sound = sound.is_some();
+    let tail = rows.entry((cell.to_string(), epoch)).or_default();
+    tail.offer(txid, sound);
+    is_sound
+}
+
+/// A cell epoch, the row an upload stopped at, and what is left from there on.
+type Halt = ((String, u64), u64, log_tier::TailRows<Vec<u8>>);
+
+/// What one member of a dead session's ensemble answered.
+struct MemberSaid {
+    addr: String,
+    answer: Answer,
+    entries: Vec<Entry>,
+}
+
+impl MemberSaid {
+    fn only(addr: String, answer: Answer) -> Self {
         Self {
-            last_mono_ms: mono_ms(),
+            addr,
+            answer,
+            entries: Vec::new(),
         }
+    }
+}
+
+/// Why a recovery stopped before the log was sealed. It did not fail: somebody
+/// else goes on with it, or a later attempt does.
+#[derive(Debug)]
+struct Stopped(String);
+
+impl std::error::Error for Stopped {}
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn stopped(dead: &str, stop: Stop) -> anyhow::Error {
+    let why = match stop {
+        Stop::LeaseLive => format!("refusing to fence {dead}: its lease is live again"),
+        Stop::AnotherIsOnIt => format!("another node is recovering {dead}"),
+        Stop::Undecided => format!(
+            "node-log recovery for {dead}: no complete true witness, and a member is \
+             undecided; refusing to seal while member state remains unverified"
+        ),
+        Stop::TakenOver => {
+            format!("node-log recovery for {dead} was taken over by another node")
+        }
+        Stop::LostEveryRace => format!("node-log recovery for {dead} lost every CAS race"),
+    };
+    Stopped(why).into()
+}
+
+pub(crate) fn recovery_timing(grace_ms: u64) -> log_recovery::Timing {
+    log_recovery::Timing {
+        grace_ms,
+        ask_gap_ms: WITNESS_ASK_GAP_MS,
+        heartbeat_ms: RECOVERY_HEARTBEAT.as_millis() as u64,
+        claim_ttl_ms: RECOVERY_CLAIM_TTL.as_millis() as u64,
     }
 }
 
@@ -649,6 +795,16 @@ pub fn eviction_policy_from_env() -> anyhow::Result<cello_logic::log_evict::Evic
 // the lease has exactly one writer per process and a second one would
 // race the renewal guard.
 
+async fn read_lease(
+    bucket: &Bucket,
+    node: &str,
+) -> anyhow::Result<Option<crate::ownership_store::NodeLeaseWire>> {
+    let Some((bytes, _)) = bucket.get(&lease_key(node)).await? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
 fn lease_key(node: &str) -> String {
     format!("nodes/{node}.json")
 }
@@ -681,6 +837,7 @@ fn log_from_wire(log: &crate::ownership_store::NodeLogWire) -> anyhow::Result<lo
         },
         claimant: log.claimant.clone(),
         claimed_ms: log.claimed_ms,
+        owner_ms: log.owner_ms,
     })
 }
 
@@ -702,6 +859,7 @@ pub(crate) fn log_to_wire(
         bucket: record.kind == log_tier::SessionKind::Bucket,
         claimant: record.claimant.clone(),
         claimed_ms: record.claimed_ms,
+        owner_ms: record.owner_ms,
     }
 }
 
@@ -5169,15 +5327,29 @@ pub struct NodeLogManager {
     /// Proof that this node's previous process is gone; see
     /// [`Self::hold_data_dir`].
     data_dir_hold: std::sync::OnceLock<crate::machine::DataDirHold>,
-    /// Process-local single-flight locks for dead-session recovery. The map
-    /// stores weak values, so observing many historical sessions does not
-    /// retain one allocation per session for the process lifetime.
-    recovery_locks: Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// The recoveries of this process by dead session, one at a time each. One
+    /// that did not get through stays: it knows how long the members have
+    /// been silent.
+    recoveries: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Recovery>>>>,
+    /// Why the bucket keeps this node from starting, while it does, and when
+    /// that was last logged.
+    bucket_error: Mutex<Option<(String, u64)>>,
+    /// [`RECOVERY_GATHER_WINDOW_BYTES`]. A test narrows it.
+    gather_window_bytes: std::sync::atomic::AtomicU64,
+    /// See [`RecoveryReport::failing`]. By session.
+    failing: Mutex<BTreeMap<String, String>>,
     /// Sessions for which this process won the Open -> Recovering CAS. A
     /// failed elected pass can retry immediately; other processes wait for
     /// the bounded claim before they compete to replace it.
     task_stop: crate::ltx_repl::StopToken,
     child_tasks: crate::ltx_repl::TaskGroup,
+    /// See [`DEFAULT_WITNESS_GRACE_S`].
+    witness_grace_ms: u64,
+    /// Set while the boot waits for a member.
+    witness_wait: Mutex<Option<WitnessWait>>,
+    /// The copies of other nodes' logs on this node's disk. A recovery reads
+    /// them here, not over the network from itself.
+    held_copies: std::sync::OnceLock<Arc<FollowerStore>>,
 }
 
 struct NodeLogTaskOwner {
@@ -5700,6 +5872,7 @@ mod degraded_resume_guard_tests {
             kind: log_tier::SessionKind::Fleet,
             claimant: None,
             claimed_ms: None,
+            owner_ms: None,
         }
     }
 
@@ -6124,6 +6297,7 @@ mod recovery_heartbeat_tests {
                 bucket: false,
                 claimant: Some("n0".into()),
                 claimed_ms: Some(claimed_ms),
+                owner_ms: None,
             }),
             load: NodeLoadWire::default(),
         }
@@ -6194,11 +6368,14 @@ mod recovery_heartbeat_tests {
                 )
                 .await
                 .expect("seed claim");
-            let mut beat = ClaimBeat { last_mono_ms: 0 };
+            let mut recovery = manager.new_recovery();
+            recovery.held = true;
+            // The test process may be younger than one heartbeat.
+            recovery.timing.heartbeat_ms = 0;
             let tail = manager
                 .post_tail_with_beats(
                     "dead/gen9",
-                    &mut beat,
+                    &mut recovery,
                     "member",
                     "addr",
                     &TailReq {
@@ -6289,6 +6466,7 @@ impl NodeLogManager {
         let live_log = Arc::new(LiveLogTransitions::new(own_log));
         let task_stop = crate::ltx_repl::StopToken::new();
         let child_tasks = crate::ltx_repl::TaskGroup::new(task_stop.clone());
+        let witness_grace_ms = (ownership.lease_ttl_ms() * 3).max(DEFAULT_WITNESS_GRACE_S * 1_000);
         Self {
             node: session.split('/').next().unwrap_or(session).to_string(),
             session: session.to_string(),
@@ -6315,13 +6493,189 @@ impl NodeLogManager {
             bundle_loss_declared: std::sync::atomic::AtomicBool::new(false),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             data_dir_hold: std::sync::OnceLock::new(),
-            recovery_locks: Mutex::new(BTreeMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
             task_stop,
             child_tasks,
+            witness_grace_ms,
+            recoveries: Mutex::new(BTreeMap::new()),
+            bucket_error: Mutex::new(None),
+            gather_window_bytes: RECOVERY_GATHER_WINDOW_BYTES.into(),
+            failing: Mutex::new(BTreeMap::new()),
+            witness_wait: Mutex::new(None),
+            held_copies: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn with_witness_grace_ms(mut self, grace_ms: u64) -> Self {
+        self.witness_grace_ms = grace_ms.max(self.ownership.lease_ttl_ms() * 3);
+        self
+    }
+
+    pub fn witness_grace_ms(&self) -> u64 {
+        self.witness_grace_ms
+    }
+
+    /// What this boot waits for right now.
+    pub fn witness_wait(&self) -> Option<WitnessWait> {
+        self.witness_wait.lock().unwrap().clone()
+    }
+
+    /// Before this node gives a cell away: see [`crate::ltx_repl::LtxRepl::fold_tree`].
+    pub(crate) async fn before_release(&self, cell: &str) -> anyhow::Result<()> {
+        self.ltx.fold_tree(cell).await
+    }
+
+    pub fn hold_copies(&self, copies: Arc<FollowerStore>) {
+        let _ = self.held_copies.set(copies);
+    }
+
+    /// What this node waits for, the latest loss of every node the bucket
+    /// names one for, and who is up. The loss records stay forever, so this
+    /// holds after a restart and whichever node declared it. The bundles of
+    /// a session share the prefix with its loss records, one level deeper:
+    /// listing level by level costs the same however many there are.
+    pub async fn recovery_report(&self) -> anyhow::Result<RecoveryReport> {
+        let bucket_error = self.bucket_error.lock().unwrap().clone();
+        if let Some((error, _)) = bucket_error {
+            // Asking it for more could take as long as its timeouts.
+            return Ok(RecoveryReport {
+                waiting: self.witness_wait(),
+                bucket_error: Some(error),
+                closed: self.ltx.unfolded_cells(),
+                disputed: BTreeMap::new(),
+                failing: BTreeMap::new(),
+                losses: None,
+                alive: Vec::new(),
+            });
+        }
+        let latest_losses = async {
+            let (nodes, objects) = self.bucket.list_level("log/").await?;
+            let below = futures_util::future::try_join_all(
+                nodes.iter().map(|node| self.bucket.list_level(node)),
+            )
+            .await?;
+            let mut latest = BTreeMap::<String, u64>::new();
+            for meta in objects
+                .into_iter()
+                .chain(below.into_iter().flat_map(|(_, objects)| objects))
+            {
+                // `log/<node>.loss.json` or `log/<node>/<generation>.….loss.json`
+                let Some(name) = meta
+                    .location
+                    .as_ref()
+                    .strip_prefix("log/")
+                    .and_then(|key| key.strip_suffix(".loss.json"))
+                else {
+                    continue;
+                };
+                let node = name.split('/').next().unwrap_or(name);
+                let at_ms = meta.last_modified.timestamp_millis().max(0) as u64;
+                let known = latest.entry(node.to_string()).or_default();
+                *known = at_ms.max(*known);
+            }
+            anyhow::Ok(latest)
+        };
+        let leases = async {
+            let (_, objects) = self.bucket.list_level("nodes/").await?;
+            let reads = objects
+                .iter()
+                .map(|meta| self.bucket.get(meta.location.as_ref()));
+            let asked = LeaseRead::before(crate::ownership_store::now_ms(), mono_ms());
+            let mut leases = BTreeMap::new();
+            for (bytes, _) in futures_util::future::try_join_all(reads)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                let lease: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
+                let lease = lease.record(String::new());
+                let life = self.ownership.judge_lease(&lease, asked);
+                let alive = matches!(life, LeaseLife::Running { .. });
+                leases.insert(lease.node, (lease.addr, alive));
+            }
+            anyhow::Ok(leases)
+        };
+        self.ltx.check_unfolded_cells().await;
+        let disputed = self.ltx.disputed_cells();
+        let (latest, leases, disputed) =
+            futures_util::future::try_join3(latest_losses, leases, disputed).await?;
+        Ok(RecoveryReport {
+            waiting: self.witness_wait(),
+            bucket_error: None,
+            closed: self.ltx.unfolded_cells(),
+            disputed,
+            failing: (self.failing.lock().unwrap().iter())
+                .map(|(session, error)| {
+                    let node = session.split('/').next().unwrap_or(session);
+                    let addr = leases.get(node).map_or(node, |(addr, _)| addr);
+                    (addr.to_string(), error.clone())
+                })
+                .collect(),
+            losses: Some(
+                latest
+                    .into_iter()
+                    .map(|(node, at_ms)| DeclaredLoss {
+                        server: leases.get(&node).map(|(addr, _)| addr.clone()),
+                        at_ms,
+                    })
+                    .collect(),
+            ),
+            alive: leases
+                .into_values()
+                .filter(|(_, alive)| *alive)
+                .map(|(addr, _)| addr)
+                .collect(),
+        })
+    }
+
+    /// See [`crate::ltx_repl::LtxRepl::reopen_cell`].
+    pub async fn reopen_cell(&self, cell: &str) -> anyhow::Result<()> {
+        self.ltx.reopen_cell(cell).await
+    }
+
+    fn new_recovery(&self) -> Recovery {
+        Recovery::new(self.node.clone(), recovery_timing(self.witness_grace_ms))
+    }
+
+    /// Say what the boot waits for: at once, then every
+    /// [`RECOVERY_WAIT_REPORT`].
+    fn report_witness_wait(
+        &self,
+        dead: &str,
+        recovery: &Recovery,
+        addresses: &BTreeMap<String, String>,
+        wait: &mut Option<(u64, u64)>,
+    ) {
+        let now = mono_ms();
+        let (since, reported) = wait.get_or_insert((now, 0));
+        let state = WitnessWait {
+            servers: recovery
+                .silent
+                .iter()
+                .map(|(member, silence)| Awaited {
+                    addr: addresses.get(member).cloned().unwrap_or_default(),
+                    gives_up_in_ms: silence.left_ms,
+                    error: silence.error.clone(),
+                })
+                .collect(),
+            waited_ms: now.saturating_sub(*since),
+        };
+        if *reported == 0
+            || now.saturating_sub(*reported) >= RECOVERY_WAIT_REPORT.as_millis() as u64
+        {
+            *reported = now.max(1);
+            warn!(
+                dead,
+                servers = ?state.servers,
+                waited_ms = state.waited_ms,
+                "waiting for another node before this one starts: its disk may hold \
+                 acknowledged writes that exist nowhere else. Switch it on and this \
+                 node goes on at once"
+            );
+        }
+        *self.witness_wait.lock().unwrap() = Some(state);
     }
 
     /// Keep the data directory for the life of this process. The process that
@@ -6354,12 +6708,28 @@ impl NodeLogManager {
         }
         if let Some(folded) = read_record(&self.bucket, &self.node).await? {
             let session = format!("{}/{}", self.node, folded.wire.generation);
-            if session != self.session
-                && log_tier::takeover_gate(Some(&folded.record))
+            if session != self.session {
+                if log_tier::takeover_gate(Some(&folded.record))
                     == log_tier::TakeoverGate::RecoverFirst
-            {
-                info!(session, "recovering a predecessor session's node log");
-                self.recover_as(&session, RecoverMode::Boot).await?;
+                {
+                    info!(session, "recovering a predecessor session's node log");
+                    self.recover_as(&session, Mode::Boot).await?;
+                }
+                // The rows it kept on this disk go once nothing of its log is
+                // missing. A loss may be in them, and whoever recovered the log
+                // wrote it down.
+                let records = self.bucket.list_level(&format!("log/{}/", self.node)).await;
+                let its_own = format!("log/{session}.");
+                match records {
+                    Ok((_, records)) => {
+                        if (records.iter()).any(|it| it.location.as_ref().starts_with(&its_own)) {
+                            warn!(session, "keeping what this disk has of a log with a loss");
+                        } else {
+                            self.ltx.drop_rows_of_predecessors();
+                        }
+                    }
+                    Err(error) => warn!(%error, "keeping the rows of a recovered log"),
+                }
             }
         }
         // The install about to follow erases the record's only pointer to
@@ -6605,129 +6975,85 @@ impl NodeLogManager {
     /// Upload gathered rows into the per-cell layout: grouped per
     /// (cell, epoch), each group's contiguous tail merged into ONE L0
     /// segment (per-row fallback for non-contiguous chains), skipping
-    /// rows the per-cell watermark already covers. Shared by recovery's
-    /// gather and `fold_cell`. Any failure propagates —
-    /// callers must not seal past an incomplete fold. A recovery passes
+    /// rows the per-cell watermark already covers. Any failure
+    /// propagates — callers must not seal past an incomplete fold. A recovery passes
     /// its claim and its progress record, which carries the watermarks
     /// from one gather window to the next.
+    ///
+    /// Returns how many rows it uploaded, and for each cell epoch the row it
+    /// stopped at because no copy of it is certain, with everything behind it.
     async fn upload_gathered(
         &self,
-        gathered: BTreeMap<(String, u64, u64), Vec<u8>>,
-        mut claim: Option<(&str, &mut ClaimBeat, &mut recovery_progress::Progress)>,
-    ) -> anyhow::Result<usize> {
-        if gathered.is_empty() {
-            return Ok(0);
-        }
-        type CellRows = Vec<(u64, Vec<u8>)>;
-        let mut groups: BTreeMap<(String, u64), CellRows> = BTreeMap::new();
-        for ((cell, cell_epoch, txid), bytes) in gathered {
-            groups
-                .entry((cell, cell_epoch))
-                .or_default()
-                .push((txid, bytes));
-        }
-        if let Some((_, _, progress)) = claim.as_ref() {
-            groups.retain(|(cell, epoch), rows| {
-                if let Some(through) = progress.through(cell, *epoch) {
-                    rows.retain(|(txid, _)| *txid > through);
-                }
-                !rows.is_empty()
-            });
-        }
-        let uploads = groups.into_iter().map(|((cell, cell_epoch), rows)| {
+        gathered: GatheredRows,
+        (dead, recovery, progress): (&str, &mut Recovery, &mut recovery_progress::Progress),
+    ) -> anyhow::Result<(usize, Vec<Halt>)> {
+        let uploads = gathered.into_iter().filter_map(|((cell, cell_epoch), rows)| {
+            let known = progress.through(&cell, cell_epoch).unwrap_or(0);
+            let last = rows.last().filter(|last| *last > known)?;
             let ltx = self.ltx.clone();
-            async move {
-                let through = rows.last().expect("a gathered cell has at least one row").0;
-                let watermark = ltx.covered_txid(&cell, cell_epoch, through).await;
-                let rows: Vec<(u64, Vec<u8>)> = rows
-                    .into_iter()
-                    .filter(|(txid, _)| *txid > watermark)
-                    .collect();
-                if rows.is_empty() {
-                    return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize));
+            Some(async move {
+                let mut watermark = ltx.covered_txid(&cell, cell_epoch, last).await.max(known);
+                if rows.missing(watermark, last).is_some() {
+                    // This process may remember less than the bucket has, and
+                    // a row that is safe there must not count as lost.
+                    watermark = ltx.listed_txid(&cell, cell_epoch).await?.max(watermark);
                 }
-                let uploaded = rows.len();
-                let puts: Vec<(u64, u64, Vec<u8>)> =
-                    match crate::ltx_repl::LtxRepl::merge_l0_rows(&rows) {
-                        Some(merged) => {
-                            vec![(rows[0].0, rows[uploaded - 1].0, merged)]
-                        }
-                        None => rows
-                            .into_iter()
-                            .map(|(txid, bytes)| (txid, txid, bytes))
-                            .collect(),
-                    };
-                for (min_txid, max_txid, bytes) in puts {
-                    // Racing recoverers PUT the same idempotent keys, and
-                    // the object store answers the collision with a
-                    // retryable refusal, not corruption — one recoverer
-                    // backing off is all it takes to converge.
-                    let mut attempt = 0_u32;
-                    loop {
-                        match ltx
-                            .upload_raw_l0(&cell, cell_epoch, min_txid, max_txid, &bytes)
-                            .await
-                        {
-                            Ok(()) => break,
-                            Err(error) if attempt < 4 => {
-                                attempt += 1;
-                                let jitter = (min_txid.wrapping_mul(2654435761) >> 27) % 97;
-                                let wait = 150_u64 * (1 << attempt) + jitter;
-                                warn!(%error, cell, min_txid, attempt, "recovery upload refused; backing off");
-                                crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
-                            }
-                            Err(error) => {
-                                return Err(error).with_context(|| {
-                                    format!(
-                                        "recovery upload {cell} e{cell_epoch} \
-                                         t{min_txid}-{max_txid}"
-                                    )
-                                });
-                            }
-                        }
+                let (rows, stop) = rows.uploads(watermark, last);
+                let through = stop.as_ref().map_or(last, |(txid, _)| txid - 1);
+                // Racing recoverers PUT the same idempotent keys, and
+                // the object store answers the collision with a
+                // retryable refusal, not corruption — one recoverer
+                // backing off is all it takes to converge.
+                let mut attempt = 0_u32;
+                while let Err(error) = ltx.upload_rows(&cell, cell_epoch, &rows).await {
+                    if attempt == 4 {
+                        return Err(error);
                     }
+                    attempt += 1;
+                    let jitter = (through.wrapping_mul(2654435761) >> 27) % 97;
+                    let wait = 150_u64 * (1 << attempt) + jitter;
+                    warn!(%error, cell, through, attempt, "recovery upload refused; backing off");
+                    crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await;
                 }
-                anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, uploaded))
-            }
+                let stop = stop.map(|(txid, rest)| ((cell.clone(), cell_epoch), txid, rest));
+                let covered = recovery_progress::CoveredCell { cell, epoch: cell_epoch, through };
+                anyhow::Ok((covered, rows.len(), stop))
+            })
         });
+        let uploads: Vec<_> = uploads.collect();
         let mut count = 0_usize;
+        let mut stops = Vec::new();
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
         while let Some(uploaded) = futures_util::StreamExt::next(&mut uploads).await {
-            let (cell, uploaded) = uploaded?;
+            let (cell, uploaded, stop) = uploaded?;
             count += uploaded;
-            if let Some((dead, beat, progress)) = claim.as_mut() {
-                progress.completed(&self.bucket, cell).await;
-                self.beat_claim(dead, beat).await?;
-            }
+            stops.extend(stop);
+            progress.completed(&self.bucket, cell).await;
+            self.beat_claim(dead, recovery).await?;
         }
-        Ok(count)
+        Ok((count, stops))
     }
 
     /// Recover one dead SESSION's log: `dead` is `<node>/<generation>`.
     pub async fn recover(&self, dead: &str) -> anyhow::Result<()> {
-        self.recover_as(dead, RecoverMode::Sweep).await
+        self.recover_as(dead, Mode::Sweep).await
     }
 
-    pub(crate) async fn recover_as(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
-        let recovery_lock = {
-            let mut locks = self.recovery_locks.lock().unwrap();
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            match locks.get(dead).and_then(std::sync::Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    locks.insert(dead.to_string(), Arc::downgrade(&lock));
-                    lock
-                }
-            }
+    pub(crate) async fn recover_as(&self, dead: &str, mode: Mode) -> anyhow::Result<()> {
+        let recovery = {
+            let mut recoveries = self.recoveries.lock().unwrap();
+            let known = recoveries
+                .entry(dead.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(self.new_recovery())));
+            known.clone()
         };
         // A sweep that finds this process already recovering the session,
         // for a boot or a cold route, has nothing to add; waiting here held
         // the maintenance ticker for the length of the recovery.
-        let _single_flight = match mode {
-            RecoverMode::Boot => recovery_lock.lock().await,
-            RecoverMode::Sweep => match recovery_lock.try_lock() {
+        let mut recovery = match mode {
+            Mode::Boot | Mode::Route => recovery.lock().await,
+            Mode::Sweep => match recovery.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => {
                     info!(dead, "this node is already recovering the log");
@@ -6735,36 +7061,158 @@ impl NodeLogManager {
                 }
             },
         };
-        self.recover_serial(dead, mode).await
+        let result = self.drive_recovery(dead, mode, &mut recovery).await;
+        // One that left the log to another node stays too: it knows how long
+        // that node's claim has been standing still.
+        if result.as_ref().is_ok_and(|sealed| *sealed) {
+            self.recoveries.lock().unwrap().remove(dead);
+        }
+        if mode == Mode::Boot {
+            *self.witness_wait.lock().unwrap() = None;
+        }
+        if result.is_ok() {
+            self.bucket_works(mode);
+        }
+        let failed = result.as_ref().err().filter(|error| !error.is::<Stopped>());
+        let mut failing = self.failing.lock().unwrap();
+        match failed.map(|error| format!("{error:#}")) {
+            Some(error) => failing.insert(dead.to_string(), error),
+            None => failing.remove(dead),
+        };
+        result.map(|_| ())
     }
 
-    /// Refresh the claim's heartbeat once `RECOVERY_HEARTBEAT` has passed.
-    /// An error means another node took the claim over because this one
-    /// looked stale; the gather stops and the caller re-resolves.
-    async fn beat_claim(&self, dead: &str, beat: &mut ClaimBeat) -> anyhow::Result<()> {
-        if mono_ms().saturating_sub(beat.last_mono_ms) < RECOVERY_HEARTBEAT.as_millis() as u64 {
+    /// Write the heartbeat of this recovery, if one is due. An error means
+    /// another node took the claim over because this one looked stale; the
+    /// gather stops and the caller re-resolves.
+    async fn beat_claim(&self, dead: &str, recovery: &mut Recovery) -> anyhow::Result<()> {
+        if !recovery.beat_due(self.recovery_now()) {
             return Ok(());
         }
-        let Some(folded) = read_record(&self.bucket, dead).await? else {
+        let Some(folded) = self.noted(read_record(&self.bucket, dead).await)? else {
             return Ok(());
         };
-        let now = crate::ownership_store::now_ms();
-        let Some(refreshed) = log_tier::refresh_recovery(&folded.record, &self.node, now) else {
-            anyhow::bail!("node-log recovery for {dead} was taken over by another node");
-        };
-        // A lost CAS is a concurrent record write, not a lost claim; the
-        // next beat re-reads and refreshes again.
-        let _ = write_dead_record(
+        let beat = recovery
+            .beat(&folded.record, self.recovery_now())
+            .map_err(|stop| stopped(dead, stop))?;
+        // A lost CAS is a concurrent record write, not a lost claim; the next
+        // beat re-reads and refreshes again.
+        self.rewrite_dead(dead, &folded, &beat).await?;
+        Ok(())
+    }
+
+    /// Read a dead session's record, and whether the session is over.
+    async fn read_judged(&self, dead: &str) -> anyhow::Result<Option<(FoldedRead, bool)>> {
+        let mut waited = false;
+        loop {
+            let asked = LeaseRead::before(crate::ownership_store::now_ms(), mono_ms());
+            let Some(read) = read_record(&self.bucket, dead).await? else {
+                return Ok(None);
+            };
+            if self.is_gone(dead) {
+                return Ok(Some((read, true)));
+            }
+            if let Some(over) = self.is_over(&read.wire, asked, &mut waited).await {
+                return Ok(Some((read, over)));
+            }
+        }
+    }
+
+    /// Whether the lease that was just read is over. `None`: read it again.
+    /// Where the wall clock says so and nothing proves it yet, this waits for
+    /// the proof. That takes one lease at the most, and only the first time.
+    async fn is_over(
+        &self,
+        lease: &crate::ownership_store::NodeLeaseWire,
+        asked: LeaseRead,
+        waited: &mut bool,
+    ) -> Option<bool> {
+        let lease = lease.clone().record(String::new());
+        match self.ownership.judge_lease(&lease, asked) {
+            LeaseLife::Over => Some(true),
+            LeaseLife::Unproven { until_mono_ms } if !*waited => {
+                *waited = true;
+                let left = until_mono_ms.saturating_sub(mono_ms());
+                crate::asyncrt::sleep(std::time::Duration::from_millis(left)).await;
+                None
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// The time as [`log_recovery`] wants it.
+    fn recovery_now(&self) -> log_recovery::Now {
+        log_recovery::Now {
+            mono_ms: mono_ms(),
+            wall_ms: crate::ownership_store::now_ms(),
+            writes: self.ownership.own_writes(),
+        }
+    }
+
+    /// The bucket failed before or in a write of this node, so the others may
+    /// have the same trouble: their silence proves nothing for now.
+    fn noted<T>(&self, result: anyhow::Result<T>) -> anyhow::Result<T> {
+        if result.is_err() {
+            self.ownership.note_own_write(false);
+        }
+        result
+    }
+
+    /// The bucket failed a recovery. A boot has nothing better to do than to
+    /// try again; anybody else has its own next attempt.
+    fn after_failure(
+        &self,
+        dead: &str,
+        mode: Mode,
+        error: anyhow::Error,
+    ) -> anyhow::Result<log_recovery::Event<'static>> {
+        if mode != Mode::Boot {
+            return Err(error);
+        }
+        let error = format!("{error:#}");
+        let now = mono_ms();
+        let mut last = self.bucket_error.lock().unwrap();
+        let reported = last.as_ref().map(|(_, at)| *at);
+        let due = |at: u64| now.saturating_sub(at) >= RECOVERY_WAIT_REPORT.as_millis() as u64;
+        if reported.is_none_or(due) {
+            warn!(
+                dead,
+                error, "this node cannot start while the bucket fails; it keeps trying"
+            );
+        }
+        *last = Some((error, reported.filter(|at| !due(*at)).unwrap_or(now)));
+        Ok(log_recovery::Event::Failed)
+    }
+
+    /// Only a boot said that the bucket fails.
+    fn bucket_works(&self, mode: Mode) {
+        if mode == Mode::Boot {
+            *self.bucket_error.lock().unwrap() = None;
+        }
+    }
+
+    /// CAS `record` over the one just read. `false` means it moved.
+    async fn rewrite_dead(
+        &self,
+        dead: &str,
+        read: &FoldedRead,
+        record: &log_tier::LogRecord,
+    ) -> anyhow::Result<bool> {
+        let written = write_dead_record(
             &self.bucket,
             dead,
-            &folded.wire,
-            &refreshed,
-            folded.may_have_fleet_acks,
-            &folded.token,
+            &read.wire,
+            record,
+            read.may_have_fleet_acks,
+            &read.token,
         )
-        .await?;
-        beat.last_mono_ms = mono_ms();
-        Ok(())
+        .await;
+        let applied = self.noted(written)?.is_some();
+        // A write that lost its race proves only that the bucket can read.
+        if applied {
+            self.ownership.note_own_write(true);
+        }
+        Ok(applied)
     }
 
     /// The tail POST with the recovery claim beaten while the bytes stream:
@@ -6776,640 +7224,571 @@ impl NodeLogManager {
     async fn post_tail_with_beats(
         &self,
         dead: &str,
-        beat: &mut ClaimBeat,
+        recovery: &mut Recovery,
         member: &str,
         addr: &str,
         req: &TailReq,
     ) -> anyhow::Result<TailReply> {
-        self.beat_claim(dead, beat).await?;
+        self.beat_claim(dead, recovery).await?;
         let mut tail = std::pin::pin!(self.post_tail(member, addr, req));
         loop {
             crate::asyncrt::select_biased! {
                 "a finished tail wins the tie so a due heartbeat does not delay it";
                 result = &mut tail => return result,
                 _ = crate::asyncrt::sleep(RECOVERY_HEARTBEAT) => {
-                    self.beat_claim(dead, beat).await?;
+                    self.beat_claim(dead, recovery).await?;
                 }
             }
         }
     }
 
-    async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
-        let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
-        for _attempt in 0..5 {
-            let Some(folded) = read_record(&self.bucket, dead).await? else {
-                return Ok(());
-            };
-            let FoldedRead {
-                record,
-                may_have_fleet_acks,
-                token,
-                wire,
-            } = folded;
-            // Re-judge deadness on the record actually being fenced: the
-            // caller's verdict may be stale — an owner
-            // can restart between the read that justified this call and
-            // now, and the spec's RecoverLog is enabled only past expiry
-            // AT the step. A live lease is an error, not a skip: the
-            // caller's claim must refuse and re-resolve to routing.
-            let now = crate::ownership_store::now_ms();
-            anyhow::ensure!(
-                wire.expires_ms <= now || self.is_gone(dead),
-                "refusing to fence {dead}: its lease is live again (expires in {}ms)",
-                wire.expires_ms.saturating_sub(now)
-            );
-            // No justification pin: the record is keyed by session, so a
-            // revived process writes a NEW key and can never step this one.
-            // The only concurrent writer is a rival recoverer, and every
-            // recovery step is a CAS or an idempotent upload — a lost CAS
-            // re-reads and converges on the rival's outcome.
-            let mut fresh_recovery = false;
-            match record.state {
-                LogState::Sealed => return Ok(()),
-                LogState::Open => {
-                    let Some(recovering) = log_tier::start_recovery(&record, &self.node, now)
-                    else {
-                        continue;
-                    };
-                    if write_dead_record(
-                        &self.bucket,
-                        dead,
-                        &wire,
-                        &recovering,
-                        may_have_fleet_acks,
-                        &token,
-                    )
-                    .await?
-                    .is_none()
-                    {
-                        continue; // lost the CAS; re-read
+    /// Drive the [`Recovery`] of one dead session until it is done or has to
+    /// stop. `false`: another node is on it. Every decision is made there; this only reads, writes, asks and
+    /// uploads what it says.
+    async fn drive_recovery(
+        &self,
+        dead: &str,
+        mode: Mode,
+        recovery: &mut Recovery,
+    ) -> anyhow::Result<bool> {
+        let started = mono_ms();
+        let mut read: Option<FoldedRead> = None;
+        let mut gathered = GatheredRows::new();
+        let mut addresses = BTreeMap::new();
+        // Since when it waits, and when it said so last.
+        let mut wait: Option<(u64, u64)> = None;
+        let mut behind: Option<(u64, u64)> = None;
+        let mut step = recovery.begin(mode);
+        loop {
+            let event = match step {
+                Step::Read => match self.noted(self.read_judged(dead).await) {
+                    Ok(found) => {
+                        let over = found.as_ref().is_some_and(|(_, over)| *over);
+                        read = found.map(|(read, _)| read);
+                        log_recovery::Event::Record(read.as_ref().map(|read| log_recovery::Found {
+                            record: &read.record,
+                            over,
+                            fleet_acks: read.may_have_fleet_acks,
+                        }))
                     }
-                    fresh_recovery = true;
-                }
-                LogState::Recovering if log_tier::recovery_claimed_by(&record, &self.node) => {}
-                LogState::Recovering
-                    if log_tier::recovery_claim_live(&record, now, stale_after_ms) =>
-                {
-                    // The Open -> Recovering CAS elects one reader, and its
-                    // heartbeat is the proof it is still reading. A sweep
-                    // leaves it alone. A boot cannot go on without the seal,
-                    // so it waits; the wait ends when the log seals or the
-                    // heartbeat goes stale, and the next pass takes over.
-                    let claimant = record.claimant.clone().unwrap_or_default();
-                    if mode == RecoverMode::Sweep {
-                        info!(dead, claimant, "another node is recovering this log");
-                        return Ok(());
-                    }
-                    let waited_from = mono_ms();
-                    let mut reported = waited_from;
-                    loop {
-                        crate::asyncrt::sleep(RECOVERY_CLAIM_POLL).await;
-                        let Some(current) = read_record(&self.bucket, dead).await? else {
-                            return Ok(());
-                        };
-                        let now = crate::ownership_store::now_ms();
-                        if current.record.state == LogState::Sealed {
-                            return Ok(());
-                        }
-                        if !log_tier::recovery_claim_live(&current.record, now, stale_after_ms) {
-                            break;
-                        }
-                        if mono_ms().saturating_sub(reported)
-                            >= RECOVERY_WAIT_REPORT.as_millis() as u64
-                        {
-                            reported = mono_ms();
-                            info!(
-                                dead,
-                                claimant,
-                                waited_ms = mono_ms().saturating_sub(waited_from),
-                                "waiting behind another node's live recovery"
-                            );
-                        }
-                    }
-                    continue;
-                }
-                LogState::Recovering => {
-                    let Some(taken) =
-                        log_tier::take_over_recovery(&record, &self.node, now, stale_after_ms)
-                    else {
-                        continue;
-                    };
-                    warn!(
-                        dead,
-                        stale_claimant = record.claimant.as_deref().unwrap_or("none"),
-                        "taking over a stale recovery claim"
-                    );
-                    if write_dead_record(
-                        &self.bucket,
-                        dead,
-                        &wire,
-                        &taken,
-                        may_have_fleet_acks,
-                        &token,
-                    )
-                    .await?
-                    .is_none()
-                    {
-                        continue; // lost the CAS; re-read
-                    }
-                }
-            }
-            let mut beat = ClaimBeat::new();
-            let Some(folded) = read_record(&self.bucket, dead).await? else {
-                return Ok(());
-            };
-            let FoldedRead {
-                record,
-                may_have_fleet_acks,
-                token: _,
-                wire: dead_wire,
-            } = folded;
-            if record.state == LogState::Sealed {
-                return Ok(());
-            }
-
-            let now = crate::ownership_store::now_ms();
-            let pass_started = mono_ms();
-            // A bucket session has no ensemble and never recruits one, so no
-            // member can hold a fragment: skip the seal/tail loop outright —
-            // no `post_seal`/`post_tail` RPCs for bucket recovery — and let
-            // the whole-prefix bundle drain below do the entire fold.
-            let bucket_session = record.kind == log_tier::SessionKind::Bucket;
-            let members = (!bucket_session).then_some(&record.ensemble);
-            let mut complete_witnesses = 0_usize;
-            // A member is CONCLUSIVE when its fate is known: lease provably
-            // expired and unreachable, reachable with a different fragment
-            // epoch, or reachable with an explicitly incomplete retained
-            // range. A failed tail or an old response without that range is
-            // inconclusive. Only a fully conclusive, witness-free epoch with
-            // possible fleet acknowledgements may declare bounded loss.
-            let mut inconclusive = 0_usize;
-            let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
-            // "A blink is not death" applies to loss declaration too: a
-            // member whose lease merely lapsed (a restart, a fleet-wide
-            // power cycle) is NOT conclusively gone — its fsync'd fragments
-            // boot back in seconds, and declaring loss against boot order
-            // would discard acked writes sitting intact on disk — so a
-            // 3x-TTL grace applies to MEMBER fate here, unrelated to the
-            // sweep (which, under the fold, judges the record's own
-            // published expiry with no grace).
-            let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
-            let dead_long_dead = dead_wire.expires_ms.saturating_add(grace_ms) < now;
-            enum MemberGather {
-                Complete(Vec<Entry>),
-                Partial {
-                    inconclusive: bool,
-                    entries: Vec<Entry>,
+                    Err(error) => self.after_failure(dead, mode, error)?,
                 },
-            }
-            let record_epoch = record.epoch;
-            let mut member_futs: futures_util::stream::FuturesUnordered<_> = members
-                .into_iter()
-                .flatten()
-                .map(|member| {
-                    let member = member.as_str();
-                    async move {
-                        let lease = self.ownership.read_node_lease(member).await;
-                        let (lease_live, lease_long_dead, addr) = match lease {
-                            Ok(Some(lease)) => (
-                                lease.expires_ms > now,
-                                lease.expires_ms.saturating_add(grace_ms) < now,
-                                lease.addr,
-                            ),
-                            Ok(None) => {
-                                if dead_long_dead {
-                                    warn!(
-                                        member,
-                                        dead,
-                                        epoch = record_epoch,
-                                        "ensemble member lease is absent past the witness grace; \
-                                         treating member as gone"
-                                    );
-                                    return MemberGather::Partial {
-                                        inconclusive: false,
-                                        entries: Vec::new(),
-                                    };
-                                }
-                                return MemberGather::Partial {
-                                    inconclusive: true,
-                                    entries: Vec::new(),
-                                };
-                            }
-                            Err(_) => {
-                                return MemberGather::Partial {
-                                    inconclusive: true,
-                                    entries: Vec::new(),
-                                };
-                            }
-                        };
-                        let seal = SealReq {
-                            leader: dead.to_string(),
-                            epoch: record_epoch,
-                        };
-                        let sealed = match self
-                            .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
-                            .await
-                        {
-                            Ok(sealed) => sealed,
-                            Err(error) => {
-                                if seal_proves_member_gone(&error) {
-                                    warn!(
-                                        member,
-                                        dead,
-                                        addr = addr.as_str(),
-                                        epoch = record_epoch,
-                                        "recovery seal reached a different node session at the member's address; \
-                                         the old member is gone — restart that address with its old id on the \
-                                         same disk to serve the tail, or recovery declares bounded loss past the grace"
-                                    );
-                                    return MemberGather::Partial {
-                                        inconclusive: lease_live || !lease_long_dead,
-                                        entries: Vec::new(),
-                                    };
-                                }
-                                let answered = error.downcast_ref::<PeerHttpError>().is_some()
-                                    || error.downcast_ref::<serde_json::Error>().is_some();
-                                return MemberGather::Partial {
-                                    inconclusive: answered || lease_live || !lease_long_dead,
-                                    entries: Vec::new(),
-                                };
-                            }
-                        };
-                        let held_fragment_epoch =
-                            sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
-                        let tail_req = TailReq {
-                            leader: dead.to_string(),
-                        };
-                        let mut tail = match self.post_tail(member, &addr, &tail_req).await {
-                            Ok(TailReply::Ranged(tail)) => tail,
-                            Ok(TailReply::Legacy { .. }) => {
-                                warn!(
-                                    member,
-                                    dead,
-                                    epoch = record_epoch,
-                                    "recovery received a legacy tail without range evidence"
-                                );
-                                return MemberGather::Partial {
-                                    inconclusive: true,
-                                    entries: Vec::new(),
-                                };
-                            }
-                            Err(error) => {
-                                warn!(
-                                    member,
-                                    dead,
-                                    epoch = record_epoch,
-                                    %error,
-                                    "recovery could not read a sealed member's tail"
-                                );
-                                return MemberGather::Partial {
-                                    inconclusive: held_fragment_epoch == record_epoch,
-                                    entries: Vec::new(),
-                                };
-                            }
-                        };
-                        tail.entries.sort_by_key(|entry| entry.seq);
-                        if held_fragment_epoch == record_epoch {
-                            match sealed.base {
-                                Some(base)
-                                    if tail.range.fragment_epoch == held_fragment_epoch
-                                        && tail.range.base == base
-                                        && tail.range.end == sealed.end
-                                        && tail.range.complete
-                                        && sealed.fragment_epoch == held_fragment_epoch
-                                        && tail_covers_sealed_range(
-                                            base,
-                                            sealed.end,
-                                            &tail.entries,
-                                        ) =>
-                                {
-                                    return MemberGather::Complete(tail.entries);
-                                }
-                                Some(base)
-                                    if tail.range.fragment_epoch == held_fragment_epoch
-                                        && tail.range.base == base
-                                        && tail.range.end == sealed.end
-                                        && (!tail.range.complete
-                                            || !tail_covers_sealed_range(
-                                                base,
-                                                sealed.end,
-                                                &tail.entries,
-                                            )) =>
-                                {
-                                    warn!(
-                                        dead,
-                                        member,
-                                        base,
-                                        end = sealed.end,
-                                        "sealed follower returned an incomplete tail"
-                                    );
-                                    return MemberGather::Partial {
-                                        inconclusive: false,
-                                        entries: tail.entries,
-                                    };
-                                }
-                                Some(base) => {
-                                    warn!(
-                                        dead,
-                                        member,
-                                        base,
-                                        end = sealed.end,
-                                        tail_epoch = tail.range.fragment_epoch,
-                                        tail_base = tail.range.base,
-                                        tail_end = tail.range.end,
-                                        tail_complete = tail.range.complete,
-                                        "sealed follower returned inconsistent tail metadata"
-                                    );
-                                    return MemberGather::Partial {
-                                        inconclusive: true,
-                                        entries: tail.entries,
-                                    };
-                                }
-                                None => {
-                                    warn!(
-                                        dead,
-                                        member, "sealed follower did not report its retained range"
-                                    );
-                                    return MemberGather::Partial {
-                                        inconclusive: true,
-                                        entries: tail.entries,
-                                    };
-                                }
-                            }
+                Step::Write(record) => {
+                    let read = read.as_mut().expect("a write follows a read");
+                    let applied = match self.rewrite_dead(dead, read, &record).await {
+                        Ok(applied) => applied,
+                        Err(error) => {
+                            let event = self.after_failure(dead, mode, error)?;
+                            step = recovery.step(event, self.recovery_now());
+                            continue;
                         }
-                        MemberGather::Partial {
-                            inconclusive: false,
-                            entries: tail.entries,
+                    };
+                    if applied {
+                        let before = std::mem::replace(&mut read.record, record);
+                        let taken = read.record.claimant.as_deref() == Some(self.node.as_str());
+                        match before.claimant {
+                            Some(stale_claimant) if taken && stale_claimant != self.node => {
+                                warn!(dead, stale_claimant, "taking over a stale recovery claim")
+                            }
+                            _ => {}
                         }
                     }
-                })
-                .collect();
-            if !member_futs.is_empty() {
-                self.beat_claim(dead, &mut beat).await?;
-            }
-            while !member_futs.is_empty() {
-                let outcome = crate::asyncrt::select_biased! {
-                    "a completed member seal+tail wins a tie with a heartbeat tick";
-                    next = futures_util::StreamExt::next(&mut member_futs) => next,
-                    _ = crate::asyncrt::sleep(RECOVERY_HEARTBEAT) => {
-                        self.beat_claim(dead, &mut beat).await?;
-                        continue;
-                    }
-                };
-                self.beat_claim(dead, &mut beat).await?;
-                match outcome {
-                    Some(MemberGather::Complete(entries)) => {
-                        complete_witnesses += 1;
-                        for entry in entries {
-                            gathered
-                                .insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
-                        }
-                    }
-                    Some(MemberGather::Partial {
-                        inconclusive: inc,
-                        entries,
-                    }) => {
-                        if inc {
-                            inconclusive += 1;
-                        }
-                        for entry in entries {
-                            gathered
-                                .insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
-                        }
-                    }
-                    None => break,
+                    log_recovery::Event::Wrote(applied)
                 }
-            }
-            let members_ms = mono_ms().saturating_sub(pass_started);
-            // `may_have_fleet_acks` was CASed before the epoch's first fleet
-            // credit, so this marker without a complete witness means that
-            // acked frames can be missing. If any member's state remains
-            // inconclusive, keep failing loudly because its data can still
-            // become readable. If every member is conclusive, declare the
-            // bounded loss AS A RECORD: a permanent object beside the log
-            // record stating what was unrecoverable, then proceed to the
-            // drain and the seal. "Loss is a record, never a prompt." The
-            // verdict rests on the members alone, so it is reached before
-            // the bundle drain: a pass that must refuse to seal refuses
-            // before it reads the session, not after. The verdict itself is
-            // `may_declare_bounded_loss`: identical to the fleet guard it
-            // replaces, and never true for a bucket session — a bucket pass
-            // drains bundles, never declares.
-            if complete_witnesses == 0
-                && log_tier::may_declare_bounded_loss(&record, may_have_fleet_acks)
-            {
-                anyhow::ensure!(
-                    inconclusive == 0,
-                    "node-log recovery for {dead}: no complete true witness among {:?} and \
-                     {inconclusive} member(s) undecided; refusing to seal while \
-                     member state remains unverified",
-                    record.ensemble
-                );
-                let loss = serde_json::json!({
-                    "leader": dead,
-                    "epoch": record.epoch,
-                    "declared_at_ms": now,
-                    "declared_by": self.node,
-                    "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
-                    "note": "no complete true witness survived; acked writes within the \
-                             final flush window may be unrecovered",
-                });
-                self.bucket
-                    .put(
-                        &format!("log/{dead}.e{}.loss.json", record.epoch),
-                        serde_json::to_vec(&loss)?,
-                    )
-                    .await?;
-                warn!(
-                    dead,
-                    epoch = record.epoch,
-                    "declared bounded loss: no complete true witness for an active log; \
-                     recovery record written"
-                );
-            }
-            // The dead leader's un-drained bundles are bucket-durable
-            // coverage that recovery folds into the per-cell prefixes —
-            // one GET per bundle, sliced locally, the same idempotent
-            // per-cell PUTs as the follower gather. This runs regardless
-            // of the witness outcome: even a declared loss drains what
-            // the bucket already holds. EVERY retained bundle, not only
-            // the record epoch's: a live reconfiguration steps the epoch
-            // behind a barrier that counts bundle coverage as tiered, so
-            // rows can be durable only in a prior epoch's bundle — an
-            // epoch filter here sealed them out of the per-cell layout
-            // forever (the RecoveryEpochFilter tooth). What bounds this
-            // gather to the true un-drained window is bundle GC deleting
-            // covered bundles, not a filter that can orphan acked rows;
-            // the covered-txid check in the upload still bounds the
-            // uploads. Concurrent GETs: the profiling round measured the
-            // serial gather at 89-112 s over ~1,300 bundles — the whole
-            // outage.
-            //
-            // The bundles fold in WINDOWS of `RECOVERY_GATHER_WINDOW_BYTES`,
-            // each read, uploaded per cell, and released before the next is
-            // read, so the process holds one window of the session and not
-            // the session (#957: the whole-session gather cost 0.95 GB of
-            // process memory per GB of session and OOM-killed a 16 GB node
-            // past a 40-minute session). Windows make the fold ORDER-
-            // DEPENDENT where the whole-session gather was not: a window
-            // raises the per-cell watermark to the last txid it uploads,
-            // and every later window skips rows at or below it, which is
-            // correct only if every later window's rows for a cell epoch
-            // lie at or above that txid. Flush order guarantees this: the
-            // shipper reads each cell from its durable txid upward, so
-            // consecutive bundles carry adjacent ranges (a credited flush)
-            // or a repeat that extends the earlier one (an uncredited
-            // flush re-read from the same durable txid), and never a lower
-            // range. Flush order is numeric (epoch, seq) order — a key sort
-            // puts `e10-` before `e9-` — and the follower tails, the newest
-            // acked rows of the current epoch, fold with the LAST window;
-            // folded first, their txids would have raised the watermark
-            // over every bundled row behind them and orphaned the session.
-            let bundle_metas = self
-                .bucket
-                .list(&format!("log/{dead}/bundle/"))
-                .await
-                .with_context(|| format!("list retained recovery bundles for {dead}"))?;
-            let bundles_read = bundle_metas.len();
-            let window_bytes = RECOVERY_GATHER_WINDOW_BYTES;
-            let windows = gather_windows(
-                bundle_metas
-                    .into_iter()
-                    .map(|meta| (meta.location.as_ref().to_string(), meta.size))
-                    .collect(),
-                window_bytes,
-            );
-            let window_count = windows.len();
-            // Loaded ahead of the first upload, as before the windows: a
-            // session with nothing to fold costs no checkpoint listing.
-            let mut progress: Option<recovery_progress::Progress> = None;
-            let mut count = 0_usize;
-            let mut bundles_ms = 0_u64;
-            let mut upload_ms = 0_u64;
-            let mut gathered_bytes = 0_u64;
-            let mut tail = Some(std::mem::take(&mut gathered));
-            for (index, window) in windows.into_iter().enumerate() {
-                let fetch_started = mono_ms();
-                let fetches = window.into_iter().map(|key| {
-                    let bucket = self.bucket.clone();
-                    async move {
-                        let fetched = bucket
-                            .get(&key)
-                            .await
-                            .with_context(|| format!("read retained recovery bundle {key}"))?;
-                        let (bytes, _) = fetched
-                            .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?;
-                        anyhow::Ok((key, bytes))
-                    }
-                });
-                let mut fetches = futures_util::stream::iter(fetches)
-                    .buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
-                while let Some(fetched) = futures_util::StreamExt::next(&mut fetches).await {
-                    self.beat_claim(dead, &mut beat).await?;
-                    let (key, bytes) = fetched?;
-                    let rows = cello_ltx::bundle::decode_rows(&bytes)
-                        .with_context(|| format!("decode retained recovery bundle {key}"))?;
-                    for row in rows {
-                        let payload = cello_ltx::bundle::slice(&bytes, &row)
-                            .with_context(|| format!("read a row from recovery bundle {key}"))?;
-                        gathered
-                            .entry((row.cell, row.cell_epoch, row.txid))
-                            .or_insert_with(|| payload.to_vec());
+                Step::Ask => {
+                    let read = read.as_ref().expect("a question follows a read");
+                    let answers = self
+                        .ask_members(dead, read, recovery, &mut gathered, &mut addresses)
+                        .await;
+                    match answers {
+                        Ok(answers) => {
+                            self.bucket_works(mode);
+                            log_recovery::Event::Answers(answers)
+                        }
+                        Err(error) => self.after_failure(dead, mode, error)?,
                     }
                 }
-                drop(fetches);
-                if index + 1 == window_count {
-                    // The same bytes under the same key wherever a row is
-                    // held; the follower's copy stays the one uploaded, as
-                    // it was when the whole session folded at once.
-                    for (key, bytes) in tail.take().into_iter().flatten() {
-                        gathered.insert(key, bytes);
+                Step::BringIn { loss } => {
+                    let read = read.as_ref().expect("an upload follows a read");
+                    if loss {
+                        self.declare_loss(dead, &read.record).await?;
+                    }
+                    if let Some((since, _)) = wait.take() {
+                        info!(
+                            dead,
+                            waited_ms = mono_ms().saturating_sub(since),
+                            loss,
+                            "the wait for another node is over"
+                        );
+                    }
+                    self.bring_in(dead, std::mem::take(&mut gathered), recovery)
+                        .await?;
+                    log_recovery::Event::BroughtIn
+                }
+                Step::Wait(None) => {
+                    if self.bucket_error.lock().unwrap().is_none() {
+                        self.report_witness_wait(dead, recovery, &addresses, &mut wait);
+                    }
+                    crate::asyncrt::sleep(WITNESS_POLL).await;
+                    log_recovery::Event::Waited
+                }
+                Step::Wait(Some(claimant)) => {
+                    if mode == Mode::Boot {
+                        *self.witness_wait.lock().unwrap() = None;
+                    }
+                    let now = mono_ms();
+                    let (since, reported) = behind.get_or_insert((now, now));
+                    if now.saturating_sub(*reported) >= RECOVERY_WAIT_REPORT.as_millis() as u64 {
+                        *reported = now;
+                        info!(
+                            dead,
+                            claimant,
+                            waited_ms = now.saturating_sub(*since),
+                            "waiting behind another node's live recovery"
+                        );
+                    }
+                    match self.beat_claim(dead, recovery).await {
+                        Ok(()) => {
+                            self.bucket_works(mode);
+                            crate::asyncrt::sleep(RECOVERY_CLAIM_POLL).await;
+                            log_recovery::Event::Waited
+                        }
+                        Err(error) => self.after_failure(dead, mode, error)?,
                     }
                 }
-                bundles_ms += mono_ms().saturating_sub(fetch_started);
-                let held: u64 = gathered.values().map(|bytes| bytes.len() as u64).sum();
-                gathered_bytes += held;
-                // Skip rows the drain points already folded into the
-                // per-cell prefix: one listing per cell bounds uploads to
-                // the true un-drained tail, so recovery cost tracks the
-                // flush window, not the epoch's age. LTX TXIDs are
-                // contiguous per epoch, so coverage up to the listed
-                // maximum is coverage of everything at or below it. Cells
-                // drive concurrently — the sequential version cost the lab
-                // ~47 s for 180 entries — while rows within a cell stay
-                // ordered; any failure aborts the pass before the record
-                // can seal.
-                if gathered.is_empty() {
+                Step::Done => {
+                    info!(
+                        dead,
+                        total_ms = mono_ms().saturating_sub(started),
+                        "the dead session's log is sealed"
+                    );
+                    return Ok(true);
+                }
+                Step::Stop(Stop::AnotherIsOnIt) => {
+                    info!(dead, "another node is recovering this log");
+                    return Ok(false);
+                }
+                Step::Stop(stop) => return Err(stopped(dead, stop)),
+            };
+            step = recovery.step(event, self.recovery_now());
+        }
+    }
+
+    /// Ask every member of the dead session at once, beating meanwhile. What
+    /// they hand out goes to `gathered`, whatever they answer.
+    async fn ask_members(
+        &self,
+        dead: &str,
+        read: &FoldedRead,
+        recovery: &mut Recovery,
+        gathered: &mut GatheredRows,
+        addresses: &mut BTreeMap<String, String>,
+    ) -> anyhow::Result<Vec<(String, Answer)>> {
+        gathered.clear();
+        // A bucket session has no ensemble and never recruits one, so no
+        // member can hold a fragment: nobody is asked, and the whole-prefix
+        // bundle drain does the entire fold.
+        let bucket_session = read.record.kind == log_tier::SessionKind::Bucket;
+        let members = (!bucket_session).then_some(&read.record.ensemble);
+        let mut asked: futures_util::stream::FuturesUnordered<_> = members
+            .into_iter()
+            .flatten()
+            .map(|member| async move { (member, self.ask_member(dead, read, member).await) })
+            .collect();
+        let mut answers = Vec::new();
+        let mut damaged = false;
+        if !asked.is_empty() {
+            self.beat_claim(dead, recovery).await?;
+        }
+        while !asked.is_empty() {
+            let next = crate::asyncrt::select_biased! {
+                "a completed member seal+tail wins a tie with a heartbeat tick";
+                next = futures_util::StreamExt::next(&mut asked) => next,
+                _ = crate::asyncrt::sleep(RECOVERY_HEARTBEAT) => {
+                    self.beat_claim(dead, recovery).await?;
                     continue;
                 }
-                let upload_started = mono_ms();
-                if progress.is_none() {
-                    progress = Some(if fresh_recovery {
-                        recovery_progress::Progress::fresh(dead)
-                    } else {
-                        recovery_progress::Progress::load(self, dead, &mut beat).await?
-                    });
-                }
-                let loaded = progress
-                    .as_mut()
-                    .expect("the progress record is loaded before the first upload");
-                count += self
-                    .upload_gathered(
-                        std::mem::take(&mut gathered),
-                        Some((dead, &mut beat, loaded)),
-                    )
-                    .await?;
-                upload_ms += mono_ms().saturating_sub(upload_started);
-            }
-            // The record is re-read for the token the beats moved.
-            let mut sealed = false;
-            for _ in 0..3 {
-                let Some(current) = read_record(&self.bucket, dead).await? else {
-                    return Ok(());
-                };
-                if current.record.state == LogState::Sealed {
-                    return Ok(());
-                }
-                anyhow::ensure!(
-                    log_tier::recovery_claimed_by(&current.record, &self.node),
-                    "node-log recovery for {dead} was taken over by another node"
-                );
-                let Some(done) = log_tier::finish_recovery(&current.record, record.tiered) else {
-                    break;
-                };
-                if write_dead_record(
-                    &self.bucket,
-                    dead,
-                    &current.wire,
-                    &done,
-                    current.may_have_fleet_acks,
-                    &current.token,
-                )
-                .await?
-                .is_some()
-                {
-                    sealed = true;
-                    break;
+            };
+            self.beat_claim(dead, recovery).await?;
+            let Some((member, said)) = next else { break };
+            for entry in said.entries {
+                let (epoch, txid) = (entry.cell_epoch, entry.txid);
+                if !offer_row(gathered, &entry.cell, epoch, txid, entry.bytes) {
+                    let covered = self.ltx.covered_txid(&entry.cell, epoch, txid).await;
+                    damaged |= covered < txid;
                 }
             }
-            if sealed {
-                info!(
-                    dead,
-                    entries = count,
-                    pass = _attempt,
-                    members_ms,
-                    bundles_read,
-                    windows = window_count,
-                    gathered_bytes,
-                    bundles_ms,
-                    upload_ms,
-                    total_ms = mono_ms().saturating_sub(pass_started),
-                    "node log recovered and sealed"
-                );
-                return Ok(());
+            if !said.addr.is_empty() {
+                addresses.insert(member.clone(), said.addr);
+            }
+            answers.push((member.clone(), said.answer));
+        }
+        // A sound copy of another member may have replaced the damaged one.
+        if damaged && gathered.values().any(log_tier::TailRows::damaged) {
+            for (_, answer) in &mut answers {
+                if *answer == Answer::Complete {
+                    *answer = Answer::Damaged;
+                }
             }
         }
-        Err(anyhow!("node-log recovery for {dead} lost every CAS race"))
+        Ok(answers)
+    }
+
+    /// Seal the fragment of one member and fetch it. This node's own copy
+    /// comes from its disk, without an address and without a link.
+    async fn ask_member(&self, dead: &str, read: &FoldedRead, member: &str) -> MemberSaid {
+        let epoch = read.record.epoch;
+        let here = self.held_copies.get().filter(|_| member == self.node);
+        let mut addr = String::new();
+        // A member without a lease gives no sign at all.
+        let mut sign = LifeSign::default();
+        if here.is_none() {
+            match read_lease(&self.bucket, member).await {
+                Err(_) => return MemberSaid::only(addr, Answer::Unread),
+                Ok(None) => {
+                    warn!(member, dead, epoch, "ensemble member lease is absent");
+                    return MemberSaid::only(addr, Answer::Silent(sign));
+                }
+                Ok(Some(lease)) => {
+                    sign = LifeSign {
+                        expires_ms: lease.expires_ms,
+                        owner_ms: lease.log.and_then(|log| log.owner_ms),
+                    };
+                    addr = lease.addr;
+                }
+            }
+        }
+        let seal = SealReq {
+            leader: dead.to_string(),
+            epoch,
+        };
+        let sealed = match here {
+            Some(copies) => copies.seal(&seal).await,
+            None => self.post(member, &addr, "/peer/log/seal", &seal).await,
+        };
+        let sealed: SealResp = match sealed {
+            Ok(sealed) => sealed,
+            Err(error) if seal_proves_member_gone(&error) => {
+                warn!(
+                    member,
+                    dead,
+                    addr,
+                    epoch,
+                    "recovery seal reached a different node session at the member's address; \
+                     the old member is gone — restart that address with its old id on the \
+                     same disk to serve the tail, or recovery declares bounded loss past the grace"
+                );
+                return MemberSaid::only(addr, Answer::Silent(sign));
+            }
+            Err(error) => {
+                let answered = here.is_some()
+                    || error.downcast_ref::<PeerHttpError>().is_some()
+                    || error.downcast_ref::<serde_json::Error>().is_some();
+                let answer = if answered {
+                    Answer::Refused(format!("{error:#}"))
+                } else {
+                    Answer::Silent(sign)
+                };
+                return MemberSaid::only(addr, answer);
+            }
+        };
+        let held_epoch = sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
+        let request = TailReq {
+            leader: dead.to_string(),
+        };
+        let tail = match here {
+            Some(copies) => copies.tail(&request).await.map(TailReply::Ranged),
+            None => self.post_tail(member, &addr, &request).await,
+        };
+        let mut tail = match tail {
+            Ok(TailReply::Ranged(tail)) => tail,
+            Ok(TailReply::Legacy { .. }) => {
+                let why = "a legacy tail without range evidence";
+                warn!(member, dead, epoch, "recovery received {why}");
+                return MemberSaid::only(addr, Answer::Refused(why.into()));
+            }
+            Err(error) => {
+                warn!(member, dead, epoch, %error, "recovery could not read a sealed member's tail");
+                let answer = if held_epoch == epoch {
+                    Answer::Refused(format!("{error:#}"))
+                } else {
+                    Answer::Rest
+                };
+                return MemberSaid::only(addr, answer);
+            }
+        };
+        tail.entries.sort_by_key(|entry| entry.seq);
+        let same_range = sealed.base.is_some_and(|base| {
+            tail.range.fragment_epoch == held_epoch
+                && tail.range.base == base
+                && tail.range.end == sealed.end
+        });
+        let complete = tail.range.complete
+            && tail_covers_sealed_range(tail.range.base, sealed.end, &tail.entries);
+        let answer = if held_epoch != epoch {
+            // It holds another epoch: nothing more can come from it.
+            Answer::Rest
+        } else if !same_range {
+            warn!(
+                dead,
+                member,
+                base = ?sealed.base,
+                end = sealed.end,
+                tail_epoch = tail.range.fragment_epoch,
+                tail_base = tail.range.base,
+                tail_end = tail.range.end,
+                "sealed follower returned inconsistent tail metadata"
+            );
+            Answer::Refused("its tail does not match its seal".into())
+        } else if !complete {
+            warn!(
+                dead,
+                member,
+                base = tail.range.base,
+                end = sealed.end,
+                "sealed follower returned an incomplete tail"
+            );
+            Answer::Rest
+        } else if sealed.fragment_epoch != held_epoch {
+            Answer::Refused("its seal and its tail disagree".into())
+        } else {
+            Answer::Complete
+        };
+        MemberSaid {
+            addr,
+            answer,
+            entries: tail.entries,
+        }
+    }
+
+    /// Declare the bounded loss AS A RECORD: a permanent object beside the
+    /// log record stating what was unrecoverable, before the drain and the
+    /// seal. "Loss is a record, never a prompt."
+    async fn declare_loss(&self, dead: &str, record: &log_tier::LogRecord) -> anyhow::Result<()> {
+        let loss = serde_json::json!({
+            "leader": dead,
+            "epoch": record.epoch,
+            "declared_at_ms": crate::ownership_store::now_ms(),
+            "declared_by": self.node,
+            "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
+            "note": "no complete true witness survived; acked writes within the \
+                     final flush window may be unrecovered",
+        });
+        let key = format!("log/{dead}.e{}.loss.json", record.epoch);
+        self.bucket.put(&key, serde_json::to_vec(&loss)?).await?;
+        warn!(
+            dead,
+            epoch = record.epoch,
+            "declared bounded loss: no complete true witness for an active log; \
+             recovery record written"
+        );
+        Ok(())
+    }
+
+    /// Record the rows of which no sound copy is left and the bundles that
+    /// cannot be read, before the seal.
+    async fn declare_lost_rows(
+        &self,
+        dead: &str,
+        lost: &[(String, u64, u64)],
+        unreadable: &[String],
+    ) -> anyhow::Result<()> {
+        let rows = lost.iter().map(|(cell, cell_epoch, txid)| {
+            serde_json::json!({ "cell": cell, "cell_epoch": cell_epoch, "txid": txid })
+        });
+        let loss = serde_json::json!({
+            "leader": dead,
+            "declared_at_ms": crate::ownership_store::now_ms(),
+            "declared_by": self.node,
+            "rows": rows.collect::<Vec<_>>(),
+            "unreadable_bundles": unreadable,
+            "note": "no sound copy of these rows is left; the writes in them, and the later \
+                     ones of the same cell epoch, are unrecovered. An unreadable bundle no \
+                     longer says what it held",
+        });
+        let key = format!("log/{dead}.rows.loss.json");
+        self.bucket.put(&key, serde_json::to_vec(&loss)?).await?;
+        warn!(
+            dead,
+            rows = lost.len(),
+            unreadable_bundles = unreadable.len(),
+            "declared rows of which no sound copy is left"
+        );
+        Ok(())
+    }
+
+    /// Upload the retained bundles of the dead session and what its members
+    /// handed out into the per-cell layout.
+    async fn bring_in(
+        &self,
+        dead: &str,
+        mut gathered: GatheredRows,
+        recovery: &mut Recovery,
+    ) -> anyhow::Result<()> {
+        let started = mono_ms();
+        // The dead leader's un-drained bundles are bucket-durable
+        // coverage that recovery folds into the per-cell prefixes —
+        // one GET per bundle, sliced locally, the same idempotent
+        // per-cell PUTs as the follower gather. This runs regardless
+        // of the witness outcome: even a declared loss drains what
+        // the bucket already holds. EVERY retained bundle, not only
+        // the record epoch's: a live reconfiguration steps the epoch
+        // behind a barrier that counts bundle coverage as tiered, so
+        // rows can be durable only in a prior epoch's bundle — an
+        // epoch filter here sealed them out of the per-cell layout
+        // forever (the RecoveryEpochFilter tooth). What bounds this
+        // gather to the true un-drained window is bundle GC deleting
+        // covered bundles, not a filter that can orphan acked rows;
+        // the covered-txid check in the upload still bounds the
+        // uploads. Concurrent GETs: the profiling round measured the
+        // serial gather at 89-112 s over ~1,300 bundles — the whole
+        // outage.
+        //
+        // The bundles fold in WINDOWS of `RECOVERY_GATHER_WINDOW_BYTES`,
+        // each read, uploaded per cell, and released before the next is
+        // read, so the process holds one window of the session and not
+        // the session (#957: the whole-session gather cost 0.95 GB of
+        // process memory per GB of session and OOM-killed a 16 GB node
+        // past a 40-minute session). Windows make the fold ORDER-
+        // DEPENDENT where the whole-session gather was not: a window
+        // raises the per-cell watermark to the last txid it uploads,
+        // and every later window skips rows at or below it, which is
+        // correct only if every later window's rows for a cell epoch
+        // lie at or above that txid. Flush order guarantees this: the
+        // shipper reads each cell from its durable txid upward, so
+        // consecutive bundles carry adjacent ranges (a credited flush)
+        // or a repeat that extends the earlier one (an uncredited
+        // flush re-read from the same durable txid), and never a lower
+        // range. Flush order is numeric (epoch, seq) order — a key sort
+        // puts `e10-` before `e9-` — and the follower tails, the newest
+        // acked rows of the current epoch, fold with the LAST window;
+        // folded first, their txids would have raised the watermark
+        // over every bundled row behind them and orphaned the session.
+        let bundle_metas = self
+            .bucket
+            .list(&format!("log/{dead}/bundle/"))
+            .await
+            .with_context(|| format!("list retained recovery bundles for {dead}"))?;
+        let bundles_read = bundle_metas.len();
+        let window_bytes = self.gather_window_bytes.load(Ordering::Relaxed);
+        let windows = gather_windows(
+            bundle_metas
+                .into_iter()
+                .map(|meta| (meta.location.as_ref().to_string(), meta.size))
+                .collect(),
+            window_bytes,
+        );
+        let window_count = windows.len();
+        // Loaded ahead of the first upload, as before the windows: a
+        // session with nothing to fold costs no checkpoint listing.
+        let mut progress: Option<recovery_progress::Progress> = None;
+        let mut count = 0_usize;
+        let mut bundles_ms = 0_u64;
+        let mut upload_ms = 0_u64;
+        let mut gathered_bytes = 0_u64;
+        let mut tail = std::mem::take(&mut gathered);
+        let mut lost = Vec::new();
+        let mut unreadable = Vec::new();
+        for (index, window) in windows.into_iter().enumerate() {
+            let fetch_started = mono_ms();
+            let fetches = window.into_iter().map(|key| {
+                let bucket = self.bucket.clone();
+                async move {
+                    let fetched = bucket
+                        .get(&key)
+                        .await
+                        .with_context(|| format!("read retained recovery bundle {key}"))?;
+                    let (bytes, _) = fetched
+                        .ok_or_else(|| anyhow!("listed recovery bundle {key} disappeared"))?;
+                    anyhow::Ok((key, bytes))
+                }
+            });
+            let mut fetches =
+                futures_util::stream::iter(fetches).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
+            while let Some(fetched) = futures_util::StreamExt::next(&mut fetches).await {
+                self.beat_claim(dead, recovery).await?;
+                let (key, bytes) = fetched?;
+                // Damage outside the rows is a damaged copy of each of them:
+                // the followers may have them, and the cells of the other
+                // bundles must not wait for these.
+                let rows = cello_ltx::bundle::decode_rows(&bytes).unwrap_or_else(|error| {
+                    warn!(dead, bundle = key, %error, "a retained bundle cannot be read");
+                    unreadable.push(key);
+                    Vec::new()
+                });
+                for row in rows {
+                    let payload = cello_ltx::bundle::slice(&bytes, &row).unwrap_or_default();
+                    gathered_bytes += payload.len() as u64;
+                    let (cell, epoch, txid) = (&row.cell, row.cell_epoch, row.txid);
+                    offer_row(&mut gathered, cell, epoch, txid, payload.to_vec());
+                }
+            }
+            drop(fetches);
+            // The followers' tails came first and wait for the last window.
+            let last = index + 1 == window_count;
+            if last {
+                for (key, rows) in std::mem::take(&mut tail) {
+                    gathered.entry(key).or_default().absorb(rows);
+                }
+            }
+            bundles_ms += mono_ms().saturating_sub(fetch_started);
+            // Skip rows the drain points already folded into the
+            // per-cell prefix: one listing per cell bounds uploads to
+            // the true un-drained tail, so recovery cost tracks the
+            // flush window, not the epoch's age. LTX TXIDs are
+            // contiguous per epoch, so coverage up to the listed
+            // maximum is coverage of everything at or below it. Cells
+            // drive concurrently — the sequential version cost the lab
+            // ~47 s for 180 entries — while rows within a cell stay
+            // ordered; any failure aborts the pass before the record
+            // can seal.
+            if gathered.is_empty() {
+                continue;
+            }
+            let upload_started = mono_ms();
+            if progress.is_none() {
+                progress = Some(if recovery.fresh {
+                    recovery_progress::Progress::fresh(dead)
+                } else {
+                    recovery_progress::Progress::load(self, dead, recovery).await?
+                });
+            }
+            let loaded = progress
+                .as_mut()
+                .expect("the progress record is loaded before the first upload");
+            let ready = std::mem::take(&mut gathered);
+            let (uploaded, stops) = self
+                .upload_gathered(ready, (dead, &mut *recovery, loaded))
+                .await?;
+            count += uploaded;
+            for (key, txid, rest) in stops {
+                match rest.halted(txid, !last) {
+                    log_tier::Halted::Wait => {
+                        gathered.insert(key, rest);
+                    }
+                    log_tier::Halted::Close => {
+                        self.ltx.close_cell(&key.0, key.1, rest).await?;
+                    }
+                    log_tier::Halted::Lost => lost.push((key.0, key.1, txid)),
+                }
+            }
+            upload_ms += mono_ms().saturating_sub(upload_started);
+        }
+        if !lost.is_empty() || !unreadable.is_empty() {
+            self.declare_lost_rows(dead, &lost, &unreadable).await?;
+        }
+        info!(
+            dead,
+            entries = count,
+            bundles_read,
+            windows = window_count,
+            gathered_bytes,
+            bundles_ms,
+            upload_ms,
+            total_ms = mono_ms().saturating_sub(started),
+            "node log recovered"
+        );
+        Ok(())
     }
 
     /// The takeover interlock: may this cell's takeover treat the bucket as
@@ -7447,7 +7826,7 @@ impl NodeLogManager {
             return match log_tier::takeover_gate(Some(&folded.record)) {
                 log_tier::TakeoverGate::BucketComplete => Ok(()),
                 log_tier::TakeoverGate::RecoverFirst => {
-                    self.recover_as(&session, RecoverMode::Boot).await
+                    self.recover_as(&session, Mode::Route).await
                 }
             };
         }
@@ -7460,42 +7839,49 @@ impl NodeLogManager {
     /// so its session cannot open one later through a renewal whose etag
     /// still matches. `false` means the lease moved under the CAS: re-read.
     async fn seal_absent_log(&self, node: &str) -> anyhow::Result<bool> {
-        let Some((bytes, token)) = self.bucket.get(&lease_key(node)).await? else {
-            // No lease and no record. A session that never existed leaves
-            // nothing behind; a session an operator deleted leaves its
-            // objects. Sealing "absent" over leftover objects would orphan
-            // acked rows with no record and no line (upstream #245): list
-            // the session prefix, and declare the bounded loss loudly when
-            // anything survives the deletion.
-            if self.bucket.list(&format!("log/{node}/")).await?.is_empty() {
-                return Ok(true);
+        let mut waited = false;
+        let (wire, token) = loop {
+            let asked = LeaseRead::before(crate::ownership_store::now_ms(), mono_ms());
+            let Some((bytes, token)) = self.bucket.get(&lease_key(node)).await? else {
+                // No lease and no record. A session that never existed leaves
+                // nothing behind; a session an operator deleted leaves its
+                // objects. Sealing "absent" over leftover objects would orphan
+                // acked rows with no record and no line (upstream #245): list
+                // the session prefix, and declare the bounded loss loudly when
+                // anything survives the deletion.
+                if self.bucket.list(&format!("log/{node}/")).await?.is_empty() {
+                    return Ok(true);
+                }
+                let loss = serde_json::json!({
+                    "leader": node,
+                    "declared_at_ms": crate::ownership_store::now_ms(),
+                    "declared_by": self.node,
+                    "note": "no lease or log record survived for this session, but objects remain \
+                             under its prefix; acked writes in those objects are unrecoverable",
+                });
+                // The record marks the FIRST declaration: its `declared_at_ms` /
+                // `declared_by` are the forensics of when the loss was found, so
+                // every later pass over the still-deleted session keeps them.
+                // A conditional create wins the first write and loses every
+                // later one (upstream #245).
+                return self
+                    .declare_absent_loss(node, serde_json::to_vec(&loss)?)
+                    .await;
+            };
+            let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
+            if wire.log.is_some() {
+                return Ok(false);
             }
-            let loss = serde_json::json!({
-                "leader": node,
-                "declared_at_ms": crate::ownership_store::now_ms(),
-                "declared_by": self.node,
-                "note": "no lease or log record survived for this session, but objects remain \
-                         under its prefix; acked writes in those objects are unrecoverable",
-            });
-            // The record marks the FIRST declaration: its `declared_at_ms` /
-            // `declared_by` are the forensics of when the loss was found, so
-            // every later pass over the still-deleted session keeps them.
-            // A conditional create wins the first write and loses every
-            // later one (upstream #245).
-            return self
-                .declare_absent_loss(node, serde_json::to_vec(&loss)?)
-                .await;
+            match self.is_over(&wire, asked, &mut waited).await {
+                Some(true) => break (wire, token),
+                Some(false) => {
+                    return Err(anyhow!(
+                        "refusing to take over from {node}: its lease is live again"
+                    ))
+                }
+                None => {}
+            }
         };
-        let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
-        if wire.log.is_some() {
-            return Ok(false);
-        }
-        let now = crate::ownership_store::now_ms();
-        anyhow::ensure!(
-            wire.expires_ms <= now,
-            "refusing to take over from {node}: its lease is live again (expires in {}ms)",
-            wire.expires_ms.saturating_sub(now)
-        );
         let sealed = log_tier::sealed_absent();
         Ok(
             write_dead_record(&self.bucket, node, &wire, &sealed, false, &token)
@@ -7969,6 +8355,7 @@ impl NodeLogManager {
                 kind: log_tier::SessionKind::Fleet,
                 claimant: None,
                 claimed_ms: None,
+                owner_ms: None,
             },
         };
         // A fresh epoch has no fleet acknowledgements: `may_have_fleet_acks`
@@ -8098,10 +8485,10 @@ impl NodeLogManager {
     /// over exactly this set: `all_synced_per_cell` counted
     /// bundle credits (the gate's counter must), so the old barrier
     /// never actually demanded the per-cell layout.
-    pub async fn uncovered_bundle_rows(
-        &self,
-    ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
-        self.uncovered_bundle_rows_for(None).await
+    pub(crate) async fn uncovered_bundle_rows(&self) -> anyhow::Result<GatheredRows> {
+        let mut uncovered = GatheredRows::new();
+        self.uncovered_bundle_rows_for(None, &mut uncovered).await?;
+        Ok(uncovered)
     }
 
     /// The same scan bounded to one cell. The reactivation fold uses the
@@ -8110,9 +8497,9 @@ impl NodeLogManager {
     async fn uncovered_bundle_rows_for(
         &self,
         only_cell: Option<&str>,
-    ) -> anyhow::Result<BTreeMap<(String, u64, u64), Vec<u8>>> {
+        uncovered: &mut GatheredRows,
+    ) -> anyhow::Result<()> {
         let prefix = format!("log/{}/bundle/", self.session);
-        let mut uncovered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
         // The index first, GETs only for the misses, and those
         // concurrently: the first cut GET every retained bundle serially
         // and blew systemd's stop budget — the graceful close timed out
@@ -8263,9 +8650,8 @@ impl NodeLogManager {
                     };
                     match cello_ltx::bundle::slice(bytes, &row) {
                         Ok(payload) => {
-                            uncovered
-                                .entry((row.cell.clone(), row.cell_epoch, row.txid))
-                                .or_insert_with(|| payload.to_vec());
+                            let (cell, epoch, txid) = (&row.cell, row.cell_epoch, row.txid);
+                            offer_row(uncovered, cell, epoch, txid, payload.to_vec());
                         }
                         // The envelope decoded, and this row does not lie
                         // inside the object. The row reached here only
@@ -8292,7 +8678,7 @@ impl NodeLogManager {
         for (key, (reason, rows)) in unreadable {
             self.declare_bundle_loss(&key, &rows, &reason).await?;
         }
-        Ok(uncovered)
+        Ok(())
     }
 
     /// Record a retained bundle that this session wrote and cannot read
@@ -8623,7 +9009,6 @@ impl NodeLogManager {
     /// past lease expiry. Every survivor sweeps; racing recoverers collapse
     /// onto the CAS like every other recovery race.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
-        let now = crate::ownership_store::now_ms();
         for meta in self.bucket.list("nodes/").await? {
             let Some(node) = meta
                 .location
@@ -8640,19 +9025,23 @@ impl NodeLogManager {
             }
             // One unreadable record must not end the sweep for every node
             // sorted after it.
+            let asked = LeaseRead::before(crate::ownership_store::now_ms(), mono_ms());
             let Ok(Some(folded)) = read_record(&self.bucket, &node).await else {
                 continue;
             };
             let session = format!("{node}/{}", folded.wire.generation);
+            // Where nothing proves yet that the lease is over, the recovery
+            // waits for the proof. Closing the log of a node that serves takes
+            // it down.
+            let lease = folded.wire.clone().record(folded.token.clone());
+            let life = self.ownership.judge_lease(&lease, asked);
             let record = folded.record;
-            // Under the fold, the lease we just read IS the record: a
-            // session is dead the moment its published expiry passed. A
+            // Under the fold, the lease we just read IS the record. A
             // restarted node replaces the record (generation and all)
             // through recovery-before-install, so the sweep never
             // contends with a returning leader; an expired same-
             // generation lease is a process that self-fenced or is about
             // to, and recovery's CAS fences its remaining renewals.
-            let dead = folded.wire.expires_ms <= now;
             if record.state == LogState::Sealed {
                 // A dead session's sealed subtree is one GC unit: recovery
                 // folded every acked row per-cell before the seal, so the
@@ -8665,7 +9054,10 @@ impl NodeLogManager {
                 // log/ grows one record per restart for the fleet's
                 // lifetime, and every sweep and takeover LIST scales with
                 // restart history.
-                if dead && !self.gc_confirmed_empty.lock().unwrap().contains(&session) {
+                self.recoveries.lock().unwrap().remove(&session);
+                if life == LeaseLife::Over
+                    && !self.gc_confirmed_empty.lock().unwrap().contains(&session)
+                {
                     match self.gc_sealed_session(&session).await {
                         Ok(empty) => {
                             if empty {
@@ -8677,15 +9069,47 @@ impl NodeLogManager {
                 }
                 continue;
             }
-            if !dead {
+            if matches!(life, LeaseLife::Running { .. }) {
                 continue;
             }
-            info!(session, "eager recovery: dead session with an open log");
+            if life == LeaseLife::Over {
+                info!(session, "eager recovery: dead session with an open log");
+            } else {
+                info!(
+                    session,
+                    "an open log, and no proof yet that its node is gone"
+                );
+            }
             if let Err(error) = self.recover(&session).await {
                 warn!(session, %error, "eager node-log recovery failed");
             }
         }
         Ok(())
+    }
+
+    /// Run `boot`, and recover meanwhile what the other nodes left open. A
+    /// boot can wait for a node that waits for this one: after a power cut
+    /// each holds the other's rows, and they may not reach each other. So a
+    /// node that holds a copy brings it in even while it waits itself. A
+    /// finished boot cuts off a recovery on the way. On a fleet node the
+    /// first pass of the maintenance loop, which comes at once, goes on with
+    /// it: the claim is this node's already. A bucket node does not sweep, and
+    /// a node can die here, so then the claim lapses and the next one takes it.
+    pub async fn recover_others_during<T>(&self, boot: impl std::future::Future<Output = T>) -> T {
+        let mut boot = std::pin::pin!(boot);
+        let mut others = std::pin::pin!(async {
+            loop {
+                if let Err(error) = self.sweep_dead_leaders().await {
+                    warn!(%error, "a booting node could not look for open logs");
+                }
+                crate::asyncrt::sleep(BOOT_SWEEP).await;
+            }
+        });
+        crate::asyncrt::select_biased! {
+            "a finished boot ends the sweep; the maintenance loop goes on with it";
+            result = &mut boot => result,
+            _ = &mut others => unreachable!("the sweep never ends"),
+        }
     }
 
     /// Delete a dead, sealed session's retained bundles. Under the fold
@@ -9114,138 +9538,69 @@ impl NodeLogManager {
         Ok(bytes)
     }
 
-    /// Recovery's gather for one cell, run by the successor of a quiet
-    /// ending before its restore. The tail can live in two places: this
-    /// node's own retained bundles, and the live members' fragments — a
-    /// fleet ack proves follower fsync, not a bundle flush, so the member
-    /// gather is the one the field incident needed. No seal: the leader
-    /// is alive, the cell's epoch is closed, and rows at or below the ack
-    /// are immutable. A fleet epoch with possible fleet acknowledgements needs a
-    /// ranged tail proving that a current member returned every retained
-    /// sequence. Without that proof, activation fails rather than exposing a
-    /// database that is missing acknowledged data. A bucket session has no
-    /// members: the fold is its own retained bundles for the cell alone.
-    /// `upload_gathered` skips rows the per-cell watermark covers and
-    /// merges the contiguous tail into one object, so a re-run after a
-    /// partial failure repeats no upload.
-    pub(crate) async fn fold_cell(&self, cell: &str) -> anyhow::Result<()> {
-        let mut gathered = BTreeMap::new();
-        let folded = read_record(&self.bucket, &self.session)
-            .await?
-            .ok_or_else(|| anyhow!("fold session {} has no log record", self.session))?;
-        let record = folded.record;
-        // A bucket session has no ensemble and never recruits one: the only
-        // witness this fold will ever have is the live session's own
-        // retained bundles, folded below. Skip the member-tail loop outright
-        // (no `post_tail` RPCs) rather than iterating an empty ensemble.
-        let bucket_session = record.kind == log_tier::SessionKind::Bucket;
-        let members = (!bucket_session).then_some(&record.ensemble);
-        let mut complete_witnesses = 0_usize;
-        for member in members.into_iter().flatten() {
-            let addr = match self.ownership.read_node_lease(member).await {
-                Ok(Some(lease)) => lease.addr,
-                Ok(None) => {
-                    warn!(cell, member, "live-session fold member has no lease");
-                    continue;
-                }
-                Err(error) => {
-                    warn!(cell, member, %error, "live-session fold could not read a member lease");
-                    continue;
-                }
-            };
-            let mut tail = match self
-                .post_tail(
-                    member,
-                    &addr,
-                    &TailReq {
-                        leader: self.session.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(TailReply::Ranged(tail)) => tail,
-                Ok(TailReply::Legacy { .. }) => {
-                    warn!(
-                        cell,
-                        member, "live-session fold received a legacy tail without range evidence"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    warn!(cell, member, %error, "live-session fold could not read a follower tail");
-                    continue;
-                }
-            };
-            tail.entries.sort_by_key(|entry| entry.seq);
-            let range = tail.range;
-            if range.fragment_epoch != record.epoch {
-                warn!(
-                    cell,
-                    member,
-                    record_epoch = record.epoch,
-                    tail_epoch = range.fragment_epoch,
-                    "live-session fold received a different fragment epoch"
-                );
-                continue;
-            }
-            if range.complete && tail_covers_sealed_range(range.base, range.end, &tail.entries) {
-                complete_witnesses += 1;
-            } else {
-                warn!(
-                    cell,
-                    member,
-                    base = range.base,
-                    end = range.end,
-                    tail_complete = range.complete,
-                    "live-session fold rejected an incomplete follower tail"
-                );
-            }
-            for entry in tail.entries {
-                if entry.cell != cell {
-                    continue;
-                }
-                gathered
-                    .entry((entry.cell, entry.cell_epoch, entry.txid))
-                    .or_insert(entry.bytes);
-            }
+    /// Look for the rows that are missing here, at the followers and then in the
+    /// bundles. In this order: publishing a bundle lets the followers drop its
+    /// rows, so an earlier look at the bundles could miss a row in both places.
+    pub(crate) async fn find_rows(
+        &self,
+        wanted: &Wanted,
+        rows: &mut GatheredRows,
+    ) -> anyhow::Result<()> {
+        if first_missing(wanted, rows).next().is_some() {
+            self.follower_rows(wanted, rows).await?;
         }
-        // Activation is durable before the epoch's first fleet credit. An
-        // epoch without fleet acknowledgements can credit a bundle PUT without
-        // appending to any follower, so requiring a follower would strand a
-        // bucket-only tail. Possible fleet acknowledgements need the proof.
-        // The demand is `requires_fleet_witness`: identical to the inline
-        // guard it replaces for fleet sessions, and never true for a bucket
-        // session — the bundle prefix below is its only witness, so the fold
-        // proceeds on bundle coverage alone.
-        if log_tier::requires_fleet_witness(&record, folded.may_have_fleet_acks) {
-            anyhow::ensure!(
-                complete_witnesses > 0,
-                "fold session {} has no complete follower tail for {cell}",
-                self.session
-            );
+        let missing: BTreeSet<String> = (first_missing(wanted, rows))
+            .map(|((cell, _), _)| cell.clone())
+            .collect();
+        for cell in missing {
+            self.uncovered_bundle_rows_for(Some(&cell), rows).await?;
         }
-        // Read the bundle index after the epoch and follower observations.
-        // Publishing a bundle can permit epoch replacement or truncation of
-        // the old fragments. An earlier snapshot could miss that bundle and
-        // then accept a newer inactive epoch or already-truncated tail as
-        // empty, losing the acknowledged rows that enabled the transition.
-        // For a bucket prior this IS the donor fold: the live donor session's
-        // (`<node>/<generation>`, which is this node's own session on the
-        // only path that reaches here — the same-node quiet-predecessor
-        // activation) retained uncovered bundle rows for the cell, folded
-        // before the restore so the per-cell listing can never miss them.
-        gathered.extend(self.uncovered_bundle_rows_for(Some(cell)).await?);
-        if gathered.is_empty() {
+        Ok(())
+    }
+
+    /// Every wanted row that a follower of this live session has. Each follower
+    /// reads its whole fragment for the answer, so it is asked once for all
+    /// cells. The leader is alive, so nobody seals. The rows need no proof of
+    /// being all of them: whoever asks knows how far a cell was acknowledged,
+    /// and one that does not answer just has nothing to offer.
+    async fn follower_rows(&self, wanted: &Wanted, rows: &mut GatheredRows) -> anyhow::Result<()> {
+        // A bucket session has no ensemble, and its bundles are all there is.
+        let Some(folded) = read_record(&self.bucket, &self.session).await? else {
             return Ok(());
+        };
+        for member in &folded.record.ensemble {
+            let request = TailReq {
+                leader: self.session.clone(),
+            };
+            let tail = async {
+                let lease = self.ownership.read_node_lease(member).await?;
+                let addr = lease.ok_or_else(|| anyhow!("it has no lease"))?.addr;
+                self.post_tail(member, &addr, &request).await
+            };
+            let entries = match tail.await {
+                Ok(TailReply::Ranged(tail)) => tail.entries,
+                Ok(TailReply::Legacy { entries }) => entries,
+                Err(error) => {
+                    warn!(member, %error, "a follower handed out no rows");
+                    continue;
+                }
+            };
+            for entry in entries {
+                let (epoch, txid) = (entry.cell_epoch, entry.txid);
+                let key = (entry.cell, epoch);
+                let is_wanted = |(covered, acked): &(u64, u64)| txid > *covered && txid <= *acked;
+                if wanted.get(&key).is_some_and(is_wanted) {
+                    offer_row(rows, &key.0, epoch, txid, entry.bytes);
+                }
+            }
         }
-        let uploaded = self.upload_gathered(gathered, None).await?;
-        info!(
-            cell,
-            uploaded, "folded a quietly stranded tail before reactivation"
-        );
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Test tempdirs live outside the injected filesystem.
+mod copies_tests;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // The tests start their own tasks.
 mod tests;

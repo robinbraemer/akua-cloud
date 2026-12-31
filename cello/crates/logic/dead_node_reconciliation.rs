@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Sans-I/O decisions for retiring compatibility ownership-index debris.
@@ -31,15 +32,4 @@ pub fn parse_marker_key(key: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((node, cell))
-}
-
-/// A listed node record is GC-eligible only when its identity still matches
-/// its object key and its wall-clock lease is no longer live.
-pub fn node_record_is_dead(
-    key_node: &str,
-    record_node: &str,
-    expires_ms: u64,
-    now_ms: u64,
-) -> bool {
-    key_node == record_node && expires_ms <= now_ms
 }

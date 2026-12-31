@@ -2073,17 +2073,13 @@ class DurableObjectFacets {
       }
     }
   }
+  // A write of this object, so it is durable with the event's answer. The next
+  // get under this name is another facet and waits for nothing here.
   delete(name) {
     name = this._validName(name);
-    const barrier = this._abort(name, new Error("Facet was deleted.")).then(() =>
-      __facet_delete(this._state._scope, name));
-    this._barriers.set(name, barrier);
-    const clear = () => {
-      if (this._barriers.get(name) === barrier) this._barriers.delete(name);
-    };
-    // Keep a failed delete as the name's barrier. Clearing it would let the
-    // next get reload the image which the failed operation did not delete.
-    barrier.then(clear, () => {});
+    this._abort(name, new Error("Facet was deleted."));
+    this._barriers.delete(name);
+    __facet_delete(this._state._scope, name);
   }
   _release() {
     // The host closes these facets during give-back. Queuing _abort here

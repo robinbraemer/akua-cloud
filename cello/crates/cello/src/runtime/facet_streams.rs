@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): facet open answers the database path only (upstream #292).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -107,6 +108,14 @@ impl FacetStreams {
             }
             spec
         };
+        // The parent's database alone says that an earlier facet of this name
+        // is gone (`storage::facet_name`). Without that write the new facet
+        // would be out of reach after a crash and the old one back, so the
+        // write is durable before the new facet can confirm one of its own.
+        if let Some(replication) = replication.filter(|_| names.last().unwrap().contains('\0')) {
+            let parent = crate::engine_api::facet_cell(root, &names[..names.len() - 1]);
+            replication.await_durable(&parent, epoch, 0).await?;
+        }
         match (replication, spec) {
             (Some(replication), Some(mut spec)) => {
                 // A clean reload resumes the files it closed. A facet that
@@ -152,10 +161,10 @@ impl FacetStreams {
         Ok(path)
     }
 
-    /// Delete a facet's stream and every stream below it, resident or not,
-    /// locally and in the bucket. `local` is the facet's local directory.
-    /// Only the root's resident owner deletes: a delete that runs after the
-    /// root moved would remove what the new owner writes.
+    /// Remove a deleted facet's stream and every stream below it, resident or
+    /// not, locally and in the bucket. `local` is the facet's local directory.
+    /// First the deletion becomes durable: a crash that took it back would
+    /// find the facet's name again, and nothing behind it.
     pub(crate) async fn delete(
         &self,
         replication: Option<&Replication>,
@@ -164,6 +173,10 @@ impl FacetStreams {
         epoch: u64,
         names: &[String],
     ) -> anyhow::Result<()> {
+        if let Some(replication) = replication {
+            let parent = crate::engine_api::facet_cell(root, &names[..names.len() - 1]);
+            replication.await_durable(&parent, epoch, 0).await?;
+        }
         let facet = crate::engine_api::facet_cell(root, names);
         let below = format!("{facet}/");
         let doomed: Vec<String> = {
@@ -189,7 +202,10 @@ impl FacetStreams {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
-                replication.ltx().delete_streams(&facet).await
+                replication
+                    .ltx()
+                    .delete_streams(&facet, epoch, doomed)
+                    .await
             }
             None => {
                 let local = local(&facet);

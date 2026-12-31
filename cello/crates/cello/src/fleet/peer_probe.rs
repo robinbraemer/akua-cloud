@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): operator token for the internal listener.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 const PROBE_DOMAIN: &str = "cells-peer-probe-v1";
+const CLOCK_DOMAIN: &str = "cells-peer-clock-v1";
 const CHALLENGE_BYTES: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 4096;
 pub(crate) const REEXEC_SIGNER_ENV: &str = "CELLO_REEXEC_PROBE_SIGNING_KEY";
@@ -29,6 +31,68 @@ pub struct PeerProbeResponse {
     advertise: String,
     challenge: String,
     signature: String,
+    /// Signed apart from the rest, so that a node that predates it still
+    /// accepts this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clocks: Option<SignedClocks>,
+}
+
+/// What the clocks of a node read while it answered a probe.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Clocks {
+    /// See [`cello_logic::lease_life::LeaseClock::id`].
+    pub id: u64,
+    pub mono_ms: u64,
+    pub wall_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SignedClocks {
+    #[serde(flatten)]
+    clocks: Clocks,
+    signature: String,
+}
+
+/// The node a probe goes to, as its lease names it.
+#[derive(Clone, Debug)]
+pub struct ProbeTarget {
+    pub node: String,
+    pub addr: String,
+    pub probe_public_key: String,
+    pub peer_protocol: u16,
+}
+
+impl From<&cello_logic::CapacityPeer> for ProbeTarget {
+    fn from(peer: &cello_logic::CapacityPeer) -> Self {
+        Self {
+            node: peer.node.clone(),
+            addr: peer.addr.clone(),
+            probe_public_key: peer.probe_public_key.clone(),
+            peer_protocol: peer.peer_protocol,
+        }
+    }
+}
+
+impl From<&cello_logic::NodeLeaseRecord> for ProbeTarget {
+    fn from(lease: &cello_logic::NodeLeaseRecord) -> Self {
+        Self {
+            node: lease.node.clone(),
+            addr: lease.addr.clone(),
+            probe_public_key: lease.generation.clone(),
+            peer_protocol: lease.peer_protocol,
+        }
+    }
+}
+
+impl From<&crate::ownership_store::NodeLeaseWire> for ProbeTarget {
+    fn from(lease: &crate::ownership_store::NodeLeaseWire) -> Self {
+        Self {
+            node: lease.node.clone(),
+            addr: lease.addr.clone(),
+            probe_public_key: lease.probe_public_key.clone(),
+            peer_protocol: lease.peer_protocol,
+        }
+    }
 }
 
 impl PeerProbeSigner {
@@ -53,6 +117,7 @@ impl PeerProbeSigner {
         node: &str,
         advertise: &str,
         challenge: &str,
+        clocks: Clocks,
     ) -> anyhow::Result<PeerProbeResponse> {
         validate_challenge(challenge)?;
         let signature = self
@@ -64,6 +129,15 @@ impl PeerProbeSigner {
             advertise: advertise.to_string(),
             challenge: challenge.to_string(),
             signature: encode_hex(&signature.to_bytes()),
+            clocks: Some(SignedClocks {
+                clocks,
+                signature: encode_hex(
+                    &self
+                        .key
+                        .sign(clock_payload(node, challenge, clocks).as_bytes())
+                        .to_bytes(),
+                ),
+            }),
         })
     }
 }
@@ -105,14 +179,25 @@ pub fn respond(node: &str, advertise: &str, challenge: &str) -> anyhow::Result<P
     INSTALLED_SIGNER
         .get()
         .context("peer probe signer is not installed")?
-        .respond(node, advertise, challenge)
+        .respond(
+            node,
+            advertise,
+            challenge,
+            Clocks {
+                id: crate::asyncrt::mono_clock_id(),
+                mono_ms: crate::asyncrt::mono_ms(),
+                wall_ms: crate::ownership_store::now_ms(),
+            },
+        )
 }
 
-pub(crate) async fn probe(
+/// Ask `node` to prove who it is. Its clocks come with the answer, unless it
+/// predates them.
+pub async fn probe(
     client: &reqwest::Client,
-    node: &crate::ownership_store::NodeLeaseWire,
+    node: &ProbeTarget,
     auth: &crate::peer_auth::PeerAuth,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Clocks>> {
     if node.probe_public_key.is_empty() {
         return Err(anyhow!(
             "node {} has no signed-probe key; restart it with a current cello",
@@ -169,10 +254,10 @@ pub(crate) async fn probe(
 }
 
 fn verify(
-    expected: &crate::ownership_store::NodeLeaseWire,
+    expected: &ProbeTarget,
     challenge: &str,
     response: &PeerProbeResponse,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Clocks>> {
     if response.version != 1
         || response.node != expected.node
         || response.advertise != expected.addr
@@ -191,7 +276,30 @@ fn verify(
             probe_payload(&response.node, &response.advertise, &response.challenge).as_bytes(),
             &Signature::from_bytes(&signature),
         )
-        .context("peer probe signature verification failed")
+        .context("peer probe signature verification failed")?;
+    let Some(signed) = &response.clocks else {
+        return Ok(None);
+    };
+    let signature =
+        decode_hex::<64>(&signed.signature).context("invalid peer clock signature encoding")?;
+    public_key
+        .verify(
+            clock_payload(&response.node, challenge, signed.clocks).as_bytes(),
+            &Signature::from_bytes(&signature),
+        )
+        .context("peer clock signature verification failed")?;
+    Ok(Some(signed.clocks))
+}
+
+/// The challenge binds the reading to this probe: it was taken after the probe
+/// left, and nobody can keep an old one for later.
+fn clock_payload(node: &str, challenge: &str, clocks: Clocks) -> String {
+    let Clocks {
+        id,
+        mono_ms,
+        wall_ms,
+    } = clocks;
+    format!("{CLOCK_DOMAIN}\n{node}\n{challenge}\n{id}\n{mono_ms}\n{wall_ms}")
 }
 
 fn probe_payload(node: &str, advertise: &str, challenge: &str) -> String {
@@ -236,5 +344,65 @@ fn hex_nibble(value: u8) -> anyhow::Result<u8> {
         b'0'..=b'9' => Ok(value - b'0'),
         b'a'..=b'f' => Ok(value - b'a' + 10),
         _ => Err(anyhow!("hexadecimal must be lowercase ASCII")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLOCKS: Clocks = Clocks {
+        id: 7,
+        mono_ms: 1_000,
+        wall_ms: 2_000,
+    };
+
+    fn asked() -> (ProbeTarget, String, PeerProbeResponse) {
+        let signer = PeerProbeSigner::generate();
+        let target = ProbeTarget {
+            node: "n1".into(),
+            addr: "127.0.0.1:9".into(),
+            probe_public_key: signer.public_key_hex(),
+            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+        };
+        let challenge = random_challenge();
+        let answer = signer
+            .respond(&target.node, &target.addr, &challenge, CLOCKS)
+            .expect("answers");
+        (target, challenge, answer)
+    }
+
+    #[test]
+    fn a_probe_brings_the_clocks_of_the_peer() {
+        let (target, challenge, answer) = asked();
+        let wire = serde_json::to_vec(&answer).expect("encodes");
+        let answer = serde_json::from_slice(&wire).expect("decodes");
+        assert_eq!(
+            verify(&target, &challenge, &answer).expect("signed"),
+            Some(CLOCKS)
+        );
+    }
+
+    /// Whoever could change a reading could have a living node taken over.
+    #[test]
+    fn a_changed_or_repeated_reading_is_refused() {
+        let (target, challenge, mut answer) = asked();
+        answer.clocks.as_mut().unwrap().clocks.mono_ms += 1;
+        assert!(verify(&target, &challenge, &answer).is_err());
+
+        let (target, _, old) = asked();
+        let challenge = random_challenge();
+        let repeated = PeerProbeResponse {
+            challenge: challenge.clone(),
+            ..old
+        };
+        assert!(verify(&target, &challenge, &repeated).is_err());
+    }
+
+    #[test]
+    fn a_node_that_names_no_clocks_still_proves_who_it_is() {
+        let (target, challenge, mut answer) = asked();
+        answer.clocks = None;
+        assert_eq!(verify(&target, &challenge, &answer).expect("signed"), None);
     }
 }

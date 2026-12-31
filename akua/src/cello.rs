@@ -1,5 +1,5 @@
 //! How `akua` talks to the cello next to it.
-use std::{collections::BTreeMap, env, path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, env, net::SocketAddr, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::EndpointId;
@@ -14,6 +14,55 @@ use crate::{
 
 /// Which version of which script.
 pub type Versions = BTreeMap<String, String>;
+
+/// What cello says about confirmed orders that only the disk of one server may hold.
+#[derive(Deserialize)]
+pub struct Recovery {
+    /// It does not start before these servers are back, or before it gives up.
+    pub waiting: Option<Waiting>,
+    /// It does not start, because the bucket takes nothing from it or does not answer. This is what the bucket says.
+    pub bucket_error: Option<String>,
+    /// Objects of an app that it does not open, because something confirmed of theirs is not safe, and why.
+    #[serde(default)]
+    pub closed: BTreeMap<String, String>,
+    /// Objects that nobody can open, on any server: two sound copies of one of their writes differ.
+    #[serde(default)]
+    pub disputed: BTreeMap<String, Disputed>,
+    /// Servers that are gone and whose objects it cannot bring back, and why.
+    #[serde(default)]
+    pub failing: BTreeMap<String, String>,
+    /// The last time it gave something up, for each server. The bucket remembers this forever, so every server says the same.
+    /// Nothing while the bucket fails.
+    pub losses: Option<Vec<Loss>>,
+    /// Which servers the bucket shows as running, also those this one does not reach.
+    pub alive: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Waiting {
+    pub servers: Vec<Awaited>,
+}
+
+#[derive(Deserialize)]
+pub struct Awaited {
+    pub addr: String,
+    /// Nothing while the bucket shows that it runs, or while it answers.
+    pub gives_up_in_ms: Option<u64>,
+    /// What it answers instead of what is on its disk.
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Disputed {
+    pub since_ms: u64,
+    pub writes: u64,
+}
+
+#[derive(Deserialize)]
+pub struct Loss {
+    pub server: Option<String>,
+    pub at_ms: u64,
+}
 
 /// How cello says that somebody else was faster.
 const LOST_RACE: &str = "lost a race";
@@ -31,10 +80,14 @@ pub struct Cello {
 
 impl Cello {
     pub fn on(server: &EndpointId) -> Result<Self> {
+        Self::with(server, env::var("CELLO_OPERATOR_TOKEN").context("CELLO_OPERATOR_TOKEN fehlt")?)
+    }
+
+    pub fn with(server: &EndpointId, token: String) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(20)).build()?,
             address: own_address(server).to_string(),
-            token: env::var("CELLO_OPERATOR_TOKEN").context("CELLO_OPERATOR_TOKEN fehlt")?,
+            token,
         })
     }
 
@@ -64,6 +117,20 @@ impl Cello {
     pub async fn serves_at(address: &str) -> bool {
         let ask = async { reqwest::Client::builder().no_proxy().build()?.get(format!("http://{address}/.well-known/cello/health")).timeout(Duration::from_secs(1)).send().await };
         ask.await.is_ok_and(|r| r.status().is_success())
+    }
+
+    /// Any server may be asked, also a neighbour. It answers this even while it does not run any app yet.
+    pub async fn recovery(&self, address: SocketAddr) -> Result<Recovery> {
+        let reply = self.http.get(format!("http://{address}/recovery")).bearer_auth(&self.token).send().await?;
+        Ok(reply.error_for_status()?.json().await?)
+    }
+
+    /// From now on this object opens with the state before its disputed writes. cello keeps their copies.
+    pub async fn reopen(&self, object: &str) -> Result<()> {
+        let url = reqwest::Url::parse_with_params(&format!("http://{}/recovery/reopen", self.address), [("cell", object)])?;
+        let reply = self.http.post(url).bearer_auth(&self.token).send().await?;
+        ensure!(reply.status().is_success(), "{}", reply.text().await?);
+        Ok(())
     }
 
     /// Everything goes to the disk, then cello ends.

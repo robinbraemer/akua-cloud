@@ -16,7 +16,7 @@ use crate::peer_auth::{self, PeerAuth};
 use crate::runtime::RuntimeManager;
 use anyhow::Context as _;
 use cello_logic::{
-    on_event, AdoptedCell, CapacityPeer, CasGuard, CasOutcome, CellId, Channel, Config, Effect,
+    on_event_at, AdoptedCell, CapacityPeer, CasGuard, CasOutcome, CellId, Channel, Config, Effect,
     Event, EvictionAdmission, Failure, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, OpId,
     OwnerRecord, OwnershipOnEvict, Phase, RequestError, Route, State, StopCause, Timer,
     WebSocketKind, WorkerRoute,
@@ -405,6 +405,22 @@ impl Ownership {
         }
     }
 
+    /// Give a cell away, once the bucket has what the next owner needs.
+    pub(crate) async fn release(
+        &self,
+        node_log: Option<Arc<crate::node_log::NodeLogManager>>,
+        cell: &str,
+        epoch: u64,
+    ) -> Result<CasOutcome, Failure> {
+        if let Some(node_log) = node_log {
+            if let Err(error) = node_log.before_release(cell).await {
+                tracing::warn!(cell, epoch, "this node keeps the cell: {error:#}");
+                return Err(Failure::Definite);
+            }
+        }
+        self.release_owner(cell, epoch).await
+    }
+
     async fn release_owner(&self, cell: &str, epoch: u64) -> Result<CasOutcome, Failure> {
         match self {
             Self::Memory(memory) => {
@@ -627,6 +643,13 @@ pub enum Message {
         cell: String,
         entry_ms: i64,
         scope: cello_logic::WakeHintScope,
+    },
+    /// A peer answered a probe with what its monotonic clock reads.
+    PeerClockHeard {
+        node: String,
+        clock: u64,
+        said_ms: u64,
+        heard_mono_ms: u64,
     },
     Evict {
         cell: String,
@@ -1361,6 +1384,8 @@ pub struct AppHandle {
     /// The log tier's follower store: this node holds peers' log fragments
     /// whatever its own durability posture. `None` without a bucket.
     pub follower: Option<Arc<crate::node_log::FollowerStore>>,
+    /// The log tier, for `GET /recovery`. Empty until the boot opened it.
+    pub node_log: Arc<std::sync::Mutex<Option<Arc<crate::node_log::NodeLogManager>>>>,
     /// Whether forwarded scheme and host headers can set `request.url`.
     /// The default is false because a direct client controls both headers.
     pub trust_forwarded_headers: bool,
@@ -2011,6 +2036,9 @@ pub struct Actor {
     /// The node-log manager, filled at boot once the log tier exists:
     /// the executor's RecoverNodeLog effect runs through it directly.
     pub node_log: Arc<std::sync::Mutex<Option<Arc<crate::node_log::NodeLogManager>>>>,
+    /// Filled at boot. `None` leaves peers' leases to be judged by how long
+    /// they stand still.
+    pub peer_clocks: Option<Arc<crate::peer_clocks::PeerClocks>>,
     /// Reserved `.cron` cells whose wake entries were retired because the
     /// serving generation no longer exports their class, by `(generation,
     /// cell)`. A failed start repeats while the entry is hinted, and only the
@@ -2558,9 +2586,12 @@ impl Actor {
             generation: std::env::var("CELLO_TEST_GENERATION").unwrap_or(process_generation),
             resume_generation,
             ttl_ms,
+            gap_ms: ttl_ms / 20,
+            clock_id: crate::asyncrt::mono_clock_id(),
         };
         Ok(Self {
             node_log: Arc::new(std::sync::Mutex::new(None)),
+            peer_clocks: None,
             removed_cron_retired: std::sync::Arc::default(),
             rearm,
             state: ActorState::from(State::new(
@@ -2703,7 +2734,7 @@ impl Actor {
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
-        // `memory.current` crossed the absolute cap.
+        // the working set crossed the absolute cap.
         let reason = self.state.shed_reason();
         if reason != self.logged_shed_reason {
             // Best-effort bytes go before billable cells: entering
@@ -3098,6 +3129,25 @@ impl Actor {
                     self.schedule_wake_maintenance(cell, alarm);
                 }
             }
+            Message::PeerClockHeard {
+                node,
+                clock,
+                said_ms,
+                heard_mono_ms,
+            } => {
+                if let Ownership::Bucket(bucket) = &self.ownership {
+                    bucket.peer_clock_heard(&node, clock, said_ms, heard_mono_ms);
+                }
+                self.drive(
+                    Event::PeerClockHeard {
+                        node,
+                        clock,
+                        said_ms,
+                        heard_mono_ms,
+                    },
+                    out,
+                );
+            }
             Message::WakeHint { .. } if self.preserving => {}
             Message::WakeHint {
                 cell,
@@ -3279,8 +3329,24 @@ impl Actor {
             {
                 self.eviction_abandons.remove(op);
             }
+            let read_lease = matches!(event, Event::NodeLeaseRead { .. });
             let effects = apply_core_event(&mut self.state, event);
             for effect in effects {
+                if let Effect::ScheduleTimer {
+                    timer: Timer::OwnerLogRecoveryRetry { cell, .. },
+                    at_mono_ms,
+                } = &effect
+                {
+                    if read_lease {
+                        tracing::warn!(
+                            event = "owner_lease_unproven",
+                            %cell,
+                            wait_ms = at_mono_ms.saturating_sub(crate::asyncrt::mono_ms()),
+                            "the owner's lease is over by this node's wall clock alone; \
+                             waiting for proof before taking the cell over"
+                        );
+                    }
+                }
                 self.execute(effect, &mut events, out);
             }
             self.settle_handoff_accepts();
@@ -3390,10 +3456,14 @@ impl Actor {
             Effect::ReadNodeLease { op, cell, owner } => {
                 self.route_effect_started(&cell);
                 let ownership = self.ownership.clone();
+                let clocks = self.peer_clocks.clone();
                 let timing_cell = cell;
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
                     let result = ownership.read_node_lease(&owner).await;
+                    if let (Some(clocks), Ok(Some(lease))) = (clocks, &result) {
+                        clocks.ask([lease.into()]);
+                    }
                     CompletedEffect::timed(
                         Event::NodeLeaseRead {
                             op,
@@ -3495,8 +3565,9 @@ impl Actor {
                     );
                 }
                 let ownership = self.ownership.clone();
+                let node_log = self.node_log.lock().unwrap().clone();
                 out.spawn_scoped(async move {
-                    let result = ownership.release_owner(&cell, epoch).await;
+                    let result = ownership.release(node_log, &cell, epoch).await;
                     CompletedEffect::plain(Event::OwnerReleased { op, result })
                 });
             }
@@ -4508,5 +4579,5 @@ fn request_error_phase(error: RequestError) -> &'static str {
 type ActorState = State;
 
 fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
-    on_event(state, event)
+    on_event_at(state, now_ms(), crate::asyncrt::mono_ms(), event)
 }

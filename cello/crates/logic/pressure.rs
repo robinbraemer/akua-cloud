@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Memory-pressure shedding as a pure classifier of a memory sample plus the
@@ -21,7 +22,7 @@ pub struct PressureConfig {
     /// The ceiling on the memory the cells hold. This is the ordinary limit,
     /// and `CELLO_MAX_RSS_MB` sets it.
     pub high_bytes: Option<u64>,
-    /// An absolute ceiling on the cgroup charge, or process RSS when the
+    /// An absolute ceiling on the cgroup working set, or process RSS when the
     /// process has no readable cgroup: 95% of the available memory.
     ///
     /// `high_bytes` applies to allocator-adjusted RSS and to the active cgroup
@@ -30,9 +31,9 @@ pub struct PressureConfig {
     /// kernel charges outside RSS. Neither measurement includes every charge
     /// that the cgroup limit uses.
     ///
-    /// This is the floor under that trade. A container reads
-    /// `memory.current`, so kernel charges outside process RSS cannot hide
-    /// from it.
+    /// This is the floor under that trade. A container reads its working set
+    /// without that adjustment, so kernel charges outside process RSS cannot
+    /// hide from it.
     ///
     /// It is a fixed share of the machine and is never derived from
     /// `high_bytes`. A first attempt placed it "at least 125% of the ceiling",
@@ -68,7 +69,7 @@ pub enum Metric {
     /// The greater of allocator-adjusted RSS and the allocator-adjusted active
     /// cgroup working set. An eviction can return this memory.
     InUse,
-    /// The complete cgroup charge, with process RSS as a host fallback.
+    /// The whole cgroup working set, with process RSS as a host fallback.
     Rss,
 }
 
@@ -83,12 +84,12 @@ pub struct Load {
     /// RSS minus the pages the allocator keeps but nothing uses. This is the
     /// ordinary pressure fallback when no cgroup working set is readable.
     pub in_use_bytes: u64,
-    /// The cgroup charge after inactive file pages from `memory.stat` are
-    /// removed. `None` outside a readable Linux memory cgroup.
+    /// The cgroup charge without the inactive file pages that the kernel can
+    /// drop at once. `None` outside a readable Linux memory cgroup.
     pub cgroup_working_set_bytes: Option<u64>,
-    /// The complete `memory.current` charge. This is the number the cgroup
-    /// limit constrains, including charges that process RSS does not contain.
-    /// `None` outside a readable Linux memory cgroup.
+    /// The complete `memory.current` charge, page cache included. Reported to
+    /// peers and operators, never decided on: a healthy machine fills it up to
+    /// its limit. `None` outside a readable Linux memory cgroup.
     pub cgroup_current_bytes: Option<u64>,
     /// Memory the node commits to its containers, outside this process.
     ///
@@ -121,10 +122,13 @@ impl Load {
         measured.saturating_add(self.container_reserved_bytes)
     }
 
-    /// The hard pressure measurement. `memory.current` is authoritative when
-    /// present because the cgroup limit constrains it, not process RSS.
+    /// The hard pressure measurement: what the cgroup limit constrains, without
+    /// the page cache that the kernel gives back before it refuses anybody
+    /// memory. That cache is no reason to turn a cell away, and no eviction
+    /// can ever make it smaller. Process RSS stands in where no cgroup is
+    /// readable.
     pub fn hard_bytes(self) -> u64 {
-        self.cgroup_current_bytes
+        self.cgroup_working_set_bytes
             .unwrap_or(self.rss_bytes)
             .saturating_add(self.container_reserved_bytes)
     }
@@ -141,9 +145,8 @@ impl Load {
 /// This is the ordinary case, and shedding relieves it.
 pub const SHED_MEMORY: &str = "memory";
 
-/// The latch engaged because the complete cgroup charge, or the RSS fallback,
-/// crossed the absolute cap. The string keeps its established telemetry name,
-/// but a Linux container decides it from `memory.current`.
+/// The latch engaged because the cgroup working set, or the RSS fallback,
+/// crossed the absolute cap. The string keeps its established telemetry name.
 pub const SHED_RSS_HARD: &str = "rss-hard";
 
 impl PressureConfig {
@@ -194,8 +197,8 @@ impl PressureConfig {
 
     /// Does the ceiling sit at or above the absolute cap?
     ///
-    /// Then the cap is the effective limit and the node decides on its complete
-    /// cgroup charge or RSS fallback. That is the operator's
+    /// Then the cap is the effective limit and the node decides on its whole
+    /// cgroup working set or RSS fallback. That is the operator's
     /// choice -- they asked for a ceiling above the safety floor -- but it
     /// gives up the recovery property of this module, so the shell reports it.
     pub fn ceiling_above_cap(self) -> bool {
@@ -358,6 +361,37 @@ mod tests {
             container_reserved_bytes: 0,
         };
         assert_eq!(sample.memory_bytes(), 30 * MIB);
+    }
+
+    /// A test machine with a limit of 1 GiB after a restart. cello itself had
+    /// 66 MB, the rest was page cache, and it took no new cell for two minutes.
+    #[test]
+    fn a_full_page_cache_turns_nobody_away() {
+        let cfg = PressureConfig::from_limits(Some(1024 * MIB), None);
+        let sample = Load {
+            resident_cells: 0,
+            rss_bytes: 66_535_424,
+            in_use_bytes: 45_765_720,
+            cgroup_working_set_bytes: Some(540_000_256),
+            cgroup_current_bytes: Some(1_073_647_616),
+            container_reserved_bytes: 0,
+        };
+        let latched = Latches {
+            memory: false,
+            rss_hard: true,
+        };
+        for was in [Latches::default(), latched] {
+            assert_eq!(cfg.classify(sample, was), (Latches::default(), None));
+        }
+        assert!(cfg.has_headroom(sample));
+
+        // What the kernel cannot drop still trips the cap.
+        let full = Load {
+            cgroup_working_set_bytes: Some(1_040_000_000),
+            ..sample
+        };
+        let (_, reason) = cfg.classify(full, Latches::default());
+        assert_eq!(reason, Some(SHED_RSS_HARD));
     }
 
     /// Allocator slack relief still works inside a cgroup after cell eviction,

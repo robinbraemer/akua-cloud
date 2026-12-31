@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): cross-isolate RPC stubs and streams; worker-less residency for registry tests; receiver-held stream lifetime.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -1081,14 +1082,10 @@ mod tests {
         let runtime = crate::asyncrt::shared_test_runtime();
         crate::runtime::init_engine();
         runtime.block_on(async {
-            let load = Arc::new(crate::ownership_store::LiveLoad::default());
-            crate::ownership_store::set_node_load(load.clone());
-            assert!(
-                crate::asyncrt::services()
-                    .node_load()
-                    .is_some_and(|current| Arc::ptr_eq(&current, &load)),
-                "the test's load latch is the one the node reads"
-            );
+            // The process takes one latch only. A test that starts an actor may
+            // have installed it already.
+            crate::ownership_store::set_node_load(Arc::default());
+            let load = crate::asyncrt::services().node_load().expect("a latch");
             let pool = idle_pool(2);
             pool.reap();
             assert_eq!(pool.live(), 1, "no pressure: the warm isolate stays");

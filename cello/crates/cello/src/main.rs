@@ -3798,6 +3798,31 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
     }
 }
 
+/// `GET /recovery`: what an operator has to know about acknowledged writes.
+/// See [`cello::node_log::RecoveryReport`].
+async fn internal_recovery(app: &AppHandle) -> HttpReply {
+    let Some(manager) = app.node_log.lock().unwrap().clone() else {
+        return response(StatusCode::NOT_FOUND, "{\"error\":\"no node log\"}");
+    };
+    match manager.recovery_report().await {
+        Ok(report) => response(StatusCode::OK, serde_json::json!(report).to_string()),
+        Err(error) => response(StatusCode::SERVICE_UNAVAILABLE, format!("{error:#}")),
+    }
+}
+
+async fn internal_reopen(query: Option<&str>, app: &AppHandle) -> HttpReply {
+    let mut query = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes());
+    let cell = query.find(|(key, _)| key == "cell").map(|(_, cell)| cell);
+    let manager = app.node_log.lock().unwrap().clone();
+    let (Some(cell), Some(manager)) = (cell, manager) else {
+        return response(StatusCode::BAD_REQUEST, "no cell, or no node log");
+    };
+    match manager.reopen_cell(&cell).await {
+        Ok(()) => response(StatusCode::OK, "{\"ok\":true}"),
+        Err(error) => response(StatusCode::SERVICE_UNAVAILABLE, format!("{error:#}")),
+    }
+}
+
 /// Install the node's Artifacts service on the fleet bucket. The Git mirrors
 /// live under the node's data directory; repository metadata, tokens and WAL
 /// objects live in the bucket so every node sees the same repositories.
@@ -4015,6 +4040,11 @@ async fn handle_internal(
         "/peer/handoff" => internal_handoff(request, app).await,
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
+        "/recovery" => internal_recovery(&app).await,
+        "/recovery/reopen" if request.method() != hyper::Method::POST => {
+            response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
+        "/recovery/reopen" => internal_reopen(request.uri().query(), &app).await,
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -4400,6 +4430,7 @@ fn serve_http_connection(
                                 "/peer/log/seal" | "/peer/log/tail" => {
                                     internal_log(request, app, path).await
                                 }
+                                "/recovery" => internal_recovery(&app).await,
                                 _ => response(
                                     StatusCode::SERVICE_UNAVAILABLE,
                                     "predecessor recovery in progress",
@@ -5345,7 +5376,7 @@ async fn async_main(
     let resume_generation = cello::runtime::take_clean_reload_generation(&data_dir, &node);
     let clean_reload_candidate = resume_generation.is_some();
     let drain_pins = DrainPinRegistry::default();
-    let actor = Actor::from_environment_with_services(
+    let mut actor = Actor::from_environment_with_services(
         AdmissionLimits {
             resident: max_resident,
             activations: max_activations,
@@ -5418,10 +5449,18 @@ async fn async_main(
         max_request_body_bytes,
         operation_deadline_ms: cello::actor::operation_deadline_ms()?,
         follower: follower.clone(),
+        node_log: actor.node_log.clone(),
         operator_token,
         deploy_bucket: deploy_bucket.clone(),
         invoke_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INVOKES)),
     };
+    let peer_clocks = Arc::new(cello::peer_clocks::PeerClocks::new(
+        node.clone(),
+        app.peer_http.clone(),
+        app.peer_auth.clone(),
+        app.tx.clone(),
+    ));
+    actor.peer_clocks = Some(peer_clocks.clone());
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a
@@ -5459,14 +5498,20 @@ async fn async_main(
                 }),
                 write_lock: tokio::sync::Mutex::new(()),
             });
-            let manager = Arc::new(cello::node_log::NodeLogManager::new(
+            let manager = cello::node_log::NodeLogManager::new(
                 &format!("{node}/{process_generation}"),
                 log_bucket,
                 own_log,
                 ltx.clone(),
                 app.peer_auth.clone(),
                 cello::node_log::eviction_policy_from_env()?,
-            ));
+            );
+            let manager = Arc::new(
+                manager.with_witness_grace_ms(cello::node_log::witness_grace_ms_from_env()?),
+            );
+            if let Some(follower) = &follower {
+                manager.hold_copies(follower.clone());
+            }
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             match cello::machine::DataDirHold::acquire(&data_dir) {
                 Ok(Some(hold)) => manager.hold_data_dir(hold),
@@ -5486,21 +5531,20 @@ async fn async_main(
             // and exits on exhaustion. Serve the retained follower disks
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
-            recover_with_follower_listener(&internal_listener, app.clone(), async {
+            let ladder = manager.recover_others_during(async {
                 let ttl_backoff =
                     std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
                 let mut recovered = Ok(());
                 // A boot waits behind a peer's live recovery claim and takes
                 // it over only once its heartbeat is stale, so one attempt
-                // can legitimately last as long as the peer's gather. The
+                // can legitimately last as long as the peer's gather. It also
+                // waits out the witness grace inside one attempt: a new
+                // process would start counting again and never give up. The
                 // bound is a backstop against a wedge, not a pace.
+                let bound = std::time::Duration::from_secs(15 * 60)
+                    + std::time::Duration::from_millis(manager.witness_grace_ms());
                 for attempt in 1..=4u32 {
-                    recovered = match tokio::time::timeout(
-                        std::time::Duration::from_secs(15 * 60),
-                        manager.recover_self(),
-                    )
-                    .await
-                    {
+                    recovered = match tokio::time::timeout(bound, manager.recover_self()).await {
                         Ok(result) => result,
                         Err(_) => Err(anyhow::anyhow!("predecessor recovery timed out")),
                     };
@@ -5523,8 +5567,8 @@ async fn async_main(
                          predecessor log: {error:#}"
                     )
                 })
-            })
-            .await?;
+            });
+            recover_with_follower_listener(&internal_listener, app.clone(), ladder).await?;
             // The predecessor's acked tails are in the bucket now, and the core
             // has not started, so no runtime holds a local epoch yet. Without a
             // marker nothing proves a local database: an activation could take
@@ -5789,6 +5833,7 @@ async fn async_main(
         let node = node.clone();
         let replication = explorer_replication.clone();
         let sample_ms = fleet_sample_ms;
+        let peer_clocks = peer_clocks.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(sample_ms));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -5813,6 +5858,7 @@ async fn async_main(
                         (now_ms, Vec::new())
                     }
                 };
+                peer_clocks.ask(peers.iter().map(Into::into));
                 if let Some(replication) = &replication {
                     let format = cello_logic::format::PAGED_FORMAT;
                     let open = cello_logic::format::fleet_reads(&peers, view_ms, format);
@@ -7345,6 +7391,7 @@ mod internal_log_wire_tests {
             public_in_flight: Arc::new(AtomicUsize::new(0)),
             drain_pins: DrainPinRegistry::default(),
             follower: Some(follower),
+            node_log: Arc::default(),
             trust_forwarded_headers: false,
             max_request_body_bytes: 10 * 1024 * 1024,
             operation_deadline_ms: 30_000,

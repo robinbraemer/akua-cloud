@@ -202,6 +202,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::asyncrt;
+use crate::node_log::{first_missing, offer_row, GatheredRows, Wanted};
 use crate::replication::sqlite_snapshot;
 use crate::replication::ActivationOptions;
 use crate::replication::ActivationResult;
@@ -210,6 +211,8 @@ use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use cello_logic::durability::{proof_deadline, ProofProgress, ProofWait};
+use cello_logic::epoch_gc::{CLOSED, GIVEN_UP};
+use cello_logic::log_tier::{ClosingWrite, CLOSING};
 
 /// Max cells uploading concurrently across the node. Caps blocking-pool threads
 /// and in-flight object-store requests under high write fan-out.
@@ -1167,6 +1170,9 @@ struct Cell {
     /// highest-ticket first so concurrent gates share one ownership read.
     ready: ReadyWaiters,
     compaction: Option<CellCompaction>,
+    /// A local segment that is damaged or gone before the bucket had it, or 0.
+    /// See `repair_loop`.
+    unreadable_row: AtomicU64,
 }
 type CellHandle = Arc<Cell>;
 
@@ -1212,6 +1218,46 @@ struct RetainedTail {
     acked_txid: u64,
     shipped_txid: Arc<AtomicU64>,
     durable_txid: Arc<AtomicU64>,
+}
+
+impl RetainedTail {
+    /// The highest row that a client may have been told about.
+    fn acked(&self) -> u64 {
+        self.acked_txid
+            .max(self.shipped_txid.load(Ordering::SeqCst))
+    }
+}
+
+/// Beside a closed database: the rows of its undrained tail.
+const KEPT_ROWS: &str = "undrained";
+
+/// How many entries of closed cells one answer looks at together. An entry stays
+/// for good, and `akua` waits a second.
+const DISPUTED_READ_CONCURRENCY: usize = 32;
+
+/// A cell that [`LtxRepl::close_cell`] closed: what goes missing if it opens
+/// with the state before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Disputed {
+    /// When the first write was made that has two different copies.
+    pub since_ms: u64,
+    /// It and the ones behind it.
+    pub writes: u64,
+}
+
+/// What closes a cell, among the objects beside its epochs.
+fn locks(
+    beside: &cello_ltx::object_store::ListResult,
+) -> impl Iterator<Item = (&cello_ltx::object_store::path::Path, &str)> {
+    let locations = beside.objects.iter().map(|meta| &meta.location);
+    locations.filter_map(|key| Some((key, key.filename()?.strip_prefix(CLOSED)?)))
+}
+
+fn closed_by(cell: &str, key: &str) -> anyhow::Error {
+    anyhow!(
+        "{cell} stays closed: two sound copies of one of its writes differ, and nobody can tell \
+         which one was acknowledged. {key} has both, and every write behind them"
+    )
 }
 
 /// Both direct L0 drains and L1 folds publish per-cell coverage. Reading only
@@ -1634,6 +1680,8 @@ pub struct LtxRepl {
     /// process death hands the same duty to boot recovery, which drains
     /// whole predecessor sessions.
     dirty_tails: Mutex<BTreeMap<String, BTreeMap<u64, RetainedTail>>>,
+    /// Why the last try to open a cell with such a tail failed.
+    unfolded: Mutex<BTreeMap<String, String>>,
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     /// Taken for write once a clean reload prepares its prune
@@ -1886,6 +1934,15 @@ impl LtxRepl {
                 ltx_host.clone(),
             ),
         );
+        tasks.spawn_owned(
+            "ltx_repair",
+            repair_loop(
+                cells.clone(),
+                registration.clone(),
+                stop.clone(),
+                ltx_host.clone(),
+            ),
+        );
         let compaction_queue =
             compaction.map(|config| start_compaction_loop(config, tasks.clone()));
         Self {
@@ -1929,6 +1986,7 @@ impl LtxRepl {
             dirty_ship,
             dirty_bundle,
             dirty_tails: Mutex::new(BTreeMap::new()),
+            unfolded: Mutex::new(BTreeMap::new()),
             registration,
             stop: stop.clone(),
             reload_gate: tokio::sync::RwLock::new(false),
@@ -2057,12 +2115,9 @@ impl LtxRepl {
         let cells = self.cells.lock().unwrap();
         Self::all_cells_shipped_tiered(&cells)
             && self.dirty_tails.lock().unwrap().values().all(|epochs| {
-                epochs.values().all(|tail| {
-                    tail.durable_txid.load(Ordering::SeqCst)
-                        >= tail
-                            .acked_txid
-                            .max(tail.shipped_txid.load(Ordering::SeqCst))
-                })
+                epochs
+                    .values()
+                    .all(|tail| tail.durable_txid.load(Ordering::SeqCst) >= tail.acked())
             })
     }
 
@@ -2151,17 +2206,7 @@ impl LtxRepl {
             // value never over-reports. A restarting node recovers thousands
             // of cells it never served, so this listing, and a mark read for
             // a row it does not cover, is its recovery cost.
-            None => match self.client_for(cell, epoch).max_txid_all_levels().await {
-                Ok(txid) => {
-                    // Zero is a useful answer too: undrained cells otherwise
-                    // force the same empty-prefix LIST on every GC tick. A
-                    // read error is not zero coverage and must remain
-                    // retryable.
-                    self.note_covered(cell, epoch, txid.0);
-                    txid.0
-                }
-                Err(_) => 0,
-            },
+            None => self.listed_txid(cell, epoch).await.unwrap_or(0),
         };
         if covered >= needed {
             return covered;
@@ -2170,6 +2215,101 @@ impl LtxRepl {
             return u64::MAX;
         }
         covered
+    }
+
+    /// What the bucket itself says that it holds of this cell epoch.
+    pub(crate) async fn listed_txid(&self, cell: &str, epoch: u64) -> anyhow::Result<u64> {
+        let txid = self.client_for(cell, epoch).max_txid_all_levels().await?;
+        // Zero is a useful answer too: undrained cells otherwise force the same
+        // empty-prefix LIST on every GC tick. A read error is not zero coverage
+        // and must remain retryable.
+        self.note_covered(cell, epoch, txid.0);
+        Ok(txid.0)
+    }
+
+    /// Two sound copies of a row differ, and nobody can tell which one was
+    /// acknowledged. Keep them and every row behind them in one object, so that
+    /// the log they came from can go. As long as it is there, no node opens the
+    /// cell; without it the cell opens with the rows before.
+    pub(crate) async fn close_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        rest: cello_logic::log_tier::TailRows<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let mut disputed = Disputed {
+            since_ms: u64::MAX,
+            writes: 0,
+        };
+        let mut last = None;
+        let copies: Vec<_> = (rest.into_copies())
+            .map(|(txid, bytes)| {
+                disputed.writes += u64::from(last.replace(txid) != Some(txid));
+                if let Ok(header) = cello_ltx::ltx::Header::parse(&bytes) {
+                    disputed.since_ms = disputed.since_ms.min(header.timestamp.max(0) as u64);
+                }
+                cello_ltx::bundle::BundleEntry {
+                    cell: cell.to_string(),
+                    cell_epoch: epoch,
+                    txid,
+                    bytes,
+                }
+            })
+            .collect();
+        let lock = format!("{}cells/{cell}/ltx/{CLOSED}{epoch}.ltxb", self.prefix);
+        let entry = format!("{}closed/{cell}", self.prefix);
+        for write in CLOSING {
+            let (key, bytes) = match write {
+                ClosingWrite::Entry => (&entry, serde_json::to_vec(&disputed)?),
+                ClosingWrite::Lock => (&lock, cello_ltx::bundle::encode(&copies)?),
+            };
+            (self.store.put(&key.as_str().into(), bytes.into())).await?;
+        }
+        warn!(cell, epoch, "{:#}", closed_by(cell, &lock));
+        Ok(())
+    }
+
+    /// Every cell that [`Self::close_cell`] closed, on whichever node. The entry
+    /// of a cell that opens again stays, and costs one look each time somebody
+    /// asks. See [`CLOSING`].
+    pub(crate) async fn disputed_cells(&self) -> anyhow::Result<BTreeMap<String, Disputed>> {
+        use futures_util::TryStreamExt as _;
+        let base = format!("{}closed/", self.prefix);
+        let entries = self.store.list(Some(&base.as_str().into()));
+        let looks = entries.err_into().map_ok(|entry| async {
+            let entry = entry.location;
+            let cell = entry.as_ref().strip_prefix(&base).unwrap_or_default();
+            if locks(&self.beside_epochs(cell).await?).next().is_none() {
+                return Ok(None);
+            }
+            let what = self.store.get(&entry).await?.bytes().await?;
+            anyhow::Ok(Some((cell.to_string(), serde_json::from_slice(&what)?)))
+        });
+        let looks = looks.try_buffer_unordered(DISPUTED_READ_CONCURRENCY);
+        looks
+            .try_filter_map(futures_util::future::ok)
+            .try_collect()
+            .await
+    }
+
+    /// Somebody decided that the cell opens with the state before its first
+    /// disputed write. The copies stay in the bucket under a name that closes
+    /// nothing.
+    pub(crate) async fn reopen_cell(&self, cell: &str) -> anyhow::Result<()> {
+        for (lock, epoch) in locks(&self.beside_epochs(cell).await?) {
+            let given_up = format!("{}cells/{cell}/ltx/{GIVEN_UP}{epoch}", self.prefix);
+            self.store.rename(lock, &given_up.into()).await?;
+            warn!(cell, epoch, "a cell opens without its disputed writes");
+        }
+        Ok(())
+    }
+
+    async fn beside_epochs(
+        &self,
+        cell: &str,
+    ) -> anyhow::Result<cello_ltx::object_store::ListResult> {
+        let base = format!("{}cells/{cell}/ltx", self.prefix);
+        Ok(self.store.list_with_delimiter(Some(&base.into())).await?)
     }
 
     /// Remember that the bucket holds this cell epoch through `txid`.
@@ -2515,6 +2655,25 @@ impl LtxRepl {
         Ok(())
     }
 
+    /// Upload sound rows of one cell epoch: as one object if they are one
+    /// contiguous run, and one by one otherwise.
+    pub async fn upload_rows(
+        &self,
+        cell: &str,
+        epoch: u64,
+        rows: &[(u64, Vec<u8>)],
+    ) -> anyhow::Result<()> {
+        if let ([(first, _), .., (last, _)], Some(merged)) = (rows, Self::merge_l0_rows(rows)) {
+            return self
+                .upload_raw_l0(cell, epoch, *first, *last, &merged)
+                .await;
+        }
+        for (txid, bytes) in rows {
+            self.upload_raw_l0(cell, epoch, *txid, *txid, bytes).await?;
+        }
+        Ok(())
+    }
+
     /// Merge contiguous single-transaction LTX segments into one segment
     /// covering the whole range. Recovery uses it to upload each cell's
     /// gathered tail as ONE object instead of one per row: the lab's chaos
@@ -2597,11 +2756,13 @@ impl LtxRepl {
     /// Every epoch under `cells/<cell>/ltx/` that holds any LTX, ascending. A
     /// restore composes them into one chain: a paged epoch continues the
     /// chain it paged in instead of opening with a snapshot, so the objects a
-    /// restore needs can span epochs.
+    /// restore needs can span epochs. A cell that [`Self::close_cell`] closed
+    /// answers an error.
     async fn nonempty_epochs(&self, cell: &str) -> anyhow::Result<Vec<u64>> {
-        use cello_ltx::object_store::path::Path as ObjPath;
-        let base = ObjPath::from(format!("{}cells/{cell}/ltx", self.prefix));
-        let listing = self.store.list_with_delimiter(Some(&base)).await?;
+        let listing = self.beside_epochs(cell).await?;
+        if let Some((lock, _)) = locks(&listing).next() {
+            return Err(closed_by(cell, lock.as_ref()));
+        }
         let mut epochs: Vec<u64> = listing
             .common_prefixes
             .iter()
@@ -2972,20 +3133,19 @@ impl LtxRepl {
             // listing has never seen. Failing the activation on a failed
             // fold is deliberate: restoring past it would serve a
             // truncated database as read-write (#473).
+            let note_closed = |error: &anyhow::Error| {
+                let why = format!("{error:#}");
+                self.unfolded.lock().unwrap().insert(cell.to_string(), why);
+            };
             if self.dirty_tails.lock().unwrap().contains_key(cell) {
-                let sink = registered_durability(&self.registration)
-                    .map(|targets| targets.manager.clone())
-                    .ok_or_else(|| {
-                        anyhow!("{cell} has an un-drained bundle tail and no bundle sink")
-                    })?;
-                sink.fold_cell(cell)
-                    .await
-                    .map_err(|error| anyhow!("fold bundle tail for {cell}: {error}"))?;
-                self.dirty_tails.lock().unwrap().remove(cell);
+                self.fold_tails(cell).await.inspect_err(note_closed)?;
             }
             let remote_started_mono_ms = asyncrt::mono_ms();
             let source_lookup_started_mono_ms = asyncrt::mono_ms();
-            let chain = self.epoch_chain(cell, epoch).await?;
+            let chain = self
+                .epoch_chain(cell, epoch)
+                .await
+                .inspect_err(note_closed)?;
             let source_lookup_us = asyncrt::mono_ms()
                 .saturating_sub(source_lookup_started_mono_ms)
                 .saturating_mul(1_000);
@@ -3332,6 +3492,7 @@ impl LtxRepl {
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(percell_seed),
             uploaded_epoch_objects: AtomicBool::new(uploaded_epoch_objects),
+            unreadable_row: AtomicU64::new(0),
             // 0078: this epoch's chain is restorable from this handle's journal
             // alone (so an eviction may skip its snapshot) iff no older history
             // feeds it: no remote restore or paged continuation (the seed
@@ -4294,6 +4455,40 @@ impl LtxRepl {
         }
     }
 
+    /// Test-only: capture the last write as a segment and credit it as if the
+    /// followers, or a bundle, had confirmed it. Returns its position, file and
+    /// bytes.
+    #[cfg(test)]
+    pub(crate) fn stage_confirmed_row_for_test(
+        &self,
+        cell: &str,
+        epoch: u64,
+        by_bundle: bool,
+    ) -> (u64, PathBuf, Vec<u8>) {
+        let handle = self.cells.lock().unwrap()[&(cell.to_string(), epoch)].clone();
+        let mut replica = handle.replica.lock().unwrap();
+        let db = replica.as_mut().unwrap().db_mut().unwrap();
+        db.sync_without_checkpoint().unwrap();
+        let txid = db.pos().unwrap().txid;
+        db.take_last_l0_bytes(txid);
+        let confirmed = match by_bundle {
+            true => &handle.durable_txid,
+            false => &handle.shipped_txid,
+        };
+        confirmed.fetch_max(txid.0, Ordering::SeqCst);
+        let path = PathBuf::from(db.ltx_path(0, txid, txid));
+        let bytes = self.ltx_host.read(&path).unwrap();
+        (txid.0, path, bytes)
+    }
+
+    /// Test-only: the bundle loop owes the bucket what the followers have.
+    #[cfg(test)]
+    pub(crate) fn want_rows_saved_for_test(&self, cell: &str, epoch: u64) {
+        let handle = self.cells.lock().unwrap()[&(cell.to_string(), epoch)].clone();
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        handle.shipped_seq.store(ticket, Ordering::SeqCst);
+    }
+
     /// Drain this handle's upload journal to the trim candidate list: only
     /// keys with `max_txid <= snapshot_max` that are not the snapshot
     /// itself. The restore planner anchors on the latest snapshot and only
@@ -4561,8 +4756,20 @@ impl LtxRepl {
 
     /// Remove a stream and every stream nested below it, in the bucket and
     /// locally: `ctx.facets.delete()` of a facet and its descendants. The
-    /// caller has removed their resident handles with [`Self::delete_local`].
-    pub(crate) async fn delete_streams(&self, cell: &str) -> anyhow::Result<()> {
+    /// caller has removed their resident handles with [`Self::delete_local`]
+    /// and names those streams: the bucket may have nothing of them yet.
+    ///
+    /// The followers and the bundles still have rows of them. Each stream is
+    /// marked as retired first, so nobody uploads those rows again, or takes
+    /// the deleted ones before them for a loss. Only what came up to `epoch`
+    /// goes: a node that stood still in the middle of this must not take what
+    /// the next owner wrote after it lost the deletion.
+    pub(crate) async fn delete_streams(
+        &self,
+        cell: &str,
+        epoch: u64,
+        resident: Vec<String>,
+    ) -> anyhow::Result<()> {
         use cello_ltx::object_store::path::Path as ObjPath;
         use futures_util::StreamExt as _;
         use futures_util::TryStreamExt as _;
@@ -4574,9 +4781,30 @@ impl LtxRepl {
             .map_ok(|meta| meta.location)
             .try_collect()
             .await?;
+        let cells = format!("{}cells/", self.prefix);
+        let mut streams: BTreeSet<_> = resident.iter().map(String::as_str).collect();
+        streams.extend(locations.iter().filter_map(|location| {
+            let (stream, _) = location
+                .as_ref()
+                .strip_prefix(&cells)?
+                .split_once("/ltx/")?;
+            Some(stream)
+        }));
+        let mark = cello_logic::epoch_gc::mark_of_deletion(epoch);
+        for stream in streams {
+            self.record_retired(stream, mark).await?;
+        }
+        let written_in = |key: &ObjPath| {
+            let (_, below) = key.as_ref().rsplit_once("/ltx/")?;
+            cello_logic::epoch_gc::written_in(below)
+        };
+        let doomed = (locations.into_iter()).filter(move |key| {
+            let gone = |epoch| cello_logic::epoch_gc::retired(epoch, Some(mark));
+            key.filename() != Some("retired.json") && written_in(key).is_none_or(gone)
+        });
         let mut deleted = self
             .store
-            .delete_stream(futures_util::stream::iter(locations.into_iter().map(Ok)).boxed());
+            .delete_stream(futures_util::stream::iter(doomed.map(Ok)).boxed());
         while let Some(result) = deleted.next().await {
             result?;
         }
@@ -4585,6 +4813,156 @@ impl LtxRepl {
             self.ltx_host.remove_dir_all(&local)?;
         }
         Ok(())
+    }
+
+    /// Where the rows of a closed epoch wait for the fold.
+    fn kept_rows_dir(&self, cell: &str, epoch: u64) -> PathBuf {
+        self.db_path(cell, epoch).with_file_name(KEPT_ROWS)
+    }
+
+    /// An epoch that ends with an undrained tail loses its database, but the
+    /// rows are still here, one file each: only an L1 fold that covers a row
+    /// deletes it. Keep them for the next activation. Before, only a follower
+    /// had them then, and a cell whose follower lost its disk never came back,
+    /// although the node that wrote the rows was up all the time.
+    fn keep_tail_rows(&self, cell: &str, epoch: u64) {
+        let tails = self.dirty_tails.lock().unwrap();
+        if !(tails.get(cell)).is_some_and(|epochs| epochs.contains_key(&epoch)) {
+            return;
+        }
+        let meta = Db::meta_path_for_path(self.db_path(cell, epoch));
+        let rows = PathBuf::from(cello_ltx::ltx_level_dir(&meta.to_string_lossy(), 0));
+        let kept = self.kept_rows_dir(cell, epoch);
+        if let Err(error) = self.ltx_host.rename(&rows, &kept) {
+            warn!(cell, epoch, %error, "cannot keep the rows of an undrained tail");
+        }
+    }
+
+    /// Bring the closed epochs of `cell` into the bucket before it opens again.
+    /// Every row that anybody was told about has to be there, and one sound copy
+    /// of it is enough, wherever it is: on this node's disk, at a follower, in a
+    /// bundle. If one is missing, the cell stays closed rather than exposing a
+    /// database without an acknowledged write.
+    ///
+    /// Before, this node uploaded what it had kept without looking at the bytes,
+    /// and otherwise believed only a follower with a complete tail. One flipped
+    /// bit made the cell unreadable for good, and a cell whose rows were all in
+    /// bundles stood still because no follower was left to prove it.
+    async fn fold_tails(&self, cell: &str) -> anyhow::Result<()> {
+        let tails: Vec<(u64, u64)> = (self.dirty_tails.lock().unwrap())
+            .get(cell)
+            .into_iter()
+            .flatten()
+            .map(|(epoch, tail)| (*epoch, tail.acked()))
+            .collect();
+        let mut rows = GatheredRows::new();
+        let mut wanted = Wanted::new();
+        for (epoch, acked) in tails {
+            let covered = self.covered_txid(cell, epoch, acked).await;
+            let kept = self.ltx_host.read_dir(&self.kept_rows_dir(cell, epoch));
+            for file in kept.into_iter().flatten() {
+                let name = file.file_name.to_string_lossy();
+                let Ok((TXID(txid), max)) = cello_ltx::ltx::parse_filename(&name) else {
+                    continue;
+                };
+                if TXID(txid) != max || txid <= covered || txid > acked {
+                    continue;
+                }
+                if let Ok(bytes) = self.ltx_host.read(&file.path) {
+                    offer_row(&mut rows, cell, epoch, txid, bytes);
+                }
+            }
+            wanted.insert((cell.to_string(), epoch), (covered, acked));
+        }
+        if let Some(targets) = registered_durability(&self.registration) {
+            targets.manager.find_rows(&wanted, &mut rows).await?;
+        }
+        if let Some((key, txid)) = first_missing(&wanted, &rows).next() {
+            let why = if rows.get(key).is_some_and(|tail| tail.disputed(txid)) {
+                "two sound copies of it differ"
+            } else {
+                "no sound copy of it is in reach: not here, not at a follower, not in a bundle"
+            };
+            let epoch = key.1;
+            anyhow::bail!(
+                "{cell} stays closed: its write {txid} of epoch {epoch} was acknowledged, and {why}"
+            );
+        }
+        for (key, (covered, acked)) in &wanted {
+            let (rows, _) = rows
+                .remove(key)
+                .unwrap_or_default()
+                .uploads(*covered, *acked);
+            self.upload_rows(cell, key.1, &rows).await?;
+            info!(
+                cell,
+                epoch = key.1,
+                uploaded = rows.len(),
+                "uploaded the tail of a closed epoch"
+            );
+        }
+        self.forget_folded_tail(cell);
+        Ok(())
+    }
+
+    /// Bring the tails of `root` and of every facet below it into the bucket.
+    /// The next owner sees nothing else, and a facet that was reset and not
+    /// called again has its tail only here.
+    pub(crate) async fn fold_tree(&self, root: &str) -> anyhow::Result<()> {
+        let below = format!("{root}/facets/");
+        let streams: Vec<String> = (self.dirty_tails.lock().unwrap().keys())
+            .filter(|stream| *stream == root || stream.starts_with(&below))
+            .cloned()
+            .collect();
+        for stream in streams {
+            self.fold_tails(&stream).await?;
+        }
+        Ok(())
+    }
+
+    /// The rows that processes before this one kept are not needed any more:
+    /// their log is recovered.
+    pub(crate) fn drop_rows_of_predecessors(&self) {
+        if self.dirty_tails.lock().unwrap().is_empty() {
+            self.drop_kept_rows(&self.watch);
+        }
+    }
+
+    fn drop_kept_rows(&self, dir: &Path) {
+        let entries = self.ltx_host.read_dir(dir).unwrap_or_default();
+        for entry in entries.into_iter().filter(|entry| entry.is_dir) {
+            if entry.file_name.to_str() == Some(KEPT_ROWS) {
+                let _ = self.ltx_host.remove_dir_all(&entry.path);
+            } else {
+                self.drop_kept_rows(&entry.path);
+            }
+        }
+    }
+
+    /// The cells that did not open because their tail is not in the bucket or
+    /// two copies differ, and why.
+    pub(crate) fn unfolded_cells(&self) -> BTreeMap<String, String> {
+        self.unfolded.lock().unwrap().clone()
+    }
+
+    /// Forget the cells that nothing keeps closed any more. Another node may
+    /// have opened them.
+    pub(crate) async fn check_unfolded_cells(&self) {
+        for cell in self.unfolded_cells().into_keys() {
+            if !self.dirty_tails.lock().unwrap().contains_key(&cell)
+                && self.nonempty_epochs(&cell).await.is_ok()
+            {
+                self.unfolded.lock().unwrap().remove(&cell);
+            }
+        }
+    }
+
+    /// The bucket has the tails of `cell` now.
+    fn forget_folded_tail(&self, cell: &str) {
+        let tails = self.dirty_tails.lock().unwrap().remove(cell);
+        for epoch in tails.unwrap_or_default().into_keys() {
+            let _ = (self.ltx_host).remove_dir_all(&self.kept_rows_dir(cell, epoch));
+        }
     }
 
     /// Drop the undrained tails of a deleted stream and every stream below it.
@@ -4599,10 +4977,7 @@ impl LtxRepl {
             let deleted = stream == cell || stream.starts_with(&below);
             if deleted {
                 for tail in epochs.values() {
-                    let acked = tail
-                        .acked_txid
-                        .max(tail.shipped_txid.load(Ordering::SeqCst));
-                    tail.durable_txid.fetch_max(acked, Ordering::SeqCst);
+                    tail.durable_txid.fetch_max(tail.acked(), Ordering::SeqCst);
                 }
             }
             !deleted
@@ -4800,6 +5175,7 @@ impl LtxRepl {
             } else {
                 None
             };
+        self.keep_tail_rows(cell, epoch);
         self.finish_remove_local(cell, epoch, preserve_local, close_result, dormant_meta);
         staged
     }
@@ -5579,10 +5955,12 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                         txid = now_covered.checked_add(1);
                         continue;
                     }
+                    handle_.unreadable_row.store(t, Ordering::SeqCst);
                     warn!(%error, txid = t, "read staged l0 failed");
                     return Some(Err(()));
                 }
                 Err(error) => {
+                    handle_.unreadable_row.store(t, Ordering::SeqCst);
                     warn!(%error, txid = t, "read staged l0 failed");
                     return Some(Err(()));
                 }
@@ -6306,7 +6684,9 @@ async fn bundle_loop(
                         }
                         let path = cello_ltx::ltx_file_path(&meta_str, 0, TXID(t), TXID(t));
                         match host.read(Path::new(&path)) {
-                            Ok(bytes) => {
+                            Ok(bytes)
+                                if cello_ltx::ltx::check_file(&bytes, TXID(t), TXID(t)).is_ok() =>
+                            {
                                 staged.push(cello_ltx::bundle::BundleEntry {
                                     cell: cell.clone(),
                                     cell_epoch: epoch,
@@ -6328,7 +6708,7 @@ async fn bundle_loop(
                                 complete = false;
                                 break;
                             }
-                            Err(_) => {
+                            Ok(_) | Err(_) => {
                                 complete = false;
                                 break;
                             }
@@ -6408,6 +6788,10 @@ async fn bundle_loop(
                 if complete {
                     entries.extend(staged);
                     credits.push((handle, tickets, pos.txid.0));
+                } else {
+                    handle
+                        .unreadable_row
+                        .store(txid.unwrap_or(0), Ordering::SeqCst);
                 }
             }
             (entries, credits)
@@ -6437,6 +6821,70 @@ async fn bundle_loop(
                 maybe_queue_compaction(&handle, position);
                 note_proof(&handle);
                 handle.ready.notify_waiters();
+            }
+        }
+    }
+}
+
+/// A running cell whose own segment is damaged or gone gets it back from a
+/// follower or a bundle. Without it neither upload path ever proves that row, or any row
+/// behind it, for as long as the cell runs. Resetting the cell instead would
+/// throw away its open database, which has the write as well: with the follower
+/// out of reach just then, a cell that serves would stay closed.
+async fn repair_loop(
+    cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
+    registration: Arc<Mutex<RegistrationState>>,
+    stop: StopToken,
+    ltx_host: LtxHost,
+) {
+    let mut pause = Duration::from_secs(1);
+    loop {
+        asyncrt::select_biased! {
+            "a stop signal that ties the repair tick prevents another repair";
+            _ = stop.stopped() => break,
+            _ = asyncrt::sleep(pause) => {},
+        }
+        let unreadable: Vec<_> = (cells.lock().unwrap().iter())
+            .map(|(key, cell)| {
+                (
+                    key.clone(),
+                    cell.clone(),
+                    cell.unreadable_row.swap(0, Ordering::SeqCst),
+                )
+            })
+            .filter(|(_, _, txid)| *txid > 0)
+            .collect();
+        let wanted: Wanted = (unreadable.iter())
+            .map(|(key, _, txid)| (key.clone(), (txid - 1, *txid)))
+            .collect();
+        let mut rows = GatheredRows::new();
+        if let Some(targets) = registered_durability(&registration).filter(|_| !wanted.is_empty()) {
+            if let Err(error) = targets.manager.find_rows(&wanted, &mut rows).await {
+                warn!(%error, "cannot look for the rows of damaged segments");
+            }
+        }
+        // Nothing changes for a row that nobody has, and each look costs the
+        // followers a read of everything they keep for this node.
+        pause = if first_missing(&wanted, &rows).next().is_some() {
+            (pause * 2).min(Duration::from_secs(30))
+        } else {
+            Duration::from_secs(1)
+        };
+        for ((cell, epoch), handle, txid) in unreadable {
+            let rows = rows.remove(&(cell.clone(), epoch)).unwrap_or_default();
+            let (row, _) = rows.uploads(txid - 1, txid);
+            let repaired: anyhow::Result<()> = (|| {
+                let (_, bytes) = (row.first()).ok_or_else(|| anyhow!("nobody has it"))?;
+                let meta = handle.local_meta_path.to_string_lossy();
+                let path = cello_ltx::ltx_file_path(&meta, 0, TXID(txid), TXID(txid));
+                let staged = format!("{path}.tmp");
+                ltx_host.write(Path::new(&staged), bytes)?;
+                ltx_host.sync_all(Path::new(&staged))?;
+                Ok(ltx_host.rename(Path::new(&staged), Path::new(&path))?)
+            })();
+            match repaired {
+                Ok(()) => info!(cell, epoch, txid, "a damaged segment is back"),
+                Err(error) => warn!(cell, epoch, txid, %error, "cannot repair a damaged segment"),
             }
         }
     }

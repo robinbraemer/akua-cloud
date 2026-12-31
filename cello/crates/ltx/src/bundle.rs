@@ -1,11 +1,14 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 //! The bundle envelope: a container of verbatim L0 LTX files, never a
 //! format.
 //!
 //! cello-original, not a Litestream port. Layout: the concatenated raw L0
-//! bytes, a binary footer of rows, the footer length as a little-endian
-//! u32, and a four-byte magic. A row is `u16 cell_len | cell utf-8 |
+//! bytes, a binary footer of rows, the CRC-64 of that footer, its length as
+//! a little-endian u32, and a four-byte magic. A row is `u16 cell_len | cell utf-8 |
 //! u64 cell_epoch | u64 txid | u64 offset | u64 len`, all little-endian.
-//! Un-bundling is arithmetic. The inner bytes are exactly what the
+//! Un-bundling is arithmetic. Every LTX file has a checksum of its own, but
+//! not the name of its cell: without one over the footer a flipped bit there
+//! gives a sound file to another cell. The inner bytes are exactly what the
 //! per-cell writer produces, so byte-level compatibility stays checkable.
 //! At rest, the bucket is pure Litestream. A drained bundle leaves no trace
 //! that this module ever existed. Nothing else in this crate depends on bundles;
@@ -14,14 +17,19 @@
 use crate::error::{Error, Result};
 use crate::TXID;
 
-const MAGIC: &[u8; 4] = b"CLB1";
+const MAGIC: &[u8; 4] = b"CLB2";
 
 fn malformed(what: &str) -> Error {
     Error::Other(format!("bundle: {what}").into())
 }
 
-fn split_data_and_footer(bundle: &[u8]) -> Result<(&[u8], &[u8])> {
-    if bundle.len() < 8 {
+fn checksum(footer: &[u8]) -> [u8; 8] {
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc64Xz, footer).to_le_bytes()
+}
+
+/// The payload, the footer and its checksum, which only [`decode_rows`] checks.
+fn split(bundle: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+    if bundle.len() < 16 {
         return Err(malformed("shorter than its trailer"));
     }
     let (rest, magic) = bundle.split_at(bundle.len() - 4);
@@ -29,11 +37,13 @@ fn split_data_and_footer(bundle: &[u8]) -> Result<(&[u8], &[u8])> {
         return Err(malformed("bad magic"));
     }
     let (rest, len_bytes) = rest.split_at(rest.len() - 4);
+    let (rest, sum) = rest.split_at(rest.len() - 8);
     let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
     if rest.len() < len {
         return Err(malformed("footer overruns the object"));
     }
-    Ok(rest.split_at(rest.len() - len))
+    let (data, footer) = rest.split_at(rest.len() - len);
+    Ok((data, footer, sum))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +82,7 @@ pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
     }
     let total_len = payload_len
         .checked_add(footer_len)
-        .and_then(|n| n.checked_add(4 + MAGIC.len()))
+        .and_then(|n| n.checked_add(8 + 4 + MAGIC.len()))
         .ok_or_else(|| malformed("bundle too large"))?;
     let mut out = Vec::with_capacity(total_len);
     let mut footer = Vec::with_capacity(footer_len);
@@ -99,6 +109,7 @@ pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
         .try_into()
         .map_err(|_| malformed("footer too large"))?;
     out.extend_from_slice(&footer);
+    out.extend_from_slice(&checksum(&footer));
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(MAGIC);
     Ok(out)
@@ -106,7 +117,10 @@ pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
 
 /// The rows, from a complete bundle object.
 pub fn decode_rows(bundle: &[u8]) -> Result<Vec<BundleRow>> {
-    let (_, mut footer) = split_data_and_footer(bundle)?;
+    let (_, mut footer, sum) = split(bundle)?;
+    if sum != checksum(footer) {
+        return Err(malformed("the checksum of the footer does not match"));
+    }
     let mut rows = Vec::new();
     while !footer.is_empty() {
         if footer.len() < 2 {
@@ -139,7 +153,7 @@ pub fn decode_rows(bundle: &[u8]) -> Result<Vec<BundleRow>> {
 
 /// One row's verbatim L0 bytes out of a complete bundle object.
 pub fn slice<'a>(bundle: &'a [u8], row: &BundleRow) -> Result<&'a [u8]> {
-    let (data, _) = split_data_and_footer(bundle)?;
+    let (data, ..) = split(bundle)?;
     let start = usize::try_from(row.offset).map_err(|_| malformed("row overflows"))?;
     let len = usize::try_from(row.len).map_err(|_| malformed("row overflows"))?;
     let end = start

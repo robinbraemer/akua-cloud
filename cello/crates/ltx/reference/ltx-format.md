@@ -57,7 +57,8 @@ No other flag is valid.
 
 Files written through LTX v0.5.1 have a zero page flag and one independent LZ4
 frame after each page header. A v0.5.2 decoder accepts both representations,
-so existing Litestream objects remain readable.
+so existing Litestream objects remain readable. Cello writes this older
+representation, because the frame ends with a checksum of its page.
 
 ## Page index
 

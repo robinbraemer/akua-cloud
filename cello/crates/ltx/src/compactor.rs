@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 //! A streaming port of `superfly/ltx` v0.5.2 `Compactor`.
 //!
 //! The compactor keeps one decompressed page per input. It does not build a
@@ -49,7 +50,7 @@ pub struct Compactor<W, R> {
 impl<W: Write, R: Read> Compactor<W, R> {
     pub fn new(writer: W, readers: Vec<R>) -> Self {
         Self {
-            encoder: Encoder::new_block(writer),
+            encoder: Encoder::new_legacy(writer),
             inputs: readers
                 .into_iter()
                 .map(|reader| CompactorInput {

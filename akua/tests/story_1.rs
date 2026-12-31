@@ -86,7 +86,12 @@ fn app_online() {
     thread::sleep(Duration::from_millis(500));
     assert!(on(LAPTOP, DEPLOY).is_err());
     killer.join().unwrap().expect("der Deploy wurde nicht mittendrin getroffen");
+    // Ihre Seite war nie weg. Nur der Weg vom Laptop führt durch `akua`, und das startet systemd nach einer Sekunde neu.
+    on(SERVER, &format!("{HERE} | grep -q '<h1>drei<'")).unwrap();
     assert_eq!(active(&bucket), before);
+    // Gewartet wird nur auf irgendeine Antwort. Schon die erste muss die alte Fassung sein.
+    until("Weg vom Laptop wieder da", Duration::from_secs(5), LAPTOP, &format!("{PAGE}/ -o /tmp/erste"));
+    on(LAPTOP, "grep '<h1>drei<' /tmp/erste").unwrap();
     on(LAPTOP, &page_is_back).unwrap();
 
     // Beide Programme sterben hart, dann startet die ganze Maschine neu. `akua open` läuft einfach weiter.

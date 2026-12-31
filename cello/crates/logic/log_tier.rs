@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): per-round fence credit (0062).
 // Modified by Ryuz Corp (Cello): ported from meln1k/cello: seal a dead lease that never opened a log (01522b3); lone-node repair backoff schedule; bucket-posture group commit: bucket session flavour, loss/witness predicates (0059).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
@@ -32,7 +33,7 @@ use crate::NodeId;
 
 pub type Offset = u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LogState {
     Open,
     Recovering,
@@ -41,11 +42,10 @@ pub enum LogState {
 
 /// Which durability proof a session's acknowledgements ride. Readers branch
 /// recovery on it: a bucket session never declares fleet-style bounded loss and
-/// never demands follower witnesses (see [`may_declare_bounded_loss`] and
-/// [`requires_fleet_witness`]). There is deliberately no `Default`: every
-/// constructor names the kind it creates, so a new session flavour cannot
-/// silently inherit the wrong recovery rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// demands no follower witness (see [`may_declare_bounded_loss`]). There is
+/// deliberately no `Default`: every constructor names the kind it creates, so
+/// a new session flavour cannot silently inherit the wrong recovery rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionKind {
     /// Fleet posture: frames stream to a follower ensemble, and a durable ack
     /// means every member holds the frame.
@@ -58,7 +58,7 @@ pub enum SessionKind {
 
 /// `log/<node>.json`. Every mutation is a conditional write; the executor
 /// must treat a lost CAS as anothers' turn, never retry blindly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LogRecord {
     pub epoch: Epoch,
     pub ensemble: BTreeSet<NodeId>,
@@ -75,6 +75,12 @@ pub struct LogRecord {
     /// heartbeat fresh is left alone; only a stale one is taken over.
     pub claimant: Option<NodeId>,
     pub claimed_ms: Option<u64>,
+    /// The last instant the node whose own log this is said that it is up,
+    /// while it boots and waits for this log. It says so whoever claims the
+    /// log: the others must not give up what is on its disk.
+    /// Sealing keeps it. If it went back to nothing, a node that asked before
+    /// and after would see no change, and take this one for dead.
+    pub owner_ms: Option<u64>,
 }
 
 /// Created before the first fleet-durable ack. The open fragment begins at
@@ -92,6 +98,7 @@ pub fn create_record(ensemble: BTreeSet<NodeId>, bucket_end: Offset) -> Option<L
         kind: SessionKind::Fleet,
         claimant: None,
         claimed_ms: None,
+        owner_ms: None,
     })
 }
 
@@ -114,6 +121,7 @@ pub fn create_bucket_record() -> LogRecord {
         kind: SessionKind::Bucket,
         claimant: None,
         claimed_ms: None,
+        owner_ms: None,
     }
 }
 
@@ -221,6 +229,7 @@ pub fn plan_reconfigure(
             kind: current.kind,
             claimant: None,
             claimed_ms: None,
+            owner_ms: None,
         },
     })
 }
@@ -245,17 +254,6 @@ pub fn recovery_claimed_by(record: &LogRecord, claimant: &str) -> bool {
     record.state == LogState::Recovering && record.claimant.as_deref() == Some(claimant)
 }
 
-/// Whether another node's claim is fresh: its last heartbeat is younger
-/// than `stale_after_ms`. A record from before claims carried a heartbeat
-/// reads as stale, so an upgrade never waits on a claim it cannot judge.
-pub fn recovery_claim_live(record: &LogRecord, now_ms: u64, stale_after_ms: u64) -> bool {
-    record.state == LogState::Recovering
-        && record.claimant.is_some()
-        && record
-            .claimed_ms
-            .is_some_and(|claimed| now_ms.saturating_sub(claimed) < stale_after_ms)
-}
-
 /// The claimant's heartbeat. `None` when the claim is no longer this
 /// node's: the recovery was taken over and this node must stop.
 pub fn refresh_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Option<LogRecord> {
@@ -268,18 +266,34 @@ pub fn refresh_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Opti
     })
 }
 
-/// Take a recovery over from a claimant whose heartbeat went stale. `None`
-/// while the claim is live or the log is not recovering.
-pub fn take_over_recovery(
-    record: &LogRecord,
-    claimant: &str,
-    now_ms: u64,
-    stale_after_ms: u64,
-) -> Option<LogRecord> {
-    if record.state != LogState::Recovering || recovery_claim_live(record, now_ms, stale_after_ms) {
-        return None;
+/// Whether the log is fenced and nobody claims it: whoever looked could not
+/// read a copy, and left it to whoever can.
+pub fn recovery_unclaimed(record: &LogRecord) -> bool {
+    record.state == LogState::Recovering && record.claimant.is_none()
+}
+
+/// Give a claim back. A claimant that finds no copy must not keep out a node
+/// that holds one.
+pub fn release_recovery(record: &LogRecord, claimant: &str) -> Option<LogRecord> {
+    recovery_claimed_by(record, claimant).then(|| LogRecord {
+        claimant: None,
+        claimed_ms: None,
+        ..record.clone()
+    })
+}
+
+/// The sign of life of the node whose own log this is.
+pub fn show_owner_up(record: &LogRecord, now_ms: u64) -> LogRecord {
+    LogRecord {
+        owner_ms: Some(now_ms),
+        ..record.clone()
     }
-    Some(LogRecord {
+}
+
+/// Take a recovery over: a free one, or from a claimant that the caller saw
+/// standing still ([`crate::log_recovery`]). `None` if there is none.
+pub fn take_over_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Option<LogRecord> {
+    (record.state == LogState::Recovering).then(|| LogRecord {
         claimant: Some(claimant.to_string()),
         claimed_ms: Some(now_ms),
         ..record.clone()
@@ -346,6 +360,7 @@ pub fn sealed_absent() -> LogRecord {
         kind: SessionKind::Fleet,
         claimant: None,
         claimed_ms: None,
+        owner_ms: None,
     }
 }
 
@@ -370,14 +385,124 @@ pub fn may_declare_bounded_loss(record: &LogRecord, may_have_fleet_acks: bool) -
     record.kind == SessionKind::Fleet && may_have_fleet_acks && !record.ensemble.is_empty()
 }
 
-/// Must a single-cell fold of this session see a complete follower tail before
-/// restoring? This is the static part of the `fold_cell` witness demand: an epoch
-/// with possible fleet acknowledgements needs a ranged tail proving a current
-/// member returned every retained sequence. A bucket session never demands one:
-/// the bundle prefix is the only witness it ever had, so the fold proceeds on
-/// bundle coverage alone.
-pub fn requires_fleet_witness(record: &LogRecord, may_have_fleet_acks: bool) -> bool {
-    record.kind == SessionKind::Fleet && may_have_fleet_acks
+/// What becomes of the row at which an upload stopped, and of all behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Halted {
+    /// A later bundle or a follower may have the row, and uploading one behind
+    /// it would cover it for good.
+    Wait,
+    /// Two sound copies of it differ. The cell closes ([`CLOSING`]).
+    Close,
+    /// Nobody has it. The loss goes on record.
+    Lost,
+}
+
+/// The two objects that close a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClosingWrite {
+    /// Where somebody who asks what is closed looks for a lock, and what goes
+    /// missing if the cell opens.
+    Entry,
+    /// Beside the epochs of the cell, with every copy. It alone closes the cell.
+    Lock,
+}
+
+/// The order in which they are written. An entry without a lock says nothing,
+/// and a lock without an entry would keep a cell closed that nobody names. So
+/// the entry comes first, and nobody ever deletes it: whoever did could meet a
+/// recovery that closes the cell once more.
+pub const CLOSING: [ClosingWrite; 2] = [ClosingWrite::Entry, ClosingWrite::Lock];
+
+/// What is left of the rows of one closed cell epoch: of each row every sound
+/// copy with other content, wherever it was found, and its checksum. A row
+/// without one turned up only damaged, which is worth as much as not at all. If
+/// it has two, nobody can tell which one was acknowledged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailRows<B>(BTreeMap<u64, Vec<(u64, B)>>);
+
+impl<B> Default for TailRows<B> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<B> TailRows<B> {
+    /// Add a copy and its checksum, `None` if it is damaged.
+    pub fn offer(&mut self, txid: u64, copy: Option<(u64, B)>) {
+        let copies = self.0.entry(txid).or_default();
+        copies.extend(copy.filter(|(new, _)| copies.iter().all(|(known, _)| known != new)));
+    }
+
+    /// Add the copies of another place.
+    pub fn absorb(&mut self, other: Self) {
+        for (txid, copies) in other.0 {
+            self.offer(txid, None);
+            for copy in copies {
+                self.offer(txid, Some(copy));
+            }
+        }
+    }
+
+    /// The first row that somebody was told about (`acked`) and that is
+    /// neither in the bucket (`covered`) nor certain here. Opening the cell
+    /// without it would lose an acknowledged write without a word. Whoever
+    /// knows `acked` needs no follower to prove how far the tail goes.
+    pub fn missing(&self, covered: u64, acked: u64) -> Option<u64> {
+        (covered.saturating_add(1)..=acked)
+            .find(|txid| self.0.get(txid).is_none_or(|copies| copies.len() != 1))
+    }
+
+    /// The highest row that is known here, damaged or not.
+    pub fn last(&self) -> Option<u64> {
+        self.0.last_key_value().map(|(txid, _)| *txid)
+    }
+
+    /// Whether another place may still have a sound copy of a row that is
+    /// damaged here.
+    pub fn damaged(&self) -> bool {
+        self.0.values().any(Vec::is_empty)
+    }
+
+    /// Whether two sound copies of this row differ.
+    pub fn disputed(&self, txid: u64) -> bool {
+        self.0.get(&txid).is_some_and(|copies| copies.len() > 1)
+    }
+
+    /// The rows to upload, above `covered` and up to `through`. They stop at
+    /// the first row that is not certain, because no row behind it can be
+    /// applied: here is its number, and everything from there on.
+    #[allow(clippy::type_complexity)]
+    pub fn uploads(mut self, covered: u64, through: u64) -> (Vec<(u64, B)>, Option<(u64, Self)>) {
+        self.0.retain(|txid, _| *txid > covered && *txid <= through);
+        let mut rows = Vec::new();
+        let mut next = covered;
+        while let Some(row) = self.0.first_entry() {
+            next += 1;
+            if *row.key() != next || row.get().len() != 1 {
+                return (rows, Some((next, self)));
+            }
+            rows.extend(row.remove().pop().map(|(_, copy)| (next, copy)));
+        }
+        (rows, None)
+    }
+
+    /// What becomes of the rows that [`Self::uploads`] left from `txid` on.
+    /// `more`: the bundles are not all read, or the followers not yet heard.
+    pub fn halted(&self, txid: u64, more: bool) -> Halted {
+        if more {
+            Halted::Wait
+        } else if self.disputed(txid) {
+            Halted::Close
+        } else {
+            Halted::Lost
+        }
+    }
+
+    /// Every copy, by row.
+    pub fn into_copies(self) -> impl Iterator<Item = (u64, B)> {
+        (self.0.into_iter())
+            .flat_map(|(txid, copies)| copies.into_iter().map(move |(_, copy)| (txid, copy)))
+    }
 }
 
 /// What the maintenance loop must do with its OWN session's record before
@@ -674,6 +799,7 @@ mod bucket_session_tests {
             kind: SessionKind::Fleet,
             claimant: None,
             claimed_ms: None,
+            owner_ms: None,
         }
     }
 
@@ -760,18 +886,15 @@ mod bucket_session_tests {
     }
 
     /// Layer-3 contract: a bucket session never declares fleet-style bounded
-    /// loss and never demands follower witnesses — even with a corrupted
-    /// ack-history marker and a non-empty ensemble. The fleet rows pin today's
-    /// behaviour unchanged, so the predicates are safe to swap in.
+    /// loss — even with a corrupted ack-history marker and a non-empty
+    /// ensemble. The fleet rows pin today's behaviour unchanged, so the
+    /// predicates are safe to swap in.
     #[test]
-    fn bucket_sessions_never_declare_loss_or_demand_witnesses() {
-        // Fleet behaviour is preserved exactly: marker + ensemble declares;
-        // marker alone demands a witness.
+    fn bucket_sessions_never_declare_loss() {
+        // Fleet behaviour is preserved exactly: marker + ensemble declares.
         let fleet_active = fleet_record(LogState::Recovering);
         assert!(may_declare_bounded_loss(&fleet_active, true));
-        assert!(requires_fleet_witness(&fleet_active, true));
         assert!(!may_declare_bounded_loss(&fleet_active, false));
-        assert!(!requires_fleet_witness(&fleet_active, false));
         let mut bare = fleet_active.clone();
         bare.ensemble.clear();
         assert!(!may_declare_bounded_loss(&bare, true));
@@ -782,16 +905,10 @@ mod bucket_session_tests {
                 !may_declare_bounded_loss(&bucket, true),
                 "a bucket session must drain bundles, never declare loss ({state:?})"
             );
-            assert!(
-                !requires_fleet_witness(&bucket, true),
-                "a bucket session folds on bundle coverage alone ({state:?})"
-            );
             assert!(!may_declare_bounded_loss(&bucket, false));
-            assert!(!requires_fleet_witness(&bucket, false));
         }
         let mut bucket_with_ensemble = bucket_record(LogState::Recovering);
         bucket_with_ensemble.ensemble.insert(NodeId::from("n9"));
         assert!(!may_declare_bounded_loss(&bucket_with_ensemble, true));
-        assert!(!requires_fleet_witness(&bucket_with_ensemble, true));
     }
 }

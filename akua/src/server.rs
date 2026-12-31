@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, env, fs, net::SocketAddr, path::Path, str::From
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{
-    EndpointId,
+    Endpoint, EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
 use tokio::{net::TcpStream, time::timeout};
@@ -58,23 +58,27 @@ pub async fn serve() -> Result<()> {
         });
     }
 
-    while let Some(incoming) = endpoint.accept().await {
-        let server = server.clone();
-        tokio::spawn(async move {
-            let Ok(connection) = incoming.await else { return };
-            let caller = connection.remote_id();
-            if caller == server.owner || server.cloud.is_member(&caller) {
-                server.handle(connection).await;
-            } else if let Err(error) = timeout(Duration::from_secs(5), server.stranger(&connection)).await.context("zu langsam").and_then(|r| r) {
-                crate::say(format_args!("abgelehnt: {caller}, {error:#}"));
-                connection.close(1u32.into(), b"unknown key");
-            }
-        });
-    }
+    server.welcome(&endpoint).await;
     Ok(())
 }
 
 impl Server {
+    async fn welcome(self: Arc<Self>, endpoint: &Endpoint) {
+        while let Some(incoming) = endpoint.accept().await {
+            let server = self.clone();
+            tokio::spawn(async move {
+                let Ok(connection) = incoming.await else { return };
+                let caller = connection.remote_id();
+                if caller == server.owner || server.cloud.is_member(&caller) {
+                    server.handle(connection).await;
+                } else if let Err(error) = timeout(Duration::from_secs(5), server.stranger(&connection)).await.context("zu langsam").and_then(|r| r) {
+                    crate::say(format_args!("abgelehnt: {caller}, {error:#}"));
+                    connection.close(1u32.into(), b"unknown key");
+                }
+            });
+        }
+    }
+
     async fn handle(self: Arc<Self>, connection: Connection) {
         let caller = connection.remote_id();
         while let Ok((send, receive)) = connection.accept_bi().await {
@@ -103,6 +107,7 @@ impl Server {
             Request::Neighbour if self.cloud.is_member(&caller) => return forward(own_address(&self.id), send, receive).await,
             Request::Tunnel if caller == self.owner => return forward(app_address().parse()?, send, receive).await,
             Request::Invite if caller == self.owner => self.cloud.invite().map(|invitation| Response::Invited { invitation }),
+            Request::Reopen { object } if caller == self.owner => self.cloud.cello.reopen(&object).await.map(|()| Response::Reopened),
             Request::Deploy { app } if caller == self.owner => {
                 let package = receive.read_to_end(MAX_BUNDLE as usize).await?;
                 self.deploy(&app, &package).await.map(|version| Response::Deployed { version })
@@ -203,4 +208,72 @@ async fn forward(target: SocketAddr, send: SendStream, receive: RecvStream) -> R
 async fn reply(send: &mut SendStream, answer: Result<Response>) -> Result<()> {
     wire::send(send, &answer.unwrap_or_else(|error| Response::Failed { reason: format!("{error:#}") })).await?;
     Ok(send.finish()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    use super::*;
+    use crate::{
+        cloud::{Place, Shared},
+        wire::ServerAddress,
+    };
+
+    /// Over a real connection, and cello is a door that writes down what it is asked. A server of this cloud has a good key as well,
+    /// but it is not the owner's.
+    #[tokio::test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "legt seine Dateien in den Ordner des Servers")]
+    async fn only_the_owner_commands() {
+        let _ = (*iroh_relay::tls::default_provider()).clone().install_default();
+        let folder = tempfile::tempdir().unwrap();
+        let cello = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // No other test of this program looks at them.
+        unsafe {
+            env::set_var("AKUA_HOME", folder.path());
+            env::set_var("AKUA_INNER", cello.local_addr().unwrap().to_string());
+            env::set_var("CELLO_OPERATOR_TOKEN", "x");
+        }
+        fs::create_dir_all(state("")).unwrap();
+        let (heard, mut asked) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cello.accept().await {
+                let mut head = vec![0; 4096];
+                let length = stream.read(&mut head).await.unwrap();
+                heard.send(String::from_utf8_lossy(&head[..length]).lines().next().unwrap_or_default().to_owned()).unwrap();
+                stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await.unwrap();
+            }
+        });
+
+        let local = || SocketAddr::from(([127, 0, 0, 1], 0));
+        let bind = async |key: &SecretKey| wire::endpoint(key.clone()).alpns(vec![ALPN.to_vec()]).clear_ip_transports().bind_addr(local()).unwrap().bind().await.unwrap();
+        let [owner, member, stranger] = std::array::from_fn(|_| SecretKey::generate());
+        let endpoint = bind(&SecretKey::generate()).await;
+        Shared { servers: [(member.public(), Place::default())].into() }.save().unwrap();
+        let cloud = Cloud::start(endpoint.clone()).unwrap();
+        let server = Arc::new(Server { id: endpoint.id(), owner: owner.public(), cloud });
+        let address = ServerAddress::new(endpoint.id(), endpoint.bound_sockets());
+        tokio::spawn(async move { server.welcome(&endpoint).await });
+
+        let reopen = || Request::Reopen { object: "Regal.laden:1/facets/2".into() };
+        let ask = async |key: &SecretKey, request: Request| {
+            let laptop = bind(key).await;
+            let connection = wire::connect(&laptop, &address).await.unwrap();
+            wire::ask(&connection, &request).await.map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        for (key, refusal) in [(&member, "Das darf dieser Schlüssel nicht"), (&stranger, "Diese Cloud kennt dich nicht")] {
+            for request in [reopen(), Request::Status, Request::Servers, Request::Tunnel, Request::Invite, Request::Deploy { app: "laden".into() }] {
+                let what = format!("{request:?}");
+                assert_eq!(ask(key, request).await, Err(refusal.into()), "{what}");
+            }
+        }
+        assert!(asked.try_recv().is_err(), "cello has heard of it");
+        assert_eq!(ask(&owner, reopen()).await, Ok(()));
+        assert_eq!(asked.recv().await.unwrap(), "POST /recovery/reopen?cell=Regal.laden%3A1%2Ffacets%2F2 HTTP/1.1");
+    }
 }

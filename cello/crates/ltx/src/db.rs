@@ -634,10 +634,13 @@ impl Db {
         ltx_file_path(&self.meta_path.to_string_lossy(), level, min_txid, max_txid)
     }
 
-    /// Reads one local LTX file through the host filesystem.
+    /// Reads one local LTX file through the host filesystem. A damaged one is
+    /// an error: every caller passes the bytes on as the proof of a write.
     pub fn read_ltx_file(&self, level: u32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
         let path = self.ltx_path(level, min_txid, max_txid);
-        Ok(self.host.read(Path::new(&path))?)
+        let bytes = self.host.read(Path::new(&path))?;
+        ltx::check_file(&bytes, min_txid, max_txid)?;
+        Ok(bytes)
     }
 
     /// The SQLite page size, in bytes. Ported from `DB.PageSize` (db.go:445).
@@ -1898,9 +1901,8 @@ impl Db {
             node_id: 0,
         };
 
-        // Stream pages directly into the reusable v0.5.2 SizedBlock encoder
-        // (no intermediate Vec<(u32, Vec<u8>)> page copies, no per-page LZ4
-        // frame allocations).
+        // Stream pages directly into the encoder (no intermediate
+        // Vec<(u32, Vec<u8>)> page copies).
         let lock = lock_pgno(self.page_size);
         let pgnos: Vec<u32> = if info.snapshotting {
             Vec::new()
@@ -1919,9 +1921,7 @@ impl Db {
         self.last_sync_timing.map_collect_us = crate::host::telemetry_us().saturating_sub(phase);
         let phase = crate::host::telemetry_us();
 
-        let compressor = crate::lz4_block::take_thread_compressor();
-        let mut encoder =
-            crate::codec::Encoder::new_block_with_compressor(Vec::with_capacity(4096), compressor);
+        let mut encoder = crate::codec::Encoder::new_legacy(Vec::with_capacity(4096));
         let mut db_page_buf = Vec::new();
         let encode_result: Result<()> = (|| {
             encoder.encode_header(header)?;
@@ -1951,9 +1951,6 @@ impl Db {
             encoder.close(0)?;
             Ok(())
         })();
-        if let Some(compressor) = encoder.take_compressor() {
-            crate::lz4_block::return_thread_compressor(compressor);
-        }
         encode_result?;
         let encoded = encoder.writer;
         self.last_sync_timing.ltx_encode_us = crate::host::telemetry_us().saturating_sub(phase);
@@ -2475,8 +2472,7 @@ impl Db {
         // abort immediately when over budget.
         let lock = lock_pgno(self.page_size);
         let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
-        let compressor = crate::lz4_block::take_thread_compressor();
-        let mut encoder = crate::codec::Encoder::new_block_with_compressor(&mut *w, compressor);
+        let mut encoder = crate::codec::Encoder::new_legacy(&mut *w);
         let mut db_page_buf = Vec::new();
         let encode_result: Result<()> = (|| {
             encoder.encode_header(header)?;
@@ -2494,9 +2490,6 @@ impl Db {
             encoder.close(rolling)?;
             Ok(())
         })();
-        if let Some(compressor) = encoder.take_compressor() {
-            crate::lz4_block::return_thread_compressor(compressor);
-        }
         encode_result?;
 
         Ok(Pos::new(pos.txid, rolling))

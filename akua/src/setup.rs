@@ -1,5 +1,5 @@
 //! `akua up`: turns a plain Linux server into a part of the cloud.
-use std::{env, fs, io::Read, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::Command, str::FromStr, time::Duration};
+use std::{env, fs, io::Read, net::SocketAddr, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::Command, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
@@ -12,6 +12,7 @@ use crate::{
     cello::Cello,
     cloud::{self, Shared},
     laptop,
+    status::{ONLY_THERE, reason},
     wire::{self, Request, Response, ServerAddress},
 };
 
@@ -48,7 +49,8 @@ pub const SETTINGS: [&str; 8] =
 /// What a newer state replaced goes after 30 days. The JavaScript of an object nobody asks for leaves the memory after 2 minutes,
 /// unless it still works on something. Cloudflare: 70 to 140 seconds, and up to 15 minutes for each piece of open work.
 /// Not CELLO_IDLE_EVICT_S: it frees a little more, but an object uploads its whole database each time it falls asleep.
-pub const RULES: [(&str, &str); 2] = [("CELLO_LTX_RETENTION_SECS", "2592000"), ("CELLO_IDLE_ISOLATE_S", "120")];
+/// After both servers were off, one that is back waits this long for a sign of life of the other, whose disk may have the last confirmed orders. Then it starts alone.
+pub const RULES: [(&str, &str); 3] = [("CELLO_LTX_RETENTION_SECS", "2592000"), ("CELLO_IDLE_ISOLATE_S", "120"), ("CELLO_LOG_WITNESS_GRACE_S", "300")];
 
 /// What the first `akua up` needs to know about the bucket.
 pub const BUCKET_HINT: &str = "AKUA_BUCKET=s3://… S3_ENDPOINT=https://… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…";
@@ -141,7 +143,8 @@ pub async fn up(args: UpArgs) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let cloud = Shared::load()?;
-    wait_until_serving().await?;
+    let token = fs::read_to_string(ENV_FILE)?;
+    wait_until_serving(&Cello::with(&key.public(), line(&token, "CELLO_OPERATOR_TOKEN").unwrap_or_default().to_owned())?, &cloud, cloud::own_address(&key.public())).await?;
     if cloud.servers.len() > 1 {
         println!("✓ Dieser Server gehört zu deiner Cloud. Sie hat jetzt {} Server.", cloud.servers.len());
         return Ok(());
@@ -163,11 +166,37 @@ async fn join(key: &SecretKey, secret: &str, inviter: &ServerAddress) -> Result<
     Ok((owner, settings))
 }
 
-async fn wait_until_serving() -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+/// A cello that says nothing for a minute does not start. One that talks may need longer: up to two minutes until a neighbour has
+/// room, and as long as it takes while only the disk of another server may have the last confirmed orders.
+async fn wait_until_serving(cello: &Cello, cloud: &Shared, address: SocketAddr) -> Result<()> {
+    const PATIENCE: Duration = Duration::from_secs(60);
+    let (mut deadline, mut told, mut told_bucket, mut asked) = (Instant::now() + PATIENCE, false, false, Instant::now());
+    let room = Instant::now() + Duration::from_secs(150);
     while !Cello::serves_at(&app_address()).await {
         ensure!(Instant::now() < deadline, "cello startet nicht. Mehr dazu: journalctl -u akua -u akua-cello");
         tokio::time::sleep(Duration::from_millis(50)).await;
+        if asked.elapsed() < Duration::from_secs(1) {
+            continue;
+        }
+        asked = Instant::now();
+        let Ok(said) = cello.recovery(address).await else { continue };
+        deadline = deadline.max(room);
+        if let Some(error) = said.bucket_error {
+            deadline = deadline.max(Instant::now() + PATIENCE);
+            if !told_bucket {
+                println!("Dieser Server startet noch nicht: Der gemeinsame Speicher nimmt nichts an. Von dort kommt: {}. Nimmt er wieder etwas an, geht es von selbst weiter.", reason(&error));
+                told_bucket = true;
+            }
+        } else if let Some(waiting) = said.waiting {
+            deadline = deadline.max(Instant::now() + PATIENCE);
+            let others = waiting.servers.iter().filter_map(|other| cloud.at(&other.addr)).collect::<Vec<_>>().join(" und ");
+            if !told && !others.is_empty() {
+                let run = waiting.servers.iter().all(|other| other.gives_up_in_ms.is_none());
+                let what = if run { format!("{others} läuft, aber dieser Server erreicht ihn nicht. Prüfe, ob UDP-Port 7443 auf beiden offen ist.") } else { format!("Ist {others} wieder an, geht es sofort weiter.") };
+                println!("Dieser Server wartet auf {others}. {ONLY_THERE} {what}");
+                told = true;
+            }
+        }
     }
     Ok(())
 }
@@ -320,6 +349,6 @@ mod tests {
     #[test]
     fn every_server_gets_the_rules_with_the_unit() {
         let unit = unit("cello", "cello", 6, "");
-        assert!(unit.contains("\nEnvironment=CELLO_LTX_RETENTION_SECS=2592000 CELLO_IDLE_ISOLATE_S=120\n"), "{unit}");
+        assert!(unit.contains("\nEnvironment=CELLO_LTX_RETENTION_SECS=2592000 CELLO_IDLE_ISOLATE_S=120 CELLO_LOG_WITNESS_GRACE_S=300\n"), "{unit}");
     }
 }

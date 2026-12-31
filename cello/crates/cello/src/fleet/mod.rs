@@ -14,6 +14,7 @@
 pub mod control_plane;
 pub mod dead_node_gc;
 pub mod peer_auth;
+pub mod peer_clocks;
 pub mod peer_failure;
 pub mod peer_probe;
 
@@ -723,7 +724,7 @@ async fn diagnose_checks(
             ))?;
             continue;
         }
-        if let Err(error) = crate::peer_probe::probe(&http, &node, &auth).await {
+        if let Err(error) = crate::peer_probe::probe(&http, &(&node).into(), &auth).await {
             failures += 1;
             out.row(&Check::fail(
                 format!("peer {peer} at {}", node.addr),

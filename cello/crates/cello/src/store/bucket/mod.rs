@@ -1692,6 +1692,30 @@ impl Bucket {
         Ok(objects)
     }
 
+    /// What lies directly under `prefix`: the prefixes one level deeper, each
+    /// ending in `/`, and the objects. The cost does not grow with what lies
+    /// below them.
+    pub async fn list_level(&self, prefix: &str) -> anyhow::Result<(Vec<String>, Vec<ObjectMeta>)> {
+        let this = self.keyed(prefix);
+        let path = Path::from(this.key(prefix.trim_end_matches('/')));
+        let listed = this
+            .store
+            .list_with_delimiter(Some(&path))
+            .await
+            .with_context(|| format!("list {}://{}/{path}", this.scheme(), this.name))?;
+        let deeper = listed
+            .common_prefixes
+            .iter()
+            .map(|path| format!("{}/", this.unkey(path.as_ref())))
+            .collect();
+        let mut objects = listed.objects;
+        for meta in &mut objects {
+            // As in [`Self::list`]: the tail of a valid key is valid.
+            meta.location = Path::parse(this.unkey(meta.location.as_ref())).unwrap();
+        }
+        Ok((deeper, objects))
+    }
+
     /// Does anything exist under the byte prefix `prefix` (see
     /// [`Self::list`])? One page at most.
     pub async fn list_any(&self, prefix: &str) -> anyhow::Result<bool> {

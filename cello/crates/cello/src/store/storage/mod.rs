@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): D1 export; D1 export hardening; D1 batch tests; D1 export sequence scoping; binding-forgery enforcement; per-connection SQLite page-cache budget (CELLO_SQLITE_CACHE_KB); 0.5.1 facet-image import repair (upstream #292); broken-SQL scopes restart the cell (upstream #291); per-statement SQL time bound (upstream #274); facet first-open lock eviction.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -197,7 +198,6 @@ struct SchemaCookie {
     data_version: u64,
     changes: u64,
     prepares: u64,
-    external_writes: u64,
 }
 
 /// DDL / schema-modifying statements prepared across cells in the process.
@@ -205,12 +205,6 @@ struct SchemaCookie {
 /// ordinary `SELECT`/`INSERT`/`UPDATE`/`DELETE` prepares on one cell never
 /// invalidate `SchemaCookie` on another cell.
 static SQL_PREPARES: AtomicU64 = AtomicU64::new(0);
-
-/// Secondary-connection mutations (legacy facet deletes through a separate
-/// `Connection::open`). When unchanged, `PRAGMA data_version` cannot have
-/// moved from external mutations and can be served from `SchemaCookie` without
-/// taking a SQLite shared pager lock (`fcntl`).
-static EXTERNAL_DB_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// The KV statements. One text per operation, shared by every call site, so
 /// the connection's statement cache holds one compiled statement for each
@@ -1367,7 +1361,11 @@ const LEGACY_IMPORT_CONTROL_TABLES: &[&str] = &[
     "_cf_ALARM",
     "_cf_METADATA",
     "_cf_FACETS",
+    FACET_IDS,
 ];
+
+/// Which facets of this object were deleted, see [`facet_name`].
+const FACET_IDS: &str = "_cf_FACET_IDS";
 
 /// The legacy-migration marker in a facet file's `user_version`: 0.5.1 never
 /// set it, so 0 means no fixed-version open has decided yet.
@@ -1670,7 +1668,7 @@ fn disable_lookaside(connection: &Connection) -> anyhow::Result<()> {
 /// content always wins over the legacy image — 0.5.1 never wrote facet
 /// files — and the decision is stamped in `user_version`, so a facet the
 /// application later wipes is never resurrected. The legacy row itself is
-/// left in place for manual recovery; deleting the facet removes it.
+/// left in place for manual recovery; a deleted facet has another path.
 ///
 /// One deliberate corner remains: an all-content deletion made on 0.6.0-0.6.2
 /// followed by this upgrade replays the 0.5.1 image once, because the wipe
@@ -1750,30 +1748,51 @@ pub(crate) fn open_embedded(
     )
 }
 
-/// Delete the legacy `_cf_FACETS` images of a facet and every facet below it,
-/// so a deleted facet cannot import its old image when it is recreated.
-pub(crate) fn delete_legacy_facet(parent: &StorageIdentity, name: &str) -> anyhow::Result<()> {
-    let mut facet_path = parent.facet_path.clone();
-    facet_path.push(name.to_string());
-    let mut root = Connection::open(&parent.root_path)?;
-    let paths = {
-        let mut statement = root.prepare("SELECT path FROM _cf_FACETS WHERE scope=?1")?;
-        let rows = statement.query_map([&parent.root_scope], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let transaction = root.transaction()?;
-    for path in paths {
-        let candidate: Vec<String> = serde_json::from_str(&path)?;
-        if candidate.starts_with(&facet_path) {
-            transaction.execute(
-                "DELETE FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, path],
+/// The name `scope`'s facet `name` goes by below this object: every path,
+/// stream, and file of the facet derives from it. A facet keeps its plain name
+/// until it is deleted. Each deletion gives the name a new id, so what is
+/// created under it afterwards is another facet with another stream: rows of
+/// the two never share a number, and neither can stand in for the other.
+pub(crate) fn facet_name(scope: &str, name: &str) -> anyhow::Result<String> {
+    with(scope, |connection| read_facet_name(connection, name))
+        .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+}
+
+fn read_facet_name(connection: &Connection, name: &str) -> anyhow::Result<String> {
+    let deleted = connection.table_exists(None, FACET_IDS)?;
+    let id = deleted.then(|| {
+        connection
+            .query_row(
+                "SELECT id FROM _cf_FACET_IDS WHERE name=?1",
+                [name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+    });
+    Ok(match id.transpose()?.flatten() {
+        Some(id) => format!("{name}\0{id}"),
+        None => name.to_string(),
+    })
+}
+
+/// Delete a facet: a write of its parent, which is durable with the parent's
+/// next answer. A crash finds either the old facet or none. Answers the name
+/// that is free now, or `None` while a transaction can still take the
+/// deletion back. The id is random because a counter would come back with it.
+pub(crate) fn delete_facet(scope: &str, name: &str) -> anyhow::Result<Option<String>> {
+    with_application_storage_write(scope, |connection| {
+        without_sql_authorizer(connection, || {
+            let old = read_facet_name(connection, name)?;
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _cf_FACET_IDS (name TEXT PRIMARY KEY, id TEXT NOT NULL)",
             )?;
-        }
-    }
-    transaction.commit()?;
-    EXTERNAL_DB_WRITES.fetch_add(1, Ordering::Release);
-    Ok(())
+            connection.execute(
+                "INSERT OR REPLACE INTO _cf_FACET_IDS VALUES(?1, hex(randomblob(16)))",
+                [name],
+            )?;
+            Ok(connection.is_autocommit().then_some(old))
+        })
+    })
 }
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
@@ -2027,16 +2046,11 @@ fn schema_cookie_and_data_version(
     changes: u64,
 ) -> (u64, u64) {
     let prepares = SQL_PREPARES.load(Ordering::Relaxed);
-    let external_writes = EXTERNAL_DB_WRITES.load(Ordering::Acquire);
     let cached = cells(|c| {
         c.schema_cookies
             .borrow()
             .get(scope)
-            .filter(|seen| {
-                seen.changes == changes
-                    && seen.prepares == prepares
-                    && seen.external_writes == external_writes
-            })
+            .filter(|seen| seen.changes == changes && seen.prepares == prepares)
             .map(|seen| (seen.cookie, seen.data_version))
     });
     if let Some(pair) = cached {
@@ -2047,7 +2061,6 @@ fn schema_cookie_and_data_version(
     // Read counters *after* the pragmas, since preparing them calls the
     // authorizer too.
     let prepares = SQL_PREPARES.load(Ordering::Relaxed);
-    let external_writes = EXTERNAL_DB_WRITES.load(Ordering::Acquire);
     cells(|c| {
         c.schema_cookies.borrow_mut().insert(
             scope.to_string(),
@@ -2056,7 +2069,6 @@ fn schema_cookie_and_data_version(
                 data_version: dv,
                 changes,
                 prepares,
-                external_writes,
             },
         )
     });
@@ -6256,7 +6268,11 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
             c.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
             let result = (|| -> anyhow::Result<()> {
                 for table in tables {
-                    if matches!(table.as_str(), "_cf_METADATA" | "_cf_WAKE" | "_cf_ALARM") {
+                    // Without its ids a deleted facet would be back.
+                    if matches!(
+                        table.as_str(),
+                        "_cf_METADATA" | "_cf_WAKE" | "_cf_ALARM" | FACET_IDS
+                    ) {
                         continue;
                     }
                     // The ltx replicator owns its control tables. Dropping

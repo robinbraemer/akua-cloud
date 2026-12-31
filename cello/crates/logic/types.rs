@@ -9,6 +9,7 @@
 //! Everything here is data. `Event` is the only way in, `Effect` the only
 //! way out, and the rest are the shapes those two carry. No decision is
 //! made in this file — that is `State` in the crate root.
+use super::lease_life::LeaseClock;
 use super::*;
 
 pub type Ms = i64;
@@ -192,6 +193,8 @@ pub struct NodeLeaseRecord {
     pub node: NodeId,
     pub addr: String,
     pub expires_ms: u64,
+    /// The same end on the holder's own monotonic clock.
+    pub clock: LeaseClock,
     pub peer_protocol: u16,
     /// Per-process generation; production stores this in
     /// `ownership_index_generation` and, as the same value, in
@@ -215,6 +218,8 @@ pub struct NodeLeaseRecord {
 pub struct CapacityPeer {
     pub node: NodeId,
     pub addr: String,
+    /// Checks the peer's answer to a signed probe.
+    pub probe_public_key: String,
     pub expires_ms: u64,
     pub peer_protocol: u16,
     pub sampled_ms: u64,
@@ -294,6 +299,23 @@ pub struct NodeLeaseSpec {
     /// still-live generation.
     pub resume_generation: Option<String>,
     pub ttl_ms: u64,
+    /// How long after this node stops serving a peer may take over at the
+    /// earliest. See [`LeaseClock::until_ms`].
+    pub gap_ms: u64,
+    /// Names this process's monotonic clock, see [`LeaseClock::id`].
+    pub clock_id: u64,
+}
+
+impl NodeLeaseSpec {
+    /// The end of a lease this node writes now, on its own clock, as its
+    /// peers may count on it. This node itself stops `gap_ms` earlier.
+    pub(crate) fn lease_clock(&self, now_mono_ms: u64) -> LeaseClock {
+        LeaseClock {
+            id: self.clock_id,
+            until_ms: (now_mono_ms.saturating_add(self.ttl_ms)).saturating_add(self.gap_ms),
+            for_ms: self.ttl_ms.saturating_add(self.gap_ms),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -789,6 +811,13 @@ pub enum Event {
     NudgeNodeLease {
         now_ms: u64,
         now_mono_ms: u64,
+    },
+    /// A peer answered a signed probe with what its monotonic clock reads.
+    PeerClockHeard {
+        node: NodeId,
+        clock: u64,
+        said_ms: u64,
+        heard_mono_ms: u64,
     },
     NodeLeaseRead {
         op: OpId,

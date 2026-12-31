@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): facet reset/abort regression (cellDST v0.7.0 #17).
@@ -134,6 +135,21 @@ impl TestNode {
             .filter_map(|line| line.split_once(MARKER).map(|(_, born)| born.trim()))
             .map(str::to_string)
             .collect()
+    }
+}
+
+impl TestNode {
+    /// The answer, and nothing else counts as one.
+    fn get(&self, path: &str) -> String {
+        let (status, body) = request(self, path, Duration::from_secs(30));
+        assert_eq!(status, 200, "{path} answered {status}: {body}");
+        body
+    }
+
+    /// The process dies without a word and starts again on the same files.
+    fn killed(self, project: &Path) -> Self {
+        drop(self);
+        Self::boot(project)
     }
 }
 
@@ -354,6 +370,59 @@ fn a_parent_reset_and_abort_stop_its_facets() {
         Reset::FromAStaleReaction,
     );
     // `ctx.abort()` terminates the event that stops the parent, and the
-    // facets go the same way.
-    assert_stop_stops_the_facet(&node, "/abort", (500, "stopped"), Reset::InTheEvent);
+    // facets go the same way, also one that was deleted and created again.
+    for _ in 0..2 {
+        assert_stop_stops_the_facet(&node, "/abort", (500, "stopped"), Reset::InTheEvent);
+        node.get("/delete");
+    }
+}
+
+/// `ctx.facets.delete()` that answered holds, and what the application writes
+/// under the same name afterwards is all there, whenever the process dies:
+/// nothing of the old facet comes back, and nothing of the new one is missing.
+///
+/// Before, both had the same stream and numbered their writes from 1. What was
+/// saved of the old one stood in for the new one, and a facet that nobody
+/// created again came back.
+#[test]
+fn a_deleted_facet_stays_deleted_and_a_new_one_is_new() {
+    let dir = fixture_tempdir("cello-facet-delete-");
+    let project = dir.path().join("app");
+    copy_dir(&fixture_dir(), &project);
+    let mut node = TestNode::boot(&project);
+    let append = |node: &TestNode, values: &[&str]| {
+        for value in values {
+            node.get(&format!("/append?a={value}"));
+            node.get(&format!("/append-below?a={value}"));
+        }
+    };
+
+    // Dead right after the answer, and nobody creates it again before.
+    append(&node, &["a", "b", "c", "d", "e"]);
+    node.get("/delete");
+    node = node.killed(&project);
+    assert_eq!(node.get("/entries"), "/");
+
+    // Created again, in another event and in the same one.
+    append(&node, &["f", "g", "h", "i", "j"]);
+    assert_eq!(node.get("/entries"), "f,g,h,i,j/f,g,h,i,j");
+    node.get("/delete");
+    append(&node, &["k", "l"]);
+    node = node.killed(&project);
+    assert_eq!(node.get("/entries"), "k,l/k,l");
+    assert_eq!(node.get("/replace?a=m"), "m");
+    node = node.killed(&project);
+    assert_eq!(node.get("/entries"), "m/");
+
+    // Taken back together with the transaction it was in.
+    node.get("/delete-undone");
+    assert_eq!(node.get("/entries"), "m/");
+    node = node.killed(&project);
+    assert_eq!(node.get("/entries"), "m/");
+
+    // The object forgets everything else, and not that the facet is gone.
+    node.get("/delete-and-forget-all");
+    assert_eq!(node.get("/entries"), "/");
+    node = node.killed(&project);
+    assert_eq!(node.get("/entries"), "/");
 }

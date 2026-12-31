@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Fleet initialization and resumable wake-index migration during startup.
@@ -5,6 +6,14 @@ use crate::bucket::Bucket;
 use anyhow::{ensure, Context as _};
 
 const KEY: &str = "wake/format.json";
+
+/// The one number that stops a binary: a node checks it before it touches
+/// anything else, and so does every deployment. Format 3 gives a facet a new
+/// stream whenever it is created again and puts a checksum on the directory of
+/// a bundle. A format-2 binary would open the old stream and lose what the new
+/// one confirmed. Nothing raises the number of a bucket that has one, so an
+/// older binary never finds it changed under its feet.
+const FORMAT: u8 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,8 +26,10 @@ struct FormatRecord {
 fn decode(bytes: &[u8]) -> anyhow::Result<FormatRecord> {
     let record: FormatRecord = serde_json::from_slice(bytes)?;
     ensure!(
-        record.format == 2,
-        "unsupported wake format; this binary requires format 2"
+        record.format == FORMAT,
+        "the data in this bucket has format {}, this cello reads only format {FORMAT}: start the \
+         cello version that wrote it, or use an empty bucket",
+        record.format
     );
     Ok(record)
 }
@@ -94,7 +105,7 @@ async fn initialize(bucket: &Bucket) -> anyhow::Result<()> {
                 .put_cas(
                     KEY,
                     serde_json::to_vec(&FormatRecord {
-                        format: 2,
+                        format: FORMAT,
                         migrating: true,
                     })?,
                     None,
@@ -147,7 +158,7 @@ async fn initialize(bucket: &Bucket) -> anyhow::Result<()> {
         .put_cas(
             KEY,
             serde_json::to_vec(&FormatRecord {
-                format: 2,
+                format: FORMAT,
                 migrating: false,
             })?,
             Some(&token),
@@ -191,4 +202,52 @@ async fn ensure_legacy_layout(bucket: &Bucket) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(dir: &tempfile::TempDir) -> Bucket {
+        crate::dev::open_local_bucket(&dir.path().join("objects.sqlite3")).expect("dev bucket")
+    }
+
+    /// A running format-2 node wrote its marker before it served, so the bucket
+    /// under it never becomes format 3: whoever finds a marker leaves it alone.
+    #[test]
+    fn a_bucket_of_another_format_is_refused_and_stays_as_it_is() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            for format in [2, 4] {
+                for migrating in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let bucket = local(&dir);
+                    let marker = serde_json::to_vec(&FormatRecord { format, migrating }).unwrap();
+                    bucket.put(KEY, marker.clone()).await.unwrap();
+                    let refused = ensure_ready(&bucket).await.unwrap_err().to_string();
+                    assert!(
+                        refused.contains(&format!("has format {format}")),
+                        "{refused}"
+                    );
+                    let keys: Vec<_> = (bucket.list("").await.unwrap().into_iter())
+                        .map(|meta| meta.location.to_string())
+                        .collect();
+                    assert_eq!(keys, [KEY]);
+                    assert_eq!(bucket.get(KEY).await.unwrap().unwrap().0, marker);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_empty_bucket_gets_the_format_of_this_binary() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = local(&dir);
+            for _ in 0..2 {
+                ensure_ready(&bucket).await.unwrap();
+                let (marker, _) = bucket.get(KEY).await.unwrap().unwrap();
+                assert_eq!(marker, serde_json::json!({ "format": 3 }).to_string());
+            }
+        });
+    }
 }

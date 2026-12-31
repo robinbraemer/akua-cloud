@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use lease_life::{LeaseLife, LeaseRead};
+
 /// A runtime start's liveness bound: CPU-bound compile/start work must not be
 /// cut at the short store-operation deadline, but a stuck non-JS start (for
 /// example a container engine attach) still has to release its waiters.
@@ -31,7 +33,9 @@ pub mod handoff;
 pub mod http;
 pub mod isolate;
 pub mod kv;
+pub mod lease_life;
 pub mod log_evict;
+pub mod log_recovery;
 pub mod log_tier;
 mod output_gate;
 pub mod peer;
@@ -792,7 +796,20 @@ struct ShedCut {
     unweighed: usize,
 }
 
+/// How many times each code probe was taken (`probe.rs`). Printed as nothing:
+/// a probe decides nothing, so two states that differ only here are the same
+/// state to a model that walks every order of events.
+#[derive(Clone)]
+struct ProbeCounts([u64; Probe::COUNT]);
+
+impl std::fmt::Debug for ProbeCounts {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 /// All authoritative coordination state for the first vertical slice.
+#[derive(Clone, Debug)]
 pub struct State {
     node: NodeId,
     config: Config,
@@ -914,6 +931,8 @@ pub struct State {
     /// Keeping that cache here makes expiry and invalidation deterministic,
     /// rather than an invisible executor optimization.
     node_lease_cache: BTreeMap<NodeId, CachedNodeLease>,
+    /// What this node knows about how long its peers' leases still run.
+    lease_lives: lease_life::LeaseLives,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
     /// Runtime starts/publishes retired by a fence before they finished. The
@@ -951,6 +970,11 @@ pub struct State {
     /// a handler that was not handed a timestamp can still arm a deadline
     /// relative to the event being processed.
     now_mono_ms: u64,
+    /// The wall-clock reading [`on_event_at`] was given with the event being
+    /// processed. Unlike `now_ms` it follows a clock that steps back, so one
+    /// wrong reading cannot end authority for good. `None` until a shell
+    /// reads its clocks for every event.
+    wall_ms: Option<u64>,
     /// How far down the current sample asked the node to shed.
     ///
     /// The walk down runs at eviction speed rather than sample speed: each
@@ -1002,8 +1026,7 @@ pub struct State {
     memory_headroom: bool,
     /// Which resource is holding the latch, for the effect the shell logs.
     shed_reason: Option<&'static str>,
-    /// How many times each code probe was taken (`probe.rs`).
-    probes: [u64; Probe::COUNT],
+    probes: ProbeCounts,
 }
 
 impl State {
@@ -1058,6 +1081,7 @@ impl State {
             capacity_samples: BTreeMap::new(),
             capacity_rejections: BTreeMap::new(),
             node_lease_cache: BTreeMap::new(),
+            lease_lives: lease_life::LeaseLives::default(),
             retired_runtime_ops: BTreeMap::new(),
             timed_out_runtime_starts: BTreeSet::new(),
             cell_ops: BTreeMap::new(),
@@ -1066,24 +1090,25 @@ impl State {
             nudge_pending: false,
             now_ms: 0,
             now_mono_ms: 0,
+            wall_ms: None,
             shed_floor: 0,
             shed_cut: None,
             latches: pressure::Latches::default(),
             shedding: false,
             memory_headroom: false,
             shed_reason: None,
-            probes: [0; Probe::COUNT],
+            probes: ProbeCounts([0; Probe::COUNT]),
         }
     }
 
     /// How many times each code probe was taken, in `Probe::ALL` order.
     pub fn probes(&self) -> impl Iterator<Item = (Probe, u64)> + '_ {
-        (Probe::ALL.iter().copied()).zip(self.probes.iter().copied())
+        (Probe::ALL.iter().copied()).zip(self.probes.0.iter().copied())
     }
 
     /// Count a probed branch. Decides nothing.
     fn probe(&mut self, probe: Probe) {
-        let count = &mut self.probes[probe as usize];
+        let count = &mut self.probes.0[probe as usize];
         *count = count.saturating_add(1);
     }
 
@@ -1103,13 +1128,17 @@ impl State {
     /// process, never the safety mechanism. A suspended VM's timer fires
     /// late, but a request evaluated after resume still refuses. The `<` /
     /// `>=` polarity matches the fence timer at `handle_timer`, so the
-    /// predicate and the timer cannot disagree.
+    /// predicate and the timer cannot disagree. Like the timer it also asks the
+    /// wall clock, because a suspended VM's monotonic clock can stand still.
     pub fn node_authoritative(&self) -> bool {
         if !self.config.require_node_lease {
             return !self.fenced;
         }
         let fresh = |held: &HeldNodeLease| {
             self.now_mono_ms.saturating_sub(held.last_ok_mono_ms) < held.spec.ttl_ms
+                && self
+                    .wall_ms
+                    .is_none_or(|now_ms| now_ms < held.record.expires_ms)
         };
         match &self.node_authority {
             NodeAuthority::Held(held) => fresh(held),
@@ -2658,6 +2687,7 @@ impl State {
             node: self.node.clone(),
             addr: spec.addr.clone(),
             expires_ms: now_ms.saturating_add(spec.ttl_ms),
+            clock: spec.lease_clock(self.now_mono_ms),
             peer_protocol: spec.peer_protocol,
             generation: spec.generation.clone(),
             // A fresh session has not opened a log; the predecessor's
@@ -2962,7 +2992,13 @@ impl State {
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
                 };
-                prior.last_ok_mono_ms = delta_anchor.min(observed_anchor);
+                // The record names the same instant on this very clock.
+                let named_anchor = if record.clock.id == prior.spec.clock_id {
+                    record.clock.until_ms.saturating_sub(record.clock.for_ms)
+                } else {
+                    observed_anchor
+                };
+                prior.last_ok_mono_ms = delta_anchor.min(observed_anchor).min(named_anchor);
                 prior.record = record;
                 // An adoption happens only after an ambiguous attempt, its
                 // readback, a cadence wait, a rejection, and a second
@@ -3449,6 +3485,7 @@ impl State {
                     node: self.node.clone(),
                     addr: spec.addr.clone(),
                     expires_ms: now_ms.saturating_add(spec.ttl_ms),
+                    clock: spec.lease_clock(now_mono_ms),
                     peer_protocol: spec.peer_protocol,
                     generation: spec.generation.clone(),
                     // The write discipline the fold's safety rests on
@@ -4737,11 +4774,14 @@ impl State {
                     .filter(|lease| lease.deadline.live(self.now_ms, self.now_mono_ms))
                     .cloned();
                 if let Some(lease) = cached {
+                    let life = LeaseLife::Running {
+                        until_mono_ms: lease.deadline.expires_mono_ms,
+                    };
                     self.apply_node_lease_result(
                         &id,
                         &mut cell,
                         record,
-                        now_ms,
+                        life,
                         Ok(Some(lease)),
                         effects,
                     );
@@ -4815,18 +4855,37 @@ impl State {
         let record = record.clone();
         let issued_ms = *issued_ms;
         let issued_mono_ms = *issued_mono_ms;
+        let read = LeaseRead {
+            asked_ms: issued_ms,
+            asked_mono_ms: issued_mono_ms,
+            answered_mono_ms: self.now_mono_ms,
+        };
+        let ttl_ms = match &self.node_authority {
+            NodeAuthority::Held(held) => held.spec.ttl_ms,
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.spec.ttl_ms
+            }
+            // Without authority no takeover can follow from the answer.
+            _ => u64::MAX,
+        };
+        let mut life = LeaseLife::Over;
         let result = result.map(|lease| {
-            lease.map(|record| CachedNodeLease {
-                deadline: RemoteLeaseDeadline::observed(
+            lease.map(|record| {
+                life = self.lease_lives.judge(&record, read, ttl_ms);
+                let mut deadline = RemoteLeaseDeadline::observed(
                     record.expires_ms,
                     issued_mono_ms,
                     now_ms.max(self.now_ms),
-                ),
-                record,
+                );
+                if let LeaseLife::Running { until_mono_ms } = life {
+                    deadline.expires_mono_ms = deadline.expires_mono_ms.min(until_mono_ms);
+                }
+                CachedNodeLease { deadline, record }
             })
         });
         if let Ok(Some(lease)) = &result {
             if record.node.as_deref() == Some(lease.record.node.as_str())
+                && matches!(life, LeaseLife::Running { .. })
                 && lease.deadline.live(self.now_ms, self.now_mono_ms)
                 && !lease.record.addr.is_empty()
             {
@@ -4834,7 +4893,7 @@ impl State {
                     .insert(lease.record.node.clone(), lease.clone());
             }
         }
-        self.apply_node_lease_result(&id, &mut cell, record, issued_ms, result, effects);
+        self.apply_node_lease_result(&id, &mut cell, record, life, result, effects);
         self.cells.insert(id, cell);
     }
 
@@ -4984,13 +5043,14 @@ impl State {
         id: &str,
         cell: &mut Cell,
         record: OwnerRecord,
-        issued_ms: u64,
+        life: LeaseLife,
         result: Result<Option<CachedNodeLease>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
+        let running = matches!(life, LeaseLife::Running { .. });
         match result {
             Ok(Some(CachedNodeLease { record: lease, .. }))
-                if lease.expires_ms > issued_ms
+                if running
                     && !lease.addr.is_empty()
                     && record.node.as_deref() == Some(lease.node.as_str())
                     && lease.peer_protocol != self.config.peer_protocol =>
@@ -5001,7 +5061,7 @@ impl State {
             Ok(Some(CachedNodeLease {
                 record: lease,
                 deadline,
-            })) if lease.expires_ms > issued_ms
+            })) if running
                 && !lease.addr.is_empty()
                 && record.node.as_deref() == Some(lease.node.as_str())
                 && lease.peer_protocol == self.config.peer_protocol =>
@@ -5035,6 +5095,15 @@ impl State {
             Ok(lease) => {
                 if self.refuse_new_ownership_during_drain(id, cell, record.node.as_deref(), effects)
                 {
+                    return;
+                }
+                // Not before the owner has provably stopped, and whatever its
+                // log says: a sealed log takes its writes away, and it still
+                // answers reads.
+                if let LeaseLife::Running { until_mono_ms }
+                | LeaseLife::Unproven { until_mono_ms } = life
+                {
+                    self.resolve_owner_again(id, cell, until_mono_ms, effects);
                     return;
                 }
                 // The takeover interlock, decided HERE on the lease the
@@ -5094,6 +5163,32 @@ impl State {
                 self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
+    }
+
+    /// Give the activation permit back and resolve the owner again at `due`.
+    fn resolve_owner_again(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        at_mono_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::WaitingOwnerLogRecovery { generation },
+        );
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::OwnerLogRecoveryRetry {
+                cell: id.to_string(),
+                generation,
+            },
+            at_mono_ms,
+        });
     }
 
     /// The interlock's completion: recovery sealed (or proved absent)
@@ -5157,25 +5252,10 @@ impl State {
                     set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                     self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
                 } else {
-                    let generation = self.next_timer_generation;
-                    self.next_timer_generation = self
-                        .next_timer_generation
-                        .checked_add(1)
-                        .expect("timer generation exhausted");
-                    set_phase(
-                        &mut self.occupied,
-                        &mut cell,
-                        Phase::WaitingOwnerLogRecovery { generation },
-                    );
-                    effects.push(Effect::ScheduleTimer {
-                        timer: Timer::OwnerLogRecoveryRetry {
-                            cell: id.clone(),
-                            generation,
-                        },
-                        at_mono_ms: self
-                            .now_mono_ms
-                            .saturating_add(self.config.owner_log_recovery_backoff_ms),
-                    });
+                    let due = self
+                        .now_mono_ms
+                        .saturating_add(self.config.owner_log_recovery_backoff_ms);
+                    self.resolve_owner_again(&id, &mut cell, due, effects);
                 }
             }
         }
@@ -7912,6 +7992,19 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
     }
 }
 
+/// Apply `event` at the instant the shell acts on it.
+///
+/// An answer says when it was given, not when it is acted on. A process that
+/// stood still in between can hold a proof that is true and out of date: its
+/// lease ran out and another node owns the cell. So the shell reads both clocks
+/// for every event it applies, and no event has to carry the time to be judged
+/// by it.
+pub fn on_event_at(state: &mut State, now_ms: u64, now_mono_ms: u64, event: Event) -> Vec<Effect> {
+    state.wall_ms = Some(now_ms);
+    state.now_mono_ms = state.now_mono_ms.max(now_mono_ms);
+    on_event(state, event)
+}
+
 pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
     let mut effects = Vec::new();
     if let Some(now_mono_ms) = event_mono_ms(&event) {
@@ -8061,6 +8154,14 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerRead { op, now_ms, result } => {
             state.owner_read(op, now_ms, result, &mut effects)
         }
+        Event::PeerClockHeard {
+            node,
+            clock,
+            said_ms,
+            heard_mono_ms,
+        } => state
+            .lease_lives
+            .heard(&node, clock, said_ms, heard_mono_ms),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
         }
@@ -8145,6 +8246,7 @@ fn same_node_lease(left: &NodeLeaseRecord, right: &NodeLeaseRecord) -> bool {
     left.node == right.node
         && left.addr == right.addr
         && left.expires_ms == right.expires_ms
+        && left.clock == right.clock
         && left.peer_protocol == right.peer_protocol
         && left.generation == right.generation
         // The folded log state distinguishes "our record, untouched" from

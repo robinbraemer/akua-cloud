@@ -85,9 +85,14 @@ pub fn new_bucket(name: &str) -> String {
     format!("s3://cloud/{name}-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs())
 }
 
-/// First the network, so that nothing can say goodbye. Then everything dies, then the power is off.
-pub fn pull_the_plug(machine: &str) {
+/// First the network, so that nothing can say goodbye. Then everything dies.
+pub fn cut_off(machine: &str) {
     on(machine, "ip link set eth0 down; systemctl kill -s KILL akua-cello akua").unwrap();
+}
+
+/// Cut off, then the power is off.
+pub fn pull_the_plug(machine: &str) {
+    cut_off(machine);
     assert!(Command::new("orb").args(["stop", machine]).status().unwrap().success());
 }
 

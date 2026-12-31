@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): deterministic virtual-clock stream conformance.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -47,7 +48,7 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .build()
         .expect("paused test runtime");
     cello::runtime::init_v8();
-    cello::asyncrt::set_host_handle(runtime.handle().clone());
+    cello::asyncrt::set_virtual_host_handle(runtime.handle().clone());
     runtime
 });
 

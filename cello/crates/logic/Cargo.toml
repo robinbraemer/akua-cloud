@@ -6,7 +6,10 @@ rust-version = "1.94.1"
 license = "Apache-2.0"
 
 # Pure decision core: no async, I/O, clocks, randomness, locks, or dependencies.
+# Only its tests roll dice.
 [lib]
 path = "lib.rs"
-test = false
 
+# Not from the workspace: the models build this crate from a copy of its folder.
+[dev-dependencies]
+proptest = "1"

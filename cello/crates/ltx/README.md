@@ -55,10 +55,10 @@ Cello and Litestream v0.5.16 can read the new block files and the older frame
 files. Litestream v0.5.11 can read only the older frame files. This is a reader
 compatibility boundary because LTX keeps file version 3 for both layouts.
 
-The ordinary cello L0 writer still emits the older frame representation. The
-v0.5.2 encoder and compactor emit exact block files. Cello contains a
-node-wide scheduler that publishes additive L1 files, and the scheduler is on
-by default. Every takeover target must have the dual decoder before the first
-L1 publication, so a mixed fleet must set `CELLO_LTX_COMPACTION=0` until all
-nodes can read block files. The same reader-first requirement applies to a
-later L0 writer switch.
+Cello writes the older frame files everywhere: the L0 writer, snapshots, and
+the compactor. A frame ends each page with a checksum. A large database is read
+page by page, and such a reader never sees the checksum over the file. With a
+block file it would serve a damaged page as if it were right. Objects written
+as blocks by earlier versions stay readable, and a compaction rewrites them as
+frames. `tests/paged_random_bytes.rs` checks this on what cello writes.
+`encode_file_v0_5_2` still emits exact block files.

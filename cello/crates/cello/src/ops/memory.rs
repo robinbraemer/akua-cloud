@@ -7,9 +7,9 @@
 //! Process RSS and cgroup memory answer different questions. RSS describes the
 //! process, while `memory.current` is the complete charge that the kernel
 //! constrains. `memory.stat` identifies inactive file pages that the kernel can
-//! reclaim, so the ordinary pressure measurement does not treat that cache as
-//! a cell working set. [`sample`] obtains the measurements in one sampling
-//! turn and keeps their relationship intact.
+//! reclaim, so no pressure measurement treats that cache as a working set.
+//! [`sample`] obtains the measurements in one sampling turn and keeps their
+//! relationship intact.
 
 /// A memory sample from one sampling turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,13 +239,21 @@ fn memory_stat_value(stat: &str, key: &str) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn cgroup_memory_from_stat(current_bytes: u64, stat: &str, inactive_key: &str) -> CgroupMemory {
-    let inactive_file_bytes = memory_stat_value(stat, inactive_key)
-        .or_else(|| {
-            (inactive_key == "total_inactive_file")
-                .then(|| memory_stat_value(stat, "inactive_file"))
-                .flatten()
-        })
-        .unwrap_or_default();
+    // cgroup v1 counts a whole subtree under names of their own.
+    let whole = inactive_key.strip_suffix("inactive_file").unwrap_or("");
+    let value = |name: &str| {
+        memory_stat_value(stat, &format!("{whole}{name}"))
+            .or_else(|| memory_stat_value(stat, name))
+            .unwrap_or_default()
+    };
+    // A page that is not on the disk yet cannot be dropped: with many of them
+    // the kernel killed a process that needed memory at once. The names of v2,
+    // and those of v1.
+    let unwritten: u64 = ["file_dirty", "file_writeback", "dirty", "writeback"]
+        .map(value)
+        .iter()
+        .sum();
+    let inactive_file_bytes = value("inactive_file").saturating_sub(unwritten);
     CgroupMemory {
         current_bytes,
         // The files are separate kernel snapshots. If the inactive charge
@@ -786,6 +794,22 @@ mod scope_tests {
             "an unknown scope must fail, not silently measure the container"
         );
         restore();
+    }
+
+    #[test]
+    fn only_what_the_kernel_can_drop_leaves_the_working_set() {
+        let v2 = "inactive_file 100\nfile_dirty 30\nfile_writeback 10\n";
+        let v1 = "inactive_file 1\ndirty 1\nwriteback 1\n\
+                  total_inactive_file 100\ntotal_dirty 30\ntotal_writeback 10\n";
+        let busy = "inactive_file 100\nfile_dirty 300\n";
+        for (stat, key, expected) in [
+            (v2, "inactive_file", 940),
+            (v1, "total_inactive_file", 940),
+            (busy, "inactive_file", 1_000),
+        ] {
+            let memory = super::cgroup_memory_from_stat(1_000, stat, key);
+            assert_eq!(memory.working_set_bytes, expected, "{stat}");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Which superseded LTX epoch prefixes an owner may delete.
@@ -88,6 +89,31 @@ pub fn plan(
         record: recorded != Some(base),
         delete,
     })
+}
+
+/// The mark of a stream that its object deletes in `epoch`: every row so far is
+/// settled, and no later one. The deletion itself can still get lost, with a
+/// loss on record or because the owner of the object said so. The object then
+/// falls back to the state before and opens the stream under its old name
+/// again, always in a higher epoch: only a claim makes it read the bucket, and
+/// a claim counts the epoch up. What it writes there has to count.
+pub fn mark_of_deletion(epoch: Epoch) -> Epoch {
+    epoch.saturating_add(1)
+}
+
+/// Beside the epochs `e<epoch>/` of a stream: what closes it, see
+/// [`crate::log_tier::CLOSING`]. The epoch follows.
+pub const CLOSED: &str = "closed-e";
+
+/// What that is called as soon as its owner opened the stream again.
+pub const GIVEN_UP: &str = "given-up-e";
+
+/// The epoch in which something below `ltx/` of a stream was written. A deletion
+/// that takes one of these names for something without an epoch also takes the
+/// only copies that the next owner kept.
+pub fn written_in(below: &str) -> Option<Epoch> {
+    let name = below.split(['/', '.']).next()?;
+    (["e", CLOSED, GIVEN_UP].iter()).find_map(|kind| name.strip_prefix(kind)?.parse().ok())
 }
 
 /// Is a node-log row for `epoch` covered by a stream's retired mark? The mark

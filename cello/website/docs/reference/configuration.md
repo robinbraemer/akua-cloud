@@ -111,7 +111,8 @@ Telemetry variables (`CELLO_OTEL*`, `OTEL_*`) live on the [telemetry](../guides/
 | `CELLO_LTX_PAGED_MIN_MB` | `256` | The chain size, in MiB, from which a restore pages. `0` pages every chain. |
 | `CELLO_LTX_HYDRATE_MBPS` | `16` | The background fill rate of a paged cell, in MiB per second. `0` keeps the cell sparse. |
 | `CELLO_LTX_DURABILITY_TIMEOUT_SECS` | `10` | The budget for one durability proof, and for the final snapshot of a handoff. A queued write waits at most six budgets. |
-| `CELLO_TTL_MS` | `10000` | Node lease lifetime in milliseconds; the lease renews at one third of it. |
+| `CELLO_TTL_MS` | `5000` | Node lease lifetime in milliseconds; the lease renews at one third of it. |
+| `CELLO_LOG_WITNESS_GRACE_S` | `20` | How long recovery asks a silent follower before it gives up what only that disk may hold. Never below 3 lease TTLs. Time in which the bucket takes no writes does not count, and after such a time the follower gets the whole grace again. |
 | `CELLO_RECOVERY_RETRY_MS` | `1000` | Dead-owner recovery retry backoff in milliseconds. |
 | `CELLO_RECOVERY_RETRIES` | `240` | Recovery retries before a request fails. |
 | `CELLO_SHUTDOWN_TOTAL_MS` | `40000` | The complete stop bound. The drain-token wait is 3/4 of it and the handoff no-progress interval is 5/8. |

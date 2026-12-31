@@ -542,6 +542,9 @@ dependencies = [
 [[package]]
 name = "cello-logic"
 version = "0.8.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "cello-ltx"
@@ -556,6 +559,7 @@ dependencies = [
  "lz4_flex",
  "object_store",
  "percent-encoding",
+ "proptest",
  "reqwest",
  "rusqlite",
  "tempfile",

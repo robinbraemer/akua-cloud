@@ -56,11 +56,12 @@ struct ProductionDomain {
     next_core_request: AtomicU64,
     next_async_op: AtomicU64,
     process_tag: u64,
+    mono_clock_id: u64,
 }
 
 impl ProductionDomain {
-    fn new(handle: tokio::runtime::Handle) -> Self {
-        let owner = Arc::new(ProductionDomainOwner::new(handle));
+    fn new(owner: ProductionDomainOwner) -> Self {
+        let owner = Arc::new(owner);
         let token = DomainToken::new(&owner);
         let services = Arc::new(HostServices::production());
         services.bind_domain(token.clone());
@@ -71,6 +72,7 @@ impl ProductionDomain {
             next_core_request: AtomicU64::new(1),
             next_async_op: AtomicU64::new(1),
             process_tag: u64::from(std::process::id()),
+            mono_clock_id: rand::Rng::next_u64(&mut crate::OsRng).max(1),
         }
     }
 }
@@ -87,6 +89,45 @@ fn current_domain() -> &'static ProductionDomain {
 struct ProductionDomainOwner {
     handle: tokio::runtime::Handle,
     started_at: tokio::time::Instant,
+    /// The start on the clock no time daemon bends, see [`unbent_clock`].
+    /// `None` where tests move Tokio's clock, and where there is no such clock.
+    unbent_start: Option<Duration>,
+}
+
+/// Leases compare how much time passed on two machines, so both must count the
+/// same seconds. A daemon that corrects a wrong wall clock may do it by making
+/// `CLOCK_MONOTONIC` run up to a twelfth slower or faster (chrony, the default
+/// on Ubuntu since 25.10). `CLOCK_MONOTONIC_RAW` follows the hardware alone.
+///
+/// Neither counts the time a machine slept, and a lease runs out meanwhile.
+/// `CLOCK_BOOTTIME` is `CLOCK_MONOTONIC` plus that time, so the difference is
+/// added. What no clock of a guest counts is a pause its hypervisor hides.
+#[cfg(target_os = "linux")]
+fn unbent_clock() -> Option<Duration> {
+    fn read(clock: libc::clockid_t) -> Option<Duration> {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid timespec that the call only writes to.
+        let read = unsafe { libc::clock_gettime(clock, &mut now) };
+        (read == 0).then(|| Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
+    }
+    // A thread that loses its core between the two readings would count that
+    // time as sleep, so take them again until they are close together.
+    let asleep = loop {
+        let before = read(libc::CLOCK_MONOTONIC)?;
+        let boot = read(libc::CLOCK_BOOTTIME)?;
+        if read(libc::CLOCK_MONOTONIC)?.saturating_sub(before) < Duration::from_millis(1) {
+            break boot.saturating_sub(before);
+        }
+    };
+    Some(read(libc::CLOCK_MONOTONIC_RAW)? + asleep)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unbent_clock() -> Option<Duration> {
+    None
 }
 
 impl ProductionDomainOwner {
@@ -100,7 +141,18 @@ impl ProductionDomainOwner {
             let _entered = handle.enter();
             mono_now()
         };
-        Self { handle, started_at }
+        Self {
+            handle,
+            started_at,
+            unbent_start: unbent_clock(),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        match self.unbent_start.zip(unbent_clock()) {
+            Some((start, now)) => now.saturating_sub(start),
+            None => self.started_at.elapsed(),
+        }
     }
 }
 
@@ -138,12 +190,12 @@ impl DomainToken {
     }
 
     pub(crate) fn mono_ms(&self) -> Result<u64, DomainClosed> {
-        Ok(self.owner()?.started_at.elapsed().as_millis() as u64)
+        Ok(self.owner()?.elapsed().as_millis() as u64)
     }
 
     pub(crate) fn sleep_until(&self, deadline_ms: u64) -> Result<Sleep, DomainClosed> {
         let owner = self.owner()?;
-        let now_ms = owner.started_at.elapsed().as_millis() as u64;
+        let now_ms = owner.elapsed().as_millis() as u64;
         let wait = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
         // Tokio binds a sleep to the current timer driver when it constructs
         // the future. Enter this token's runtime so an ambient runtime cannot
@@ -217,8 +269,21 @@ impl<T> Future for TaskHandle<T> {
 /// Install the process runtime handle, exactly once. A second call would
 /// otherwise be ignored and leave the first runtime in place.
 pub fn set_host_handle(handle: tokio::runtime::Handle) {
+    install_domain(ProductionDomainOwner::new(handle));
+}
+
+/// [`set_host_handle`] for a test that moves Tokio's clock: every deadline
+/// follows that clock and no other.
+pub fn set_virtual_host_handle(handle: tokio::runtime::Handle) {
+    install_domain(ProductionDomainOwner {
+        unbent_start: None,
+        ..ProductionDomainOwner::new(handle)
+    });
+}
+
+fn install_domain(owner: ProductionDomainOwner) {
     assert!(
-        PROCESS_DOMAIN.set(ProductionDomain::new(handle)).is_ok(),
+        PROCESS_DOMAIN.set(ProductionDomain::new(owner)).is_ok(),
         "asyncrt::set_host_handle must run exactly once"
     );
 }
@@ -294,12 +359,18 @@ pub fn wall_ms() -> i64 {
 }
 
 pub fn mono_ms() -> u64 {
-    current_domain().owner.started_at.elapsed().as_millis() as u64
+    current_domain().owner.elapsed().as_millis() as u64
+}
+
+/// Names the clock [`mono_ms`] reads. It counts from the start of this
+/// process, so a reading means nothing without this random name.
+pub fn mono_clock_id() -> u64 {
+    current_domain().mono_clock_id
 }
 
 /// Return monotonic process time in microseconds for timing instrumentation.
 pub fn mono_us() -> u64 {
-    current_domain().owner.started_at.elapsed().as_micros() as u64
+    current_domain().owner.elapsed().as_micros() as u64
 }
 
 pub fn rng(consumer: &'static str) -> rng::Stream {

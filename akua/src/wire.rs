@@ -29,6 +29,8 @@ pub enum Request {
     Tunnel,
     /// The owner wants to add a server.
     Invite,
+    /// The owner gives up the disputed writes of this object.
+    Reopen { object: String },
     /// The only thing a stranger may ask.
     Join { secret: String },
     /// What runs?
@@ -51,6 +53,7 @@ pub enum Request {
 pub enum Response {
     Deployed { version: String },
     Invited { invitation: String },
+    Reopened,
     /// Everything a new server needs, including the access to the bucket.
     Joined { owner: EndpointId, settings: String, shared: Shared },
     Servers { servers: Vec<String> },

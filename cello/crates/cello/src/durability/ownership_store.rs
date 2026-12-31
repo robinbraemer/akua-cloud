@@ -12,6 +12,7 @@ use crate::bucket::Bucket;
 use crate::generation::ServingIdentity;
 use crate::host_services::HostMetricsSample;
 use anyhow::Context;
+use cello_logic::lease_life::{LeaseClock, LeaseLife, LeaseLives, LeaseRead};
 use cello_logic::{
     CapacityPeer, CasGuard, CasOutcome, LeaseCasOutcome, NodeLeaseRecord, OwnerRecord,
 };
@@ -157,6 +158,7 @@ impl NodeLeaseWire {
         CapacityPeer {
             node: self.node,
             addr: self.addr,
+            probe_public_key: self.probe_public_key,
             expires_ms: self.expires_ms,
             peer_protocol: self.peer_protocol,
             sampled_ms: self.load.sampled_ms,
@@ -258,6 +260,9 @@ pub(crate) struct NodeLogWire {
     pub(crate) claimant: Option<String>,
     #[serde(default)]
     pub(crate) claimed_ms: Option<u64>,
+    /// See `log_tier::LogRecord::owner_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_ms: Option<u64>,
 }
 
 pub(crate) fn log_state_from_wire(
@@ -268,6 +273,32 @@ pub(crate) fn log_state_from_wire(
         Some("recovering") => Some(cello_logic::log_tier::LogState::Recovering),
         Some("sealed") => Some(cello_logic::log_tier::LogState::Sealed),
         _ => None,
+    }
+}
+
+/// See [`cello_logic::lease_life::LeaseClock`].
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct LeaseClockWire {
+    id: u64,
+    until_ms: u64,
+    for_ms: u64,
+}
+
+impl LeaseClockWire {
+    fn of(clock: LeaseClock) -> Option<Self> {
+        (clock.id != 0).then_some(Self {
+            id: clock.id,
+            until_ms: clock.until_ms,
+            for_ms: clock.for_ms,
+        })
+    }
+
+    pub(crate) fn clock(wire: Option<Self>) -> LeaseClock {
+        wire.map_or_else(LeaseClock::default, |wire| LeaseClock {
+            id: wire.id,
+            until_ms: wire.until_ms,
+            for_ms: wire.for_ms,
+        })
     }
 }
 
@@ -328,6 +359,10 @@ pub struct NodeLoadWire {
     /// The node is draining. `None` from a node that predates the field.
     #[serde(default)]
     pub draining: Option<bool>,
+    /// The end of this lease on the holder's own monotonic clock, stamped by
+    /// the lease write itself. `None` from a node that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lease_clock: Option<LeaseClockWire>,
     /// The running containers this node holds, per class. Peers sum this
     /// across the fleet sample to enforce a class's `max_instances`. Absent
     /// from a node with no running container, and from one that predates the
@@ -433,6 +468,12 @@ pub struct BucketOwnership {
     /// (one publish outstanding at a time), >= S implies the applied body
     /// IS the waiter's object.
     applied: tokio::sync::watch::Sender<(String, u64)>,
+    /// Whether the bucket takes what this node writes about itself. The
+    /// recovery of another node's log asks before it calls that node silent.
+    writes: std::sync::Mutex<cello_logic::log_recovery::Writes>,
+    /// What this process knows about the leases of the others, for whoever
+    /// judges one outside the core. The core keeps its own.
+    lives: std::sync::Mutex<LeaseLives>,
     /// The deployment this node is actually serving, stamped into every
     /// lease write from here on. The pointer watcher sets it after each
     /// adoption and boot sets the first generation; each then nudges a
@@ -699,6 +740,8 @@ impl BucketOwnership {
             fleet_sample_ms: 5_000,
             own_log: std::sync::Mutex::new((0, None)),
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
+            writes: std::sync::Mutex::default(),
+            lives: std::sync::Mutex::default(),
             serving: std::sync::Mutex::new(None),
             lost_records: std::sync::Mutex::default(),
             skip_orphan_ltx_check: crate::env_vars::flag("CELLO_SKIP_ORPHAN_LTX_CHECK", false)
@@ -875,7 +918,12 @@ impl BucketOwnership {
                 key: owner.to_string(),
                 started_seq,
             };
+            let read = LeaseRead::before(now_ms(), crate::asyncrt::mono_ms());
             let result = load_node_lease(&self.bucket, owner).await;
+            if let Ok(Some(lease)) = &result {
+                // What the core learns from this read counts here too.
+                self.judge_lease(lease, read);
+            }
             drop(cleanup);
             match &result {
                 Ok(lease) => {
@@ -944,8 +992,14 @@ impl BucketOwnership {
                 return Ok(current.expires_ms);
             }
             let guard = CasGuard::Match(current.etag.clone());
+            let longer_ms = held - current.expires_ms;
             let record = NodeLeaseRecord {
                 expires_ms: held,
+                clock: LeaseClock {
+                    until_ms: current.clock.until_ms.saturating_add(longer_ms),
+                    for_ms: current.clock.for_ms.saturating_add(longer_ms),
+                    ..current.clock
+                },
                 ..current
             };
             match self.cas_node_lease(guard, &record, &mut None).await {
@@ -1353,7 +1407,10 @@ impl BucketOwnership {
             // maps the wire to a record without this field, so no core
             // readback comparison can trip on an adoption racing a renewal.
             serving: self.serving.lock().unwrap().clone(),
-            load: self.process_load(),
+            load: NodeLoadWire {
+                lease_clock: LeaseClockWire::of(record.clock),
+                ..self.process_load()
+            },
             // The CORE's lease writes carry the folded log through
             // UNCHANGED: the full object lives in own_log, written only by
             // the log tier's own core-mediated updates.
@@ -1383,6 +1440,7 @@ impl BucketOwnership {
         // either carries a store answer that proves no object was written,
         // or describes a write that can have committed.
         let applied = written.map_err(|error| {
+            self.note_own_write(false);
             if crate::bucket::cas_write_did_not_commit(&error) {
                 LeaseCasError::NotCommitted(error)
             } else {
@@ -1392,6 +1450,7 @@ impl BucketOwnership {
         match applied {
             crate::bucket::CasPut::Applied(etag) => {
                 let _ = self.applied.send((etag.clone(), log_seq));
+                self.note_own_write(true);
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             // A 409-style conflict keeps the attempted guard: the core
@@ -1436,6 +1495,33 @@ impl BucketOwnership {
 
     pub(crate) fn own_log(&self) -> Option<NodeLogWire> {
         self.own_log.lock().unwrap().1.clone()
+    }
+
+    pub(crate) fn own_writes(&self) -> cello_logic::log_recovery::Writes {
+        *self.writes.lock().unwrap()
+    }
+
+    pub(crate) fn note_own_write(&self, took: bool) {
+        let mut writes = self.writes.lock().unwrap();
+        if took {
+            let timing = crate::node_log::recovery_timing(0);
+            writes.took(crate::asyncrt::mono_ms(), &timing);
+        } else {
+            writes.failed();
+        }
+    }
+
+    /// A peer said what its monotonic clock reads.
+    pub(crate) fn peer_clock_heard(&self, node: &str, clock: u64, said_ms: u64, at_mono_ms: u64) {
+        let mut lives = self.lives.lock().unwrap();
+        lives.heard(node, clock, said_ms, at_mono_ms);
+    }
+
+    /// Judge a lease that was just read. `read` was taken before that.
+    pub(crate) fn judge_lease(&self, lease: &NodeLeaseRecord, read: LeaseRead) -> LeaseLife {
+        let read = read.answered(crate::asyncrt::mono_ms());
+        let mut lives = self.lives.lock().unwrap();
+        lives.judge(lease, read, self.lease_ttl_ms)
     }
 
     pub(crate) fn applied_log(&self) -> tokio::sync::watch::Receiver<(String, u64)> {
@@ -1538,15 +1624,22 @@ pub(crate) async fn load_node_lease(
     let key = format!("nodes/{owner}.json");
     Ok(load_json::<NodeLeaseWire>(bucket, &key)
         .await?
-        .map(|(lease, etag)| NodeLeaseRecord {
-            log_state: log_state_from_wire(&lease.log),
-            node: lease.node,
-            addr: lease.addr,
-            expires_ms: lease.expires_ms,
-            peer_protocol: lease.peer_protocol,
-            generation: lease.generation,
+        .map(|(lease, etag)| lease.record(etag)))
+}
+
+impl NodeLeaseWire {
+    pub(crate) fn record(self, etag: String) -> NodeLeaseRecord {
+        NodeLeaseRecord {
+            log_state: log_state_from_wire(&self.log),
+            node: self.node,
+            addr: self.addr,
+            expires_ms: self.expires_ms,
+            clock: LeaseClockWire::clock(self.load.lease_clock),
+            peer_protocol: self.peer_protocol,
+            generation: self.generation,
             etag,
-        }))
+        }
+    }
 }
 
 /// The node `cells/<cell>/own.json` names, `None` for a cell nobody owns.
@@ -1632,6 +1725,8 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         owned_cells: owned_cells(live),
         placement_weight: placement_weight(live),
         bucket_format: Some(cello_logic::format::BUCKET_FORMAT),
+        // Belongs to a lease, not to the node: filled in where one is written.
+        lease_clock: None,
         rss_bytes,
         in_use_bytes: Some(in_use_bytes),
         cgroup_working_set_bytes: sample.cgroup_working_set_bytes,
@@ -1746,6 +1841,7 @@ mod serving_version_tests {
             node: "n1".to_string(),
             addr: "127.0.0.1:9".to_string(),
             expires_ms: now_ms() + 3_600_000,
+            clock: Default::default(),
             peer_protocol: 1,
             generation: "gen1".to_string(),
             log_state: None,
@@ -1772,6 +1868,11 @@ mod serving_version_tests {
             );
             let before = NodeLeaseRecord {
                 expires_ms: now_ms().saturating_add_signed(remaining_ms),
+                clock: LeaseClock {
+                    id: 7,
+                    until_ms: 90_000,
+                    for_ms: 30_000,
+                },
                 generation: generation.to_string(),
                 ..lease_record()
             };
@@ -1794,6 +1895,10 @@ mod serving_version_tests {
             if extends {
                 assert_eq!(after.expires_ms, held.unwrap());
                 assert!(after.expires_ms >= now_ms() + 55_000);
+                let longer_ms = after.expires_ms - before.expires_ms;
+                assert_eq!(after.clock.until_ms, 90_000 + longer_ms);
+                assert_eq!(after.clock.for_ms, 30_000 + longer_ms);
+                assert_eq!(after.clock.id, 7);
                 let shorter = std::time::Duration::from_secs(1);
                 let kept = ownership.hold_own_lease("gen1", shorter).await.unwrap();
                 assert_eq!(kept, after.expires_ms, "a hold never shortens the lease");
@@ -2238,6 +2343,7 @@ mod serving_version_tests {
                 addr: "127.0.0.1:9002".to_string(),
                 peer_protocol: 1,
                 generation: "g-expired".to_string(),
+                clock: Default::default(),
                 log_state: None,
                 etag: String::new(),
             };

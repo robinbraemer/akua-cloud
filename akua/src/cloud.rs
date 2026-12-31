@@ -22,16 +22,22 @@ use tokio::{
 };
 
 use crate::{
-    cello::{Cello, Versions},
+    cello::{Cello, Recovery, Versions, active},
     door::DOOR,
     alone::ALONE,
     setup::state,
-    status::{Facts, Server, ServerState},
+    status::{Awaited, Disputed, Facts, Loss, Server, ServerState, reason},
     wire::{self, ALPN, Request, Response, ServerAddress},
 };
 
 /// Neighbours talk every second.
 const GONE_AFTER: Duration = Duration::from_secs(3);
+/// For a neighbour to say how it is. `akua` takes that much longer while one is gone.
+const ANSWER: Duration = Duration::from_secs(1);
+/// The own cello looks into the bucket for its answer, and that one may be far away.
+const BUCKET_ANSWER: Duration = Duration::from_secs(3);
+/// A server that is switched off still counts as running in the bucket for some seconds.
+const LEASE_IS_OVER: Duration = Duration::from_secs(10);
 const REST: Duration = Duration::from_secs(5);
 const LONGEST_REST: Duration = Duration::from_secs(300);
 const INVITATION_SECONDS: u64 = 60 * 60;
@@ -50,6 +56,12 @@ pub struct Place {
     pub addresses: Vec<SocketAddr>,
 }
 
+impl Place {
+    fn called(&self, id: &EndpointId) -> String {
+        if self.name.is_empty() { id.fmt_short().to_string() } else { self.name.clone() }
+    }
+}
+
 impl Shared {
     pub fn load() -> Result<Self> {
         match fs::read(state("cloud.json")) {
@@ -60,6 +72,11 @@ impl Shared {
 
     pub fn save(&self) -> Result<()> {
         wire::write_private(&state("cloud.json"), &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Whose cello listens there.
+    pub fn at(&self, address: &str) -> Option<String> {
+        self.servers.iter().find(|(id, _)| inner_address(id).to_string() == address).map(|(id, place)| place.called(id))
     }
 
     fn learn(&mut self, news: Self) {
@@ -155,30 +172,72 @@ impl Cloud {
         self.shared().servers.into_iter().filter(|(_, p)| !p.addresses.is_empty()).map(|(id, p)| ServerAddress::new(id, p.addresses).to_string()).collect()
     }
 
-    pub async fn facts(&self) -> Facts {
+    /// Whether a server may fail is a promise, and must not depend on who is asked. So nobody answers from memory: every
+    /// neighbour says now whether cello runs there.
+    pub async fn facts(self: &Arc<Self>) -> Facts {
+        // While cello does not answer, the bucket knows the apps. A new server has no list of its own yet.
+        let apps = async { if self.reload().await.is_ok() { None } else { active().await.ok().map(names) } };
+        let apps = timeout(Duration::from_secs(2), apps).await.ok().flatten().unwrap_or_else(apps_before);
+        let asked = Instant::now();
+        let (serving_here, (), recoveries) = tokio::join!(self.cello.serving(), self.ask_neighbours(ANSWER), self.recoveries());
         let shared = self.shared();
-        let serving_here = self.cello.serving().await;
-        // While cello does not answer, those it had before.
-        let _ = timeout(Duration::from_secs(2), self.reload()).await;
+        let waits: HashMap<_, _> = recoveries.iter().filter_map(|(id, said)| {
+            let awaited = said.waiting.as_ref()?.servers.iter().filter_map(|other| {
+                Some(Awaited { server: shared.at(&other.addr)?, seconds_left: other.gives_up_in_ms.map(|ms| ms.div_ceil(1000)), error: other.error.clone() })
+            });
+            Some((*id, awaited.collect::<Vec<_>>()))
+        }).collect();
+        let refused: HashMap<_, _> = recoveries.iter().filter_map(|(id, said)| Some((*id, reason(said.bucket_error.as_deref()?)))).collect();
+        // They all look into the same bucket, so the first one that can is enough.
+        let looked = recoveries.iter().find_map(|(_, said)| Some((said, said.losses.as_ref()?)));
+        let runs = |id: &EndpointId| looked.is_some_and(|(said, _)| said.alive.contains(&inner_address(id).to_string()));
+        let losses = looked.map(|(_, losses)| losses.iter().map(|loss| Loss { server: loss.server.as_deref().and_then(|address| shared.at(address)), seconds_ago: now().saturating_sub(loss.at_ms / 1000) }).collect());
+        let disputed: BTreeMap<_, _> = recoveries.iter().flat_map(|(_, said)| &said.disputed).map(|(object, it)| (object.clone(), Disputed { seconds_ago: now().saturating_sub(it.since_ms / 1000), writes: it.writes })).collect();
+        let closed = recoveries.iter().flat_map(|(_, said)| said.closed.clone()).filter(|(object, _)| !disputed.contains_key(object)).collect();
+        let failing = recoveries.iter().flat_map(|(_, said)| &said.failing).map(|(address, error)| (shared.at(address).unwrap_or_else(|| "ein früherer Server".into()), reason(error))).collect();
         let seen = self.seen.lock().unwrap();
-        let servers = shared.servers.into_iter().map(|(id, place)| {
-            let last = if id == self.endpoint.id() { Some((Duration::ZERO, serving_here)) } else { seen.get(&id).map(|(at, serving)| (at.elapsed(), *serving)) };
+        let servers = shared.servers.iter().map(|(&id, place)| {
+            let last = if id == self.endpoint.id() { Some((asked, serving_here)) } else { seen.get(&id).copied() };
+            let out_of_reach = runs(&id) && last.map_or(self.since, |(at, _)| at).elapsed() > LEASE_IS_OVER;
             let state = match last {
-                Some((ago, serving)) if ago < GONE_AFTER => if serving { ServerState::Running } else { ServerState::Starting },
+                Some((at, true)) if at >= asked => ServerState::Running,
+                Some((at, _)) if at.elapsed() < GONE_AFTER => ServerState::NotReady,
                 // Right after our own start we have not heard from anybody. And who has no address yet is still joining.
-                None if self.since.elapsed() < GONE_AFTER || place.addresses.is_empty() => ServerState::Starting,
+                None if self.since.elapsed() < GONE_AFTER || place.addresses.is_empty() => ServerState::NotReady,
+                _ if out_of_reach => ServerState::Gone,
+                _ if runs(&id) => ServerState::NotReady,
                 _ => ServerState::Gone,
             };
             Server {
-                name: if place.name.is_empty() { id.fmt_short().to_string() } else { place.name },
+                name: place.called(&id),
                 id: id.to_string(),
                 state,
-                gone_seconds: last.filter(|_| state == ServerState::Gone).map(|(ago, _)| ago.as_secs()),
+                runs: state == ServerState::Gone && out_of_reach,
+                gone_seconds: last.filter(|_| state == ServerState::Gone).map(|(at, _)| at.elapsed().as_secs()),
+                awaits: waits.get(&id).filter(|_| state == ServerState::NotReady).cloned().unwrap_or_default(),
+                bucket_error: refused.get(&id).filter(|_| state == ServerState::NotReady).cloned(),
             }
         });
         let mut servers: Vec<_> = servers.collect();
         servers.sort_by(|a, b| a.name.cmp(&b.name));
-        Facts { apps: apps_before(), servers }
+        let asked = shared.servers.get(&self.endpoint.id()).map(|place| place.called(&self.endpoint.id()));
+        Facts { apps, servers, losses, closed, disputed, failing, asked }
+    }
+
+    /// What cello says on every server that answers now, this one first.
+    async fn recoveries(self: &Arc<Self>) -> Vec<(EndpointId, Recovery)> {
+        let own = self.endpoint.id();
+        let others = self.shared().servers.into_keys().filter(|id| *id != own).map(|id| (id, inner_address(&id)));
+        let calls: Vec<_> = [(own, own_address(&own))].into_iter().chain(others).map(|(id, address)| {
+            let cloud = self.clone();
+            let limit = if id == own { BUCKET_ANSWER } else { ANSWER };
+            tokio::spawn(async move { Some((id, timeout(limit, cloud.cello.recovery(address)).await.ok()?.ok()?)) })
+        }).collect();
+        let mut said = vec![];
+        for call in calls {
+            said.extend(call.await.ok().flatten());
+        }
+        said
     }
 
     pub fn is_member(&self, id: &EndpointId) -> bool {
@@ -188,9 +247,9 @@ impl Cloud {
     /// Lets cello take what the bucket names now.
     async fn reload(&self) -> Result<()> {
         let running = self.cello.reload().await?;
-        let apps: Vec<_> = running.keys().filter(|script| *script != DOOR).collect();
+        let apps = names(running.clone());
         // The list is only for `akua` to show while cello is away.
-        if apps_before().iter().ne(apps.iter().copied())
+        if apps_before() != apps
             && let Err(error) = wire::write_private(&state("online"), &serde_json::to_vec(&apps)?)
         {
             crate::say(format_args!("Liste der Apps: {error:#}"));
@@ -232,14 +291,19 @@ impl Cloud {
     /// Something new counts. Every server in reach takes it now and usually runs it when this returns, the others see it as soon as they are back.
     pub async fn announce(self: &Arc<Self>) -> Result<()> {
         self.reload().await?;
+        self.ask_neighbours(Duration::from_secs(3)).await;
+        Ok(())
+    }
+
+    /// All at once. What they say is in `seen` and `shared` afterwards.
+    async fn ask_neighbours(self: &Arc<Self>, limit: Duration) {
         let calls: Vec<_> = self.shared().servers.into_keys().filter(|id| *id != self.endpoint.id()).map(|id| {
             let cloud = self.clone();
-            tokio::spawn(async move { timeout(Duration::from_secs(3), cloud.exchange(id)).await })
+            tokio::spawn(async move { timeout(limit, cloud.exchange(id)).await })
         }).collect();
         for call in calls {
             let _ = call.await;
         }
-        Ok(())
     }
 
     pub fn learn(self: &Arc<Self>, news: Shared) -> Result<()> {
@@ -349,6 +413,10 @@ impl Cloud {
         }
         Ok(self.shared())
     }
+}
+
+fn names(versions: Versions) -> Vec<String> {
+    versions.into_keys().filter(|script| script != DOOR).collect()
 }
 
 /// The apps this server had online when it last looked.

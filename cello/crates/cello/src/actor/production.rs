@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): drain immediately-ready effect completions and
@@ -99,7 +100,13 @@ impl Actor {
                 Some(expired) = delays.next(), if !delays.is_empty() => {
                     let arm = expired.into_inner();
                     if timer_slots.fire(&arm.slot, arm.ordinal).is_some() {
-                        self.step(ActorInput::TimerFired(arm.timer), &mut out);
+                        // The queue waits on Tokio's clock, which a time
+                        // daemon may run a little faster than the core's.
+                        if arm.at_mono_ms > crate::asyncrt::mono_ms() {
+                            out.timers.push(arm);
+                        } else {
+                            self.step(ActorInput::TimerFired(arm.timer), &mut out);
+                        }
                     }
                 }
             }

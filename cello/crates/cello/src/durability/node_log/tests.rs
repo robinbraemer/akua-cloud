@@ -65,6 +65,7 @@ mod seal_absent_log_tests {
             bucket: false,
             claimant: None,
             claimed_ms: None,
+            owner_ms: None,
         }
     }
 
@@ -151,6 +152,124 @@ mod seal_absent_log_tests {
                 "only a recovered boot takes the name"
             );
         }
+    }
+
+    /// The actor of the same node.
+    async fn actor_of(manager: &NodeLogManager) -> crate::actor::Actor {
+        let limits = crate::actor::AdmissionLimits {
+            resident: 1,
+            activations: 1,
+            releases: 1,
+            placement_weight: 1,
+        };
+        let identity = crate::actor::ActorIdentity {
+            node: "n0".into(),
+            advertise: "n0:8081".into(),
+            region: String::new(),
+        };
+        let ownership = crate::actor::Ownership::Bucket(manager.ownership.clone());
+        let (fence, _) = tokio::sync::mpsc::unbounded_channel();
+        crate::actor::Actor::from_environment(
+            limits,
+            false,
+            fence,
+            None,
+            Some(ownership),
+            identity,
+            None,
+        )
+        .await
+        .expect("an actor without a runtime")
+    }
+
+    /// The wall clock of this node or of the other one is an hour off. What
+    /// the other one said about its monotonic clock proves whether its lease
+    /// is over, and only that counts. Before, a node whose clock was ahead
+    /// closed the logs of nodes that served, and one whose clock was behind
+    /// left the log of a dead node open.
+    #[test]
+    fn a_wrong_wall_clock_neither_fences_a_live_node_nor_spares_a_dead_one() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let now = crate::ownership_store::now_ms();
+        for (expires_ms, alive) in [(now - 3_600_000, true), (now + 3_600_000, false)] {
+            for with_log in [true, false] {
+                let dir = tempfile::tempdir().expect("test dir");
+                let (manager, bucket) = test_manager(dir.path());
+                runtime.block_on(async {
+                    let mut wire = lease(expires_ms, with_log.then(open_log));
+                    wire.generation = "gen0".into();
+                    let clock = serde_json::json!({
+                        "id": 7, "until_ms": 100_000, "for_ms": 60_000,
+                    });
+                    wire.load.lease_clock = serde_json::from_value(clock).unwrap();
+                    bucket
+                        .put(&lease_key("dead"), serde_json::to_vec(&wire).unwrap())
+                        .await
+                        .expect("seed lease");
+                    let says = if alive { 50_000 } else { 100_000 };
+                    // The message goes to the actor, which has to pass it on.
+                    let heard = crate::actor::Message::PeerClockHeard {
+                        node: "dead".into(),
+                        clock: 7,
+                        said_ms: says,
+                        heard_mono_ms: mono_ms(),
+                    };
+                    let mut actor = actor_of(&manager).await;
+                    let mut out = Default::default();
+                    actor.start(&mut out);
+                    let input = crate::actor::ActorInput::Message(heard);
+                    actor.step(input, &mut out);
+                    if with_log {
+                        manager.sweep_dead_leaders().await.expect("sweep");
+                    }
+                    let gated = manager.ensure_recovered(Some("dead")).await;
+                    assert_eq!(gated.is_err(), alive, "{gated:?}");
+                    let report = manager.recovery_report().await.expect("report");
+                    assert_eq!(report.alive.len(), usize::from(alive));
+                    let (bytes, _) = bucket.get(&lease_key("dead")).await.unwrap().unwrap();
+                    let after: NodeLeaseWire = serde_json::from_slice(&bytes).unwrap();
+                    let state = after.log.map(|log| log.state);
+                    let untouched = with_log.then_some("open");
+                    let expected = if alive { untouched } else { Some("sealed") };
+                    assert_eq!(state.as_deref(), expected);
+                });
+            }
+        }
+    }
+
+    /// Another node recovers the log, and dies on the way. Its claim is taken
+    /// over once it stood still here for long enough: a sweep that leaves the
+    /// log to that node remembers since when.
+    #[test]
+    fn a_sweep_remembers_since_when_a_claim_stands_still() {
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let dir = tempfile::tempdir().expect("test dir");
+        let (manager, bucket) = test_manager(dir.path());
+        runtime.block_on(async {
+            let mut wire = lease(1, Some(open_log()));
+            wire.generation = "gen0".into();
+            let log = wire.log.as_mut().unwrap();
+            log.state = "recovering".into();
+            log.claimant = Some("n9".into());
+            // Its clock is ahead.
+            log.claimed_ms = Some(crate::ownership_store::now_ms() + 3_600_000);
+            bucket
+                .put(&lease_key("dead"), serde_json::to_vec(&wire).unwrap())
+                .await
+                .expect("seed lease");
+            manager.sweep_dead_leaders().await.expect("sweep");
+            let known = manager.recoveries.lock().unwrap()["dead/gen0"].clone();
+            let mut known = known.try_lock().expect("the sweep is over");
+            assert!(known.claim.is_some(), "it saw the claim");
+            // The next look comes long enough after this one.
+            known.timing.claim_ttl_ms = 0;
+            drop(known);
+            manager.sweep_dead_leaders().await.expect("sweep");
+            let after = read_record(&bucket, "dead").await.unwrap().unwrap();
+            assert_eq!(after.record.state, LogState::Sealed);
+            manager.sweep_dead_leaders().await.expect("sweep");
+            assert!(manager.recoveries.lock().unwrap().is_empty());
+        });
     }
 
     /// A dead lease with no log seals: the written record carries a
@@ -349,6 +468,25 @@ mod seal_absent_log_tests {
         });
     }
 
+    /// What the lease loop of a node that serves does all the time.
+    async fn renew(manager: &NodeLogManager, guard: CasGuard) -> CasGuard {
+        let record = NodeLeaseRecord {
+            node: manager.node.clone(),
+            addr: String::new(),
+            expires_ms: crate::ownership_store::now_ms() + 5_000,
+            clock: Default::default(),
+            peer_protocol: 1,
+            generation: "gen".into(),
+            log_state: None,
+            etag: String::new(),
+        };
+        let ownership = &manager.ownership;
+        match ownership.cas_node_lease(guard, &record, &mut None).await {
+            Ok(LeaseCasOutcome::Applied { etag }) => CasGuard::Match(etag),
+            _ => panic!("the renewal gets through"),
+        }
+    }
+
     /// Upstream #245 / #273: if an ensemble follower's lease object is absent,
     /// recovery must still respect the dead leader's witness grace before
     /// declaring bounded loss, and once past the grace it must declare loss
@@ -357,8 +495,10 @@ mod seal_absent_log_tests {
     fn missing_follower_lease_respects_grace_then_declares_loss_and_seals() {
         let runtime = crate::asyncrt::shared_test_runtime();
         let dir = tempfile::tempdir().expect("test dir");
-        let (manager, bucket) = test_manager(dir.path());
+        let (mut manager, bucket) = test_manager(dir.path());
+        manager.witness_grace_ms = 300;
         runtime.block_on(async {
+            let own_lease = renew(&manager, CasGuard::Absent).await;
             let now = crate::ownership_store::now_ms();
             let make_dead_lease = |expires_ms: u64| {
                 let mut log = open_log();
@@ -385,8 +525,8 @@ mod seal_absent_log_tests {
                 "no premature loss record within witness grace"
             );
 
-            // Past the witness grace (expired 120s ago): must declare bounded
-            // loss and seal instead of wedging forever.
+            // Long expired, but this process asked for less than the grace:
+            // the time it was not there to ask does not count.
             bucket
                 .put(
                     &lease_key("dead"),
@@ -394,6 +534,18 @@ mod seal_absent_log_tests {
                 )
                 .await
                 .unwrap();
+            assert!(manager.recover("dead").await.is_err());
+            assert!(bucket.get("log/dead.e1.loss.json").await.unwrap().is_none());
+
+            // Nothing this node wrote got through since. The follower may be
+            // up and have the same trouble, so its silence proves nothing.
+            crate::asyncrt::sleep(std::time::Duration::from_millis(400)).await;
+            assert!(manager.recover("dead").await.is_err());
+            assert!(bucket.get("log/dead.e1.loss.json").await.unwrap().is_none());
+
+            // Past the witness grace: must declare bounded loss and seal
+            // instead of wedging forever.
+            renew(&manager, own_lease).await;
             manager
                 .recover("dead")
                 .await
@@ -414,6 +566,8 @@ mod seal_absent_log_tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{CopyOptions, Error, ObjectStore, PutMode, PutOptions, PutPayload};
+
+    use cello_logic::{CasGuard, LeaseCasOutcome, NodeLeaseRecord};
 
     fn test_manager_with_store(
         dir: &std::path::Path,
@@ -1030,6 +1184,7 @@ mod fragment_gc_tests {
             kind: log_tier::SessionKind::Fleet,
             claimant: None,
             claimed_ms: None,
+            owner_ms: None,
         };
         let wire = crate::ownership_store::NodeLeaseWire {
             node: node.to_string(),
@@ -1264,6 +1419,7 @@ mod wal_segment_tests {
             kind: log_tier::SessionKind::Fleet,
             claimant: None,
             claimed_ms: None,
+            owner_ms: None,
         };
         let wire = crate::ownership_store::NodeLeaseWire {
             node: node.to_string(),
@@ -1702,5 +1858,540 @@ mod log_wire_cell_tests {
                 "{cell:?} is not a cell and must be refused"
             );
         }
+    }
+}
+
+/// The grace counts only while this process asks. Before, it counted from the
+/// end of the lease: both nodes of a fleet lost power for half a minute, the
+/// first one to boot found every lease long expired, declared the loss, and
+/// sealed out writes that lay intact on the disk of the second one.
+#[cfg(test)]
+mod witness_grace_tests {
+    use super::*;
+    use crate::ownership_store::{NodeLeaseWire, NodeLoadWire};
+    use std::future::Future;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    /// The node that holds the other copy, once its power is back.
+    #[derive(Default)]
+    struct OtherNode {
+        on: AtomicBool,
+        broken: AtomicBool,
+    }
+
+    impl LogTransport for OtherNode {
+        fn post<'a>(
+            &'a self,
+            _node: &'a str,
+            _addr: &'a str,
+            path: &'a str,
+            _body: Vec<u8>,
+            _deadline: Option<Duration>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if self.broken.load(Ordering::SeqCst) {
+                    let answer = PeerHttpError {
+                        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                        stale_route: false,
+                    };
+                    return Err(anyhow::Error::new(answer).context("the disk is broken"));
+                }
+                anyhow::ensure!(self.on.load(Ordering::SeqCst), "connection refused");
+                Ok(bytes::Bytes::from(if path == "/peer/log/seal" {
+                    serde_json::to_vec(&SealResp {
+                        end: 0,
+                        base: Some(0),
+                        fragment_epoch: 1,
+                        held_fragment_epoch: Some(1),
+                    })?
+                } else {
+                    encode_tail_resp(&TailResp {
+                        range: TailRange {
+                            fragment_epoch: 1,
+                            base: 0,
+                            end: 0,
+                            complete: true,
+                        },
+                        entries: Vec::new(),
+                    })
+                }))
+            })
+        }
+    }
+
+    /// Both nodes were off for an hour. This one boots, and finds the open
+    /// log of the process before it, whose copy is on the other node.
+    async fn booting(
+        dir: &std::path::Path,
+        grace_ms: u64,
+    ) -> (Arc<NodeLogManager>, Arc<Bucket>, Arc<OtherNode>) {
+        let bucket = Arc::new(
+            crate::dev::open_local_bucket(&dir.join("objects.sqlite3")).expect("dev bucket"),
+        );
+        let replication = crate::ltx_repl::Replication::start(
+            bucket.as_ref().clone(),
+            &dir.join("watch"),
+            None,
+            "test".into(),
+            None,
+        )
+        .expect("replication starts");
+        let ownership = Arc::new(crate::ownership_store::BucketOwnership::new(
+            bucket.as_ref().clone(),
+            bucket.as_ref().clone(),
+            "n0".into(),
+            "test-probe-key".into(),
+        ));
+        let own_log = Arc::new(OwnLog {
+            ownership,
+            nudge: Box::new(|| {}),
+            write_lock: tokio::sync::Mutex::new(()),
+        });
+        let other = Arc::new(OtherNode::default());
+        let mut manager = NodeLogManager::new_with_log_transport(
+            "n0/gen1",
+            bucket.clone(),
+            own_log,
+            replication.ltx(),
+            other.clone(),
+            cello_logic::log_evict::EvictionPolicy::default(),
+        );
+        manager.witness_grace_ms = grace_ms;
+        let expires_ms = crate::ownership_store::now_ms() - 3_600_000;
+        let record =
+            log_tier::create_record(BTreeSet::from(["n1".to_string()]), 0).expect("ensemble");
+        for (node, generation, log) in [
+            ("n0", "gen0", Some(log_to_wire(&record, true))),
+            ("n1", "gen0", None),
+        ] {
+            let wire = NodeLeaseWire {
+                node: node.into(),
+                expires_ms,
+                addr: format!("{node}:8081"),
+                probe_public_key: String::new(),
+                peer_protocol: 1,
+                paced_handoff: false,
+                generation: generation.into(),
+                serving: None,
+                log,
+                load: NodeLoadWire::default(),
+            };
+            bucket
+                .put(&lease_key(node), serde_json::to_vec(&wire).unwrap())
+                .await
+                .expect("lease publishes");
+        }
+        (Arc::new(manager), bucket, other)
+    }
+
+    async fn sealed(bucket: &Bucket) -> bool {
+        let folded = read_record(bucket, "n0").await.unwrap().unwrap();
+        folded.record.state == LogState::Sealed
+    }
+
+    async fn losses(manager: &NodeLogManager) -> Vec<DeclaredLoss> {
+        manager
+            .recovery_report()
+            .await
+            .expect("report")
+            .losses
+            .expect("the bucket works")
+    }
+
+    #[test]
+    fn a_boot_waits_for_the_other_copy_and_goes_on_when_it_is_back() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("test dir");
+            let (manager, bucket, other) = booting(dir.path(), 60_000).await;
+            let boot = tokio::spawn({
+                let manager = manager.clone();
+                async move { manager.recover_self().await }
+            });
+            crate::asyncrt::sleep(Duration::from_millis(1_500)).await;
+            assert!(!boot.is_finished(), "it must not start without the copy");
+            assert!(!sealed(&bucket).await);
+            let wait = manager.witness_wait().expect("it says what it waits for");
+            assert_eq!(wait.servers.len(), 1, "{wait:?}");
+            assert_eq!(wait.servers[0].addr, "n1:8081");
+            let left_ms = wait.servers[0].gives_up_in_ms.expect("it gives up");
+            assert!(left_ms > 50_000 && left_ms <= 60_000, "{wait:?}");
+            assert!(losses(&manager).await.is_empty());
+
+            other.on.store(true, Ordering::SeqCst);
+            crate::asyncrt::timeout(Duration::from_secs(5), boot)
+                .await
+                .expect("it goes on at once, not after the grace")
+                .unwrap()
+                .expect("the copy is complete");
+            assert!(sealed(&bucket).await);
+            assert!(losses(&manager).await.is_empty());
+            assert!(manager.witness_wait().is_none());
+        });
+    }
+
+    /// One attempt of the boot must outlast the grace. The boot ladder gives
+    /// up after four, and the next process would start counting again.
+    #[test]
+    fn a_boot_declares_the_loss_when_the_other_node_stays_away() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("test dir");
+            let (manager, bucket, _other) = booting(dir.path(), 2_500).await;
+            let started = mono_ms();
+            manager
+                .recover_self()
+                .await
+                .expect("it gives up in the end");
+            assert!(mono_ms() - started >= 2_500, "not before the grace");
+            assert!(sealed(&bucket).await);
+            for older in ["log/n0.loss.json", "log/n0/gen-old.bundle-e1-1.loss.json"] {
+                bucket.put(older, b"{}".to_vec()).await.unwrap();
+            }
+            let losses = losses(&manager).await;
+            assert_eq!(losses.len(), 1, "one per node");
+            assert_eq!(losses[0].server.as_deref(), Some("n0:8081"));
+            let age = crate::ownership_store::now_ms().abs_diff(losses[0].at_ms);
+            assert!(age < 60_000, "declared just now: {age}");
+        });
+    }
+
+    /// A waiting boot has nothing to read. Holding the claim, it kept out the
+    /// node that has the copy, for as long as the link between them was cut.
+    #[test]
+    fn a_waiting_boot_leaves_the_log_to_whoever_has_the_copy() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("test dir");
+            let (manager, bucket, _other) = booting(dir.path(), 60_000).await;
+            let boot = tokio::spawn(async move { manager.recover_self().await });
+            crate::asyncrt::sleep(Duration::from_millis(1_500)).await;
+            let before = read_record(&bucket, "n0").await.unwrap().unwrap().record;
+            assert!(log_tier::recovery_unclaimed(&before), "{before:?}");
+            let now = crate::ownership_store::now_ms();
+            assert!(log_tier::take_over_recovery(&before, "n1", now).is_some());
+            // The other one must see all the same that this node is up.
+            crate::asyncrt::sleep(Duration::from_millis(6_000)).await;
+            boot.abort();
+            let after = read_record(&bucket, "n0").await.unwrap().unwrap().record;
+            assert!(log_tier::recovery_unclaimed(&after), "{after:?}");
+            assert!(before.owner_ms.is_some() && after.owner_ms > before.owner_ms);
+        });
+    }
+
+    /// Several servers that lost power an hour ago, on one bucket, each with
+    /// its real disk. No link works between them. Each had confirmed one row
+    /// that only the disks of the others hold.
+    struct Cloud {
+        managers: Vec<Arc<NodeLogManager>>,
+        bucket: Arc<Bucket>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Cloud {
+        async fn off(servers: usize, grace_ms: u64) -> Self {
+            let dir = tempfile::tempdir().expect("test dir");
+            let bucket = Arc::new(
+                crate::dev::open_local_bucket(&dir.path().join("objects.sqlite3"))
+                    .expect("dev bucket"),
+            );
+            let names: Vec<_> = (0..servers).map(|n| format!("n{n}")).collect();
+            for node in &names {
+                let others = names.iter().filter(|other| *other != node).cloned();
+                let record = log_tier::create_record(others.collect(), 0).expect("ensemble");
+                let wire = NodeLeaseWire {
+                    node: node.clone(),
+                    expires_ms: crate::ownership_store::now_ms() - 3_600_000,
+                    addr: format!("{node}:8081"),
+                    probe_public_key: String::new(),
+                    peer_protocol: 1,
+                    paced_handoff: false,
+                    generation: "gen0".into(),
+                    serving: None,
+                    log: Some(log_to_wire(&record, true)),
+                    load: NodeLoadWire::default(),
+                };
+                bucket
+                    .put(&lease_key(node), serde_json::to_vec(&wire).unwrap())
+                    .await
+                    .expect("lease publishes");
+            }
+            let mut managers = Vec::new();
+            for node in &names {
+                let home = dir.path().join(node);
+                let copies = Arc::new(FollowerStore::new(&home, Some(bucket.clone()), node));
+                for leader in names.iter().filter(|leader| *leader != node) {
+                    let kept = copies
+                        .append(AppendReq {
+                            leader: format!("{leader}/gen0"),
+                            epoch: 1,
+                            truncate_to: 0,
+                            entries: vec![Entry {
+                                seq: 1,
+                                cell: format!("Shelf:{leader}"),
+                                cell_epoch: 1,
+                                txid: 1,
+                                bytes: row(),
+                            }],
+                        })
+                        .await;
+                    assert!(kept.ok && kept.end == 1, "{node} keeps the row of {leader}");
+                }
+                let ownership = Arc::new(crate::ownership_store::BucketOwnership::new(
+                    bucket.as_ref().clone(),
+                    bucket.as_ref().clone(),
+                    node.clone(),
+                    "test-probe-key".into(),
+                ));
+                let replication = crate::ltx_repl::Replication::start(
+                    bucket.as_ref().clone(),
+                    &home.join("watch"),
+                    None,
+                    "test".into(),
+                    None,
+                )
+                .expect("replication starts");
+                let mut manager = NodeLogManager::new_with_log_transport(
+                    &format!("{node}/gen1"),
+                    bucket.clone(),
+                    Arc::new(OwnLog {
+                        ownership,
+                        nudge: Box::new(|| {}),
+                        write_lock: tokio::sync::Mutex::new(()),
+                    }),
+                    replication.ltx(),
+                    Arc::new(OtherNode::default()),
+                    cello_logic::log_evict::EvictionPolicy::default(),
+                );
+                manager.witness_grace_ms = grace_ms;
+                manager.hold_copies(copies);
+                managers.push(Arc::new(manager));
+            }
+            Self {
+                managers,
+                bucket,
+                _dir: dir,
+            }
+        }
+
+        /// What `main` does: recover, then start the background work. It ends
+        /// with the owner, so the caller keeps it.
+        fn boot(&self, node: usize) -> tokio::task::JoinHandle<anyhow::Result<DurabilityOwner>> {
+            let manager = self.managers[node].clone();
+            tokio::spawn(async move {
+                manager
+                    .recover_others_during(manager.recover_self())
+                    .await?;
+                let mut owner = DurabilityOwner::new(manager, true);
+                owner.start_background(None);
+                Ok(owner)
+            })
+        }
+
+        async fn row_saved(&self, node: &str) -> bool {
+            let saved = self.bucket.list("cells/").await.expect("list");
+            saved
+                .iter()
+                .any(|meta| meta.location.as_ref().contains(node))
+        }
+    }
+
+    /// The smallest sound segment.
+    fn row() -> Vec<u8> {
+        let header = cello_ltx::ltx::Header {
+            version: cello_ltx::ltx::VERSION,
+            flags: cello_ltx::ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 4096,
+            commit: 1,
+            min_txid: cello_ltx::TXID(1),
+            max_txid: cello_ltx::TXID(1),
+            ..Default::default()
+        };
+        let page = (1, vec![7; 4096]);
+        cello_ltx::ltx::encode_file(&header, &[page], Default::default()).expect("a segment")
+    }
+
+    /// Both servers were off and are on again, and each holds rows of the
+    /// other. They reach the bucket, and not each other. With three servers
+    /// the third one stays off, and only the first two boot.
+    fn both_bring_in_what_they_hold(servers: usize) {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let cloud = Cloud::off(servers, 1_000 * DEFAULT_WITNESS_GRACE_S).await;
+            let boots = [cloud.boot(0), cloud.boot(1)];
+            let mut running = Vec::new();
+            for boot in boots {
+                let Ok(booted) = crate::asyncrt::timeout(Duration::from_secs(20), boot).await
+                else {
+                    for manager in &cloud.managers {
+                        eprintln!("{:?}", manager.recovery_report().await);
+                    }
+                    panic!("it does not stand still");
+                };
+                running.push(booted.unwrap().expect("it starts"));
+            }
+            let lost = losses(&cloud.managers[0]).await;
+            assert!(lost.is_empty(), "{lost:?}");
+            for node in ["n0", "n1"] {
+                assert!(cloud.row_saved(node).await, "the row of {node} is missing");
+            }
+        });
+    }
+
+    #[test]
+    fn two_servers_that_do_not_reach_each_other_lose_nothing() {
+        both_bring_in_what_they_hold(2);
+    }
+
+    #[test]
+    fn two_of_three_servers_that_do_not_reach_each_other_lose_nothing() {
+        both_bring_in_what_they_hold(3);
+    }
+
+    /// n1 holds the copy and cannot read its own disk. That is no silence: the
+    /// disk may work again, and nobody else has the row.
+    #[test]
+    fn a_node_whose_own_disk_fails_does_not_give_up_its_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let cloud = Cloud::off(2, 1_000).await;
+            let copy = cloud._dir.path().join("n1/peerlog/n0/gen0");
+            let access = |mode| {
+                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            access(0o000);
+            let boot = cloud.boot(1);
+            crate::asyncrt::sleep(Duration::from_millis(6_000)).await;
+            let folded = read_record(&cloud.bucket, "n0").await.unwrap().unwrap();
+            access(0o700);
+            assert_ne!(folded.record.state, LogState::Sealed, "it gave up the row");
+            assert!(!cloud.row_saved("n0").await);
+            let started = mono_ms();
+            while !cloud.row_saved("n0").await {
+                assert!(mono_ms() - started < 20_000, "the disk works again");
+                // As the background task does, only without its long pause.
+                let _ = cloud.managers[1].sweep_dead_leaders().await;
+                crate::asyncrt::sleep(Duration::from_millis(200)).await;
+            }
+            boot.abort();
+        });
+    }
+
+    /// Only n0 restarts, and the link is cut. n1 serves and holds the copy.
+    fn the_survivor_takes_the_log(servers: usize) {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let cloud = Cloud::off(servers, 60_000).await;
+            let boot = cloud.boot(0);
+            crate::asyncrt::sleep(Duration::from_millis(1_500)).await;
+            assert!(!boot.is_finished(), "nobody has the copy yet");
+            cloud.managers[1].sweep_dead_leaders().await.expect("sweep");
+            let _running = crate::asyncrt::timeout(Duration::from_secs(5), boot)
+                .await
+                .expect("it goes on once the log is sealed")
+                .unwrap()
+                .expect("it starts");
+            assert!(cloud.row_saved("n0").await);
+            assert!(losses(&cloud.managers[0]).await.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_restart_without_a_link_does_not_block_the_survivor() {
+        the_survivor_takes_the_log(2);
+    }
+
+    #[test]
+    fn a_restart_without_a_link_does_not_block_the_survivor_of_three() {
+        the_survivor_takes_the_log(3);
+    }
+
+    /// Both boot, do not reach each other, and neither brings in what it
+    /// holds. Each sees in the bucket that the other one is up, so nobody
+    /// gives up a row, however long it takes.
+    #[test]
+    fn a_sign_of_life_in_the_bucket_starts_the_grace_again() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            // Longer than the 5 s between two signs.
+            let cloud = Cloud::off(2, 6_500).await;
+            let boots = [0, 1].map(|node| {
+                let manager = cloud.managers[node].clone();
+                tokio::spawn(async move { manager.recover_self().await })
+            });
+            crate::asyncrt::sleep(Duration::from_millis(9_500)).await;
+            for boot in boots {
+                assert!(!boot.is_finished(), "it still waits for the other one");
+                boot.abort();
+            }
+            let lost = losses(&cloud.managers[0]).await;
+            assert!(lost.is_empty(), "{lost:?}");
+        });
+    }
+
+    /// A full bucket goes on answering, and refuses every write. Nobody can
+    /// leave a sign of life there, so nobody is given up, and the boot goes on
+    /// by itself afterwards. The grace starts over: the other one may need a
+    /// moment before it writes again.
+    #[test]
+    fn a_boot_outlasts_a_bucket_that_takes_nothing() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("test dir");
+            let (manager, bucket, _other) = booting(dir.path(), 6_000).await;
+            let store = rusqlite::Connection::open(dir.path().join("objects.sqlite3")).unwrap();
+            let boot = tokio::spawn({
+                let manager = manager.clone();
+                async move { manager.recover_self().await }
+            });
+            crate::asyncrt::sleep(Duration::from_millis(1_500)).await;
+            store
+                .execute_batch(
+                    "CREATE TRIGGER full_insert BEFORE INSERT ON objects
+                     BEGIN SELECT RAISE(ABORT, 'no space left'); END;
+                     CREATE TRIGGER full_update BEFORE UPDATE ON objects
+                     BEGIN SELECT RAISE(ABORT, 'no space left'); END;",
+                )
+                .unwrap();
+            crate::asyncrt::sleep(Duration::from_millis(17_000)).await;
+            assert!(!boot.is_finished(), "it neither fails nor gives up");
+            let report = manager.recovery_report().await.expect("report");
+            let error = report.bucket_error.expect("it says why");
+            assert!(error.contains("no space left"), "{error}");
+            assert!(report.losses.is_none());
+
+            store
+                .execute_batch("DROP TRIGGER full_insert; DROP TRIGGER full_update;")
+                .unwrap();
+            let back = mono_ms();
+            crate::asyncrt::sleep(Duration::from_millis(3_000)).await;
+            assert!(!boot.is_finished() && losses(&manager).await.is_empty());
+            crate::asyncrt::timeout(Duration::from_secs(20), boot)
+                .await
+                .expect("it goes on by itself")
+                .unwrap()
+                .expect("it starts");
+            assert!(mono_ms() - back >= 6_000, "the grace starts over");
+            assert!(sealed(&bucket).await);
+            assert_eq!(losses(&manager).await.len(), 1);
+        });
+    }
+
+    /// A member that answers with an error is up. Nobody gives it up, and
+    /// the wait names it and says why.
+    #[test]
+    fn a_wait_names_the_member_that_answers_with_an_error() {
+        crate::asyncrt::shared_test_runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("test dir");
+            let (manager, bucket, other) = booting(dir.path(), 1_000).await;
+            other.broken.store(true, Ordering::SeqCst);
+            let boot = tokio::spawn({
+                let manager = manager.clone();
+                async move { manager.recover_self().await }
+            });
+            crate::asyncrt::sleep(Duration::from_millis(3_500)).await;
+            assert!(!boot.is_finished() && !sealed(&bucket).await);
+            let wait = manager.witness_wait().expect("it says what it waits for");
+            assert_eq!(wait.servers[0].addr, "n1:8081");
+            assert_eq!(wait.servers[0].gives_up_in_ms, None);
+            let error = wait.servers[0].error.as_deref().expect("the reason");
+            assert!(error.contains("disk is broken"), "{error}");
+            boot.abort();
+        });
     }
 }

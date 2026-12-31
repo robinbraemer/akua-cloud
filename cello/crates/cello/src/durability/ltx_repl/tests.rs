@@ -1724,6 +1724,142 @@ mod evict_trim_tests {
         });
     }
 
+    /// Two writes that a follower confirmed and the bucket does not have, in a
+    /// cell that is reset. Returns their positions.
+    async fn reset_with_a_tail(
+        repl: &LtxRepl,
+        store: &CountingStore,
+        watch: &Path,
+        late: bool,
+    ) -> Vec<u64> {
+        activate_epoch(repl, "c", 1, true).await;
+        sql_write(&db_path(watch, "c", 1));
+        assert!(matches!(
+            repl.sync_wait("c", 1, Duration::from_secs(10)).await,
+            SyncWait::Durable
+        ));
+        store.set_fail_puts(true);
+        let handle = repl.cells.lock().unwrap()[&("c".to_string(), 1)].clone();
+        let mut tail = Vec::new();
+        for _ in 0..2 {
+            sql_write(&db_path(watch, "c", 1));
+            repl.sync_wait("c", 1, Duration::from_millis(300)).await;
+            let mut replica = handle.replica.lock().unwrap();
+            let db = replica.as_mut().unwrap().db_mut().unwrap();
+            tail.push(db.pos().unwrap().txid.0);
+        }
+        assert_eq!(tail[1], tail[0] + 1);
+        let acked = |txid| handle.shipped_txid.fetch_max(txid, Ordering::SeqCst);
+        acked(tail[usize::from(!late)]);
+        repl.discard("c", 1);
+        // The follower's answer to the last row can still be on its way then.
+        acked(tail[1]);
+        drop(handle);
+        assert!(repl.dirty_tails.lock().unwrap().contains_key("c"));
+        assert!(
+            !db_path(watch, "c", 1).exists(),
+            "a reset keeps no database"
+        );
+        store.set_fail_puts(false);
+        tail
+    }
+
+    /// Nobody else has the rows: no follower is registered here, as if its
+    /// disk were gone. The node itself was up all the time and kept them.
+    /// Before, the cell failed every activation from then on.
+    #[test]
+    fn a_reset_cell_comes_back_with_the_rows_this_node_kept() {
+        for late in [false, true] {
+            asyncrt::shared_test_runtime().block_on(async {
+                let _temp = test_watch();
+                let watch = _temp.path().to_path_buf();
+                let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+                let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+                reset_with_a_tail(&repl, &store, &watch, late).await;
+                let kept = repl.kept_rows_dir("c", 1);
+                // An upload that fails leaves everything for the next attempt.
+                store.set_fail_puts(true);
+                assert!(repl.fold_tails("c").await.is_err());
+                assert!(kept.exists());
+                store.set_fail_puts(false);
+                activate_epoch(&repl, "c", 2, false).await;
+                assert_eq!(row_count(&db_path(&watch, "c", 2)), 3);
+                assert!(repl.dirty_tails.lock().unwrap().is_empty());
+                assert!(!kept.exists(), "the bucket has them now");
+                shutdown(repl).await;
+            });
+        }
+    }
+
+    /// With one row missing, and no follower to ask, the cell stays closed.
+    #[test]
+    fn a_kept_tail_with_a_gap_is_not_uploaded() {
+        asyncrt::shared_test_runtime().block_on(async {
+            for missing in 0..2 {
+                let _temp = test_watch();
+                let watch = _temp.path().to_path_buf();
+                let store = Arc::new(CountingStore::new("cells/c/ltx/"));
+                let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+                let txid = TXID(reset_with_a_tail(&repl, &store, &watch, false).await[missing]);
+                let kept = repl.kept_rows_dir("c", 1);
+                std::fs::remove_file(kept.join(cello_ltx::ltx::format_filename(txid, txid)))
+                    .unwrap();
+                let (puts, _) = store.counts();
+                let options = ActivationOptions {
+                    cell: "c",
+                    epoch: 2,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                };
+                let error = repl.activate(options).await.map(|_| ()).unwrap_err();
+                assert!(format!("{error:#}").contains("stays closed"), "{error:#}");
+                // The status names it.
+                assert!(repl.unfolded_cells()["c"].contains("stays closed"));
+                assert_eq!(store.counts().0, puts);
+                assert!(repl.dirty_tails.lock().unwrap().contains_key("c"));
+                // Its log is recovered, and this process needs them itself.
+                repl.drop_rows_of_predecessors();
+                assert!(kept.exists());
+                shutdown(repl).await;
+                // The next process keeps them until the log is recovered.
+                let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+                repl.prune_superseded_epochs_all();
+                assert!(kept.exists());
+                repl.drop_rows_of_predecessors();
+                assert!(!kept.exists());
+                shutdown(repl).await;
+            }
+        });
+    }
+
+    /// The bucket takes the copies of a disputed write or the entry in the list
+    /// not. Whoever recovers the log hears it and does not seal it: with the log
+    /// the copies would be gone.
+    #[test]
+    fn a_cell_that_cannot_be_closed_is_an_error() {
+        asyncrt::shared_test_runtime().block_on(async {
+            for refused in ["cells/c/ltx/closed-e1.ltxb", "closed/c"] {
+                let _temp = test_watch();
+                let watch = _temp.path().to_path_buf();
+                let store = Arc::new(CountingStore::new(refused));
+                let repl = LtxRepl::start_with_store_for_test(&watch, store.clone());
+                let mut copies = cello_logic::log_tier::TailRows::default();
+                copies.offer(2, Some((1, vec![1])));
+                copies.offer(2, Some((2, vec![2])));
+                store.set_fail_puts(true);
+                let closed = repl.close_cell("c", 1, copies.clone()).await;
+                closed.expect_err("the bucket refused it");
+                store.set_fail_puts(false);
+                repl.close_cell("c", 1, copies).await.unwrap();
+                let disputed = repl.disputed_cells().await.unwrap();
+                assert_eq!(disputed["c"].writes, 1);
+                shutdown(repl).await;
+            }
+        });
+    }
+
     /// A failed DELETE leaves garbage but never fails the eviction: the
     /// snapshot already proved durability, and the next epoch restores.
     #[test]

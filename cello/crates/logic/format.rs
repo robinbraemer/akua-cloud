@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): bucket-posture group commit: BUCKET_FORMAT 3 and the bundle-write gate (0059). bucket-posture group commit: published-format boot self-check (0070).
 //! The bucket format a node can read, and the fleet-wide gate that keeps a
 //! node from writing what a live peer cannot read.
@@ -82,6 +83,7 @@ mod bucket_gate_tests {
         CapacityPeer {
             node: NodeId::from(node),
             addr: String::new(),
+            probe_public_key: String::new(),
             expires_ms,
             peer_protocol: 1,
             sampled_ms: NOW_MS,

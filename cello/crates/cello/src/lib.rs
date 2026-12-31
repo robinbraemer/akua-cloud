@@ -82,7 +82,7 @@ pub use cli::queue as queue_cli;
 pub use cli::r2 as r2_cli;
 pub use container::docker;
 pub use durability::{drain_token, ltx_repl, node_log, ownership_store, replication};
-pub use fleet::{control_plane, dead_node_gc, peer_auth, peer_failure, peer_probe};
+pub use fleet::{control_plane, dead_node_gc, peer_auth, peer_clocks, peer_failure, peer_probe};
 pub use http::{assets, egress, header_bytes, http_streams, tls_roots, upload_table};
 pub(crate) use ops::operator_cell;
 pub use ops::{

@@ -15,7 +15,7 @@
 use crate::client::ReplicaClient;
 use crate::codec::{decode_page_frame_of, decode_page_index};
 use crate::error::{Error, Result};
-use crate::ltx::{FileInfo, Header, HEADER_SIZE, TRAILER_SIZE};
+use crate::ltx::{FileInfo, Header, HEADER_SIZE, PAGE_HEADER_SIZE, TRAILER_SIZE};
 use crate::ltx_file_path;
 use crate::TXID;
 use futures_util::StreamExt;
@@ -98,7 +98,7 @@ pub async fn fetch_page_index<C: ReplicaClient>(
     if index_start >= tail_start {
         let lo = (index_start - tail_start) as usize;
         let hi = (index_end - tail_start) as usize;
-        decode_page_index(&tail[lo..hi])
+        checked_page_index(&tail[lo..hi], index_start)
     } else {
         let index_bytes = client
             .read_range(
@@ -109,8 +109,31 @@ pub async fn fetch_page_index<C: ReplicaClient>(
                 index_len,
             )
             .await?;
-        decode_page_index(&index_bytes)
+        checked_page_index(&index_bytes, index_start)
     }
+}
+
+/// Decodes a page index and compares it with how an object is laid out: the
+/// frames follow the header in page order without a gap, and an empty page
+/// header ends them right before the index. No checksum short of the whole
+/// object's covers the index, so this is what tells a damaged one apart. A
+/// page number that is wrong but still in order gets past it, and
+/// [`decode_page_frame_of`] refuses the frame it points to.
+fn checked_page_index(bytes: &[u8], index_start: u64) -> Result<Vec<(u32, u64, u64)>> {
+    let entries = decode_page_index(bytes)?;
+    let mut end = HEADER_SIZE as u64;
+    let mut last = 0;
+    for &(pgno, offset, size) in &entries {
+        if pgno <= last || offset != end {
+            return Err(Error::LTXCorrupted);
+        }
+        last = pgno;
+        end = end.checked_add(size).ok_or(Error::LTXCorrupted)?;
+    }
+    if end.checked_add(PAGE_HEADER_SIZE as u64) != Some(index_start) {
+        return Err(Error::LTXCorrupted);
+    }
+    Ok(entries)
 }
 
 /// Compact 16-byte page locator indexing into [`PageMap::files`], replacing an
@@ -233,6 +256,7 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
         )
         .await?;
     let header = Header::parse(&header_bytes)?;
+    header.validate()?;
     let files: Vec<FileInfo> = plan.to_vec();
     let mut pages = PageLocTable::for_plan(header.commit, &files);
     let fetches: Vec<_> = plan
@@ -243,6 +267,12 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
     let mut file_idx: u32 = 0;
     while let Some(index) = indexes.next().await {
         let index = index?;
+        // No object holds a page past its own commit, so the commit read
+        // above is damaged, and pages of the database would be missing.
+        let newest = file_idx as usize == files.len() - 1;
+        if newest && index.last().is_some_and(|(p, _, _)| *p > header.commit) {
+            return Err(Error::LTXCorrupted);
+        }
         // An older object can hold pages past the newest commit (the
         // database shrank since); they are not part of the cut.
         for (pgno, offset, size) in index
@@ -323,7 +353,7 @@ impl PageMap {
         let max_pages = (max_bytes / u64::from(self.page_size)).max(1) as u32;
         let mut end = first.offset + u64::from(first.size);
         let mut last = pgno;
-        while let Some(next) = self.get_loc(last + 1) {
+        while let Some(next) = last.checked_add(1).and_then(|next| self.get_loc(next)) {
             let adjacent = (next.file_idx == first.file_idx
                 || self.files[next.file_idx as usize] == *first_info)
                 && next.offset == end;

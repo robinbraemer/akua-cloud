@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): round-level fence settlement (0062); failed start disarms the restored alarm (upstream #276).
 // Modified by Ryuz Corp (Cello): ported from meln1k/cello: 51 code probes on the core's rare branches (b026226); keep-the-unfolded-tail probe (65fdb13); shared bucket-posture ownership reads across concurrent gates (0056).
 //! Code probes: rare branches of the core, named and counted when taken.
@@ -50,6 +51,9 @@ probes! {
     GateProofFailed,
     /// An ownership read refused a bucket proof.
     GateOwnershipRefused,
+    /// A proof or an ownership answer was acted on after this node's lease
+    /// ran out, so the node fenced instead of releasing on it.
+    GateAnswerAfterLease,
     /// A bucket-proof gate joined an ownership read already in flight whose
     /// cover reaches its position, instead of issuing a read of its own.
     GateJoinedVerifyRound,

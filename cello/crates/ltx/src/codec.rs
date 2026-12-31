@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 //! Streaming LTX v0.5.2 encoder and backward-compatible decoder.
 
 use crate::error::{Error, Result};
@@ -176,6 +177,9 @@ pub(crate) struct Encoder<W> {
 }
 
 impl<W: Write> Encoder<W> {
+    /// The encoding cello writes. Its LZ4 frame ends each page with a checksum,
+    /// so a reader of single pages (`crate::paged`), which never sees the
+    /// checksum over the file, notices a damaged one. Every LTX version reads it.
     pub(crate) fn new_legacy(writer: W) -> Self {
         Self::new(writer, PageEncoding::LegacyFrame, None)
     }
@@ -186,17 +190,6 @@ impl<W: Write> Encoder<W> {
             PageEncoding::SizedBlock,
             Some(crate::lz4_block::take_thread_compressor()),
         )
-    }
-
-    pub(crate) fn new_block_with_compressor(
-        writer: W,
-        compressor: crate::lz4_block::Compressor,
-    ) -> Self {
-        Self::new(writer, PageEncoding::SizedBlock, Some(compressor))
-    }
-
-    pub(crate) fn take_compressor(&mut self) -> Option<crate::lz4_block::Compressor> {
-        self.compressor.take()
     }
 
     fn new(
@@ -265,9 +258,8 @@ impl<W: Write> Encoder<W> {
         let offset = self.bytes_written;
         match self.page_encoding {
             PageEncoding::LegacyFrame => {
-                if page.flags != 0 {
-                    return Err(Error::LTXCorrupted);
-                }
+                // A compaction passes on the flags of its input.
+                page.flags = 0;
                 self.write_hashed(&page.marshal())?;
                 // The pre-v0.5.2 Go encoder uses independent 64 KiB blocks and
                 // writes a content checksum. Litestream's legacy decoder expects
@@ -366,7 +358,8 @@ pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
         }
         let offset = read_uvarint(bytes, &mut position)?;
         let size = read_uvarint(bytes, &mut position)?;
-        entries.push((page_number as u32, offset, size));
+        let page_number = u32::try_from(page_number).map_err(|_| Error::LTXCorrupted)?;
+        entries.push((page_number, offset, size));
     }
     if position != bytes.len() {
         return Err(Error::LTXCorrupted);
@@ -420,6 +413,12 @@ pub(crate) fn decode_page_frame(frame: &[u8], page_size: usize) -> Result<Vec<u8
         decoder
             .read_exact(&mut data)
             .map_err(|_| Error::LTXCorrupted)?;
+        // The frame ends with a checksum of the page, which the LZ4 decoder
+        // compares only when it is asked for what follows the last block.
+        let mut extra = [0; 1];
+        if decoder.read(&mut extra).map_err(|_| Error::LTXCorrupted)? != 0 {
+            return Err(Error::LTXCorrupted);
+        }
     }
     Ok(data)
 }

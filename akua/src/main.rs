@@ -41,6 +41,8 @@ enum Command {
     Open(laptop::OpenArgs),
     /// Auf dem Laptop: lädt einen weiteren Server in deine Cloud ein
     Invite(laptop::InviteArgs),
+    /// Auf dem Laptop: öffnet ein Objekt wieder, das zu ist, weil es zwei Fassungen davon gibt
+    Reopen(laptop::ReopenArgs),
     /// Läuft auf dem Server unter systemd
     #[command(hide = true)]
     Serve,
@@ -58,6 +60,7 @@ async fn main() {
         Some(Command::Deploy(args)) => laptop::deploy(args).await,
         Some(Command::Open(args)) => laptop::open(args).await,
         Some(Command::Invite(args)) => laptop::invite(args).await,
+        Some(Command::Reopen(args)) => laptop::reopen(args).await,
         Some(Command::Serve) => server::serve().await,
     };
     if let Err(error) = result {

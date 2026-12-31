@@ -10752,15 +10752,26 @@ fn forget_root_facet(root: &str, epoch: u64, slot: &Arc<crate::pool::Slot>, scop
     }
 }
 
-async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
-    let mut names = start.parent.facet_path.clone();
-    names.push(start.name.clone());
-    // An aborted run of this facet may still hold its database. A close that
-    // failed has already been logged, and leaves nothing to wait for; one
-    // that hangs must not wedge every later run of the facet, so the wait is
-    // bounded and the open proceeds.
+/// The object that calls `ctx.facets` and the name its facet `name` goes by
+/// now, which a deletion changes. Read in the calling turn: a call made before
+/// the deletion never reaches what is created after it.
+fn facet_parent(
+    parent_scope: &str,
+    name: &str,
+) -> Result<(storage::StorageIdentity, String), String> {
+    let parent = storage::storage_identity(parent_scope)
+        .map_err(|error| error.to_string())?
+        .ok_or("facets are available only inside a Durable Object event")?;
+    let name = storage::facet_name(parent_scope, name).map_err(|error| error.to_string())?;
+    Ok((parent, name))
+}
+
+/// An aborted run of this facet may still hold its database. A close that
+/// failed has already been logged, and leaves nothing to wait for; one that
+/// hangs must not wedge the facet, so the wait is bounded.
+async fn facet_closed(root: &str, names: &[String]) {
     let closing = facet_closes()
-        .get(&(start.parent.root_scope.clone(), names.clone()))
+        .get(&(root.to_string(), names.to_vec()))
         .cloned();
     if let Some(close) = closing {
         if crate::asyncrt::timeout(FACET_CLOSE_WAIT, close_ended(close))
@@ -10768,11 +10779,17 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
             .is_err()
         {
             tracing::warn!(
-                facet = %crate::engine_api::facet_cell(&start.parent.root_scope, &names),
-                "an aborted facet's close did not end; opening its database anyway"
+                facet = %crate::engine_api::facet_cell(root, names),
+                "an aborted facet's close did not end; using its database anyway"
             );
         }
     }
+}
+
+async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
+    let mut names = start.parent.facet_path.clone();
+    names.push(start.name.clone());
+    facet_closed(&start.parent.root_scope, &names).await;
     let pending = if host.is_loaded_worker() {
         Some(PendingFacet::begin(
             &start.parent.root_scope,
@@ -10841,15 +10858,9 @@ fn op_facet_rpc(
     if let Err(error) = binding_policy::require_executing_cell(scope, &parent_scope) {
         return loader_throw(scope, &error);
     }
-    let parent = match storage::storage_identity(&parent_scope) {
-        Ok(Some(parent)) => parent,
-        Ok(None) => {
-            return loader_throw(
-                scope,
-                "facets are available only inside a Durable Object event",
-            )
-        }
-        Err(error) => return loader_throw(scope, &error.to_string()),
+    let (parent, name) = match facet_parent(&parent_scope, &name) {
+        Ok(found) => found,
+        Err(error) => return loader_throw(scope, &error),
     };
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
@@ -10951,15 +10962,9 @@ fn op_facet_fetch(
         },
         None => RequestBodyGuard::of(&body),
     };
-    let parent = match storage::storage_identity(&parent_scope) {
-        Ok(Some(parent)) => parent,
-        Ok(None) => {
-            return loader_throw(
-                scope,
-                "facets are available only inside a Durable Object event",
-            )
-        }
-        Err(error) => return loader_throw(scope, &error.to_string()),
+    let (parent, name) = match facet_parent(&parent_scope, &name) {
+        Ok(found) => found,
+        Err(error) => return loader_throw(scope, &error),
     };
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
@@ -11082,22 +11087,22 @@ fn op_facet_abort(
     let class_name = args.get(1).to_rust_string_lossy(scope);
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
     let owner = args.get(3).to_rust_string_lossy(scope);
-    let name = args.get(4).to_rust_string_lossy(scope);
+    let mut name = args.get(4).to_rust_string_lossy(scope);
     let host = FacetHost::of(scope, loader);
     if let Err(error) = binding_policy::require_executing_cell(scope, &parent_scope) {
         return loader_throw(scope, &error);
     }
-    let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
     // parent without storage has no record to drop and no facet below.
-    let root = storage::storage_identity(&parent_scope)
+    let root = facet_parent(&parent_scope, &name)
         .ok()
-        .flatten()
-        .map(|parent| {
+        .map(|(parent, now)| {
+            name = now;
             let mut path = parent.facet_path;
             path.push(name.clone());
             (parent.root_scope, parent.epoch, path)
         });
+    let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     let key = root
         .as_ref()
         .map(|(root, _, path)| (root.clone(), path.clone()));
@@ -11165,10 +11170,14 @@ fn op_facet_abort(
     rv.set(promise_for(scope, async_id));
 }
 
+/// `__facet_delete(parentScope, name)`: the parent's database says that the
+/// facet is gone, so what it stored is garbage. Its removal can fail or be
+/// lost with this process, which costs space and nothing else: no name leads
+/// to it any more.
 fn op_facet_delete(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    _rv: v8::ReturnValue<v8::Value>,
 ) {
     let parent_scope = args.get(0).to_rust_string_lossy(scope);
     let name = args.get(1).to_rust_string_lossy(scope);
@@ -11185,38 +11194,50 @@ fn op_facet_delete(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    if let Err(error) = storage::delete_legacy_facet(&parent, &name) {
-        return loader_throw(scope, &format!("delete facet storage: {error}"));
-    }
-    let mut names = parent.facet_path.clone();
-    names.push(name);
-    let async_id = asyncrt::enqueue(async move {
-        let Some(sender) = FACET_TX.get() else {
-            let path = open_facet_file(&parent, names.last().unwrap()).await?;
-            for suffix in ["", "-wal", "-shm"] {
-                let mut file = path.clone().into_os_string();
-                file.push(suffix);
-                let _ = asyncrt::fs().remove_file(std::path::Path::new(&file));
-            }
-            return Ok(Vec::new());
-        };
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let request = FacetReq::Delete {
-            root: parent.root_scope,
-            epoch: parent.epoch,
-            names,
-            reply,
-        };
-        sender
-            .send(request)
-            .map_err(|_| "the facet channel closed".to_string())?;
-        receive
-            .await
-            .map_err(|_| "the facet delete was dropped".to_string())?
-            .map_err(|error| format!("delete facet storage: {error:#}"))?;
-        Ok(Vec::new())
-    });
-    rv.set(promise_for(scope, async_id));
+    let old = match storage::delete_facet(&parent_scope, &name) {
+        Ok(Some(old)) => old,
+        Ok(None) => return,
+        Err(error) => return loader_throw(scope, &format!("delete facet: {error}")),
+    };
+    asyncrt::spawn(async move {
+        let mut names = parent.facet_path.clone();
+        names.push(old);
+        facet_closed(&parent.root_scope, &names).await;
+        if let Err(error) = remove_facet(&parent, names).await {
+            tracing::warn!(
+                root = parent.root_scope,
+                error,
+                "a deleted facet left garbage"
+            );
+        }
+    })
+    .detach();
+}
+
+async fn remove_facet(parent: &storage::StorageIdentity, names: Vec<String>) -> Result<(), String> {
+    let Some(sender) = FACET_TX.get() else {
+        let path = open_facet_file(parent, names.last().unwrap()).await?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            let _ = asyncrt::fs().remove_file(std::path::Path::new(&file));
+        }
+        return Ok(());
+    };
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    let request = FacetReq::Delete {
+        root: parent.root_scope.clone(),
+        epoch: parent.epoch,
+        names,
+        reply,
+    };
+    sender
+        .send(request)
+        .map_err(|_| "the facet channel closed".to_string())?;
+    receive
+        .await
+        .map_err(|_| "the facet delete was dropped".to_string())?
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// `__loader_drop(id)` — release the loader's ownership on explicit disposal

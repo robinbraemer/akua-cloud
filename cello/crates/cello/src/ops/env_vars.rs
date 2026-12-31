@@ -288,6 +288,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLO_IDLE_ISOLATE_S",
         "CELLO_IDLE_EVICT_S",
         "CELLO_LOG_PIPELINE",
+        "CELLO_LOG_WITNESS_GRACE_S",
         "CELLO_LTX_COMPACTIONS",
         "CELLO_LTX_COMPACTION_MIN_TXIDS",
         "CELLO_LTX_DURABILITY_TIMEOUT_SECS",

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): ported from meln1k/cello: 51 code probes on the core's rare branches (b026226); shared bucket-posture ownership reads across concurrent gates (0056).
 // Modified by Ryuz Corp (Cello): round-level fence settlement (0062).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
@@ -164,8 +165,7 @@ impl State {
     fn proven_covers(&self, cell: &CellId, epoch: Epoch, observed: u64) -> bool {
         self.cells
             .get(cell)
-            .and_then(|record| record.proven_position)
-            .is_some_and(|(proven_at, proven)| proven_at == epoch && proven >= observed)
+            .is_some_and(|record| covers(record.proven_position, epoch, observed))
     }
 
     /// Hold a read-only output that observed a committed write no verified
@@ -379,12 +379,18 @@ impl State {
             return;
         };
         let (cell, epoch, position) = (gate.cell.clone(), gate.epoch, gate.position);
+        if self.refuse_after_lease(effects) {
+            return;
+        }
         // A bucket proof reveals nothing until an ownership read confirms the
         // record still names this node at this epoch: "durable in `e<epoch>/`" is not
         // durable if the prefix was orphaned, and the bucket cannot refuse a
         // stale writer. A fleet proof needs no read — the ensemble
         // arbitrated it: a takeover seals a member before restoring, so a
-        // stale owner's ack-all fails closed.
+        // stale owner's ack-all fails closed. A proof won before the seal is
+        // in the tail the takeover restores, unless every member lost its
+        // disk and the recovery declared a loss. `refuse_after_lease` keeps
+        // that write from being acknowledged after the declaration.
         if let Ok(durable) = result {
             if durable >= position && source == ProofSource::Bucket {
                 self.join_verify_round(op, cell, epoch, position, effects);
@@ -398,6 +404,27 @@ impl State {
             Ok(_) => Probe::GateProvenByFleet,
         });
         self.settle_gate(op, proven, effects);
+    }
+
+    /// Fence the node if its lease ran out before this answer was acted on.
+    ///
+    /// The answer was true when it was given. A process that stalled since can
+    /// have lost the cell, and with every follower gone its successor can have
+    /// declared the very write lost that this answer proves. The fence timer
+    /// is due too, but nothing orders it before the answer. The fence refuses
+    /// this gate and every other one.
+    ///
+    /// After meln1k/cellDST af34c28 (Apache-2.0, "An ownership answer after a
+    /// lapsed lease refuses"), which judges the ownership answer only. Here the
+    /// proof itself is judged too, which spares a fleet proof the ownership
+    /// read that commit gives it.
+    fn refuse_after_lease(&mut self, effects: &mut Vec<Effect>) -> bool {
+        if self.node_authoritative() {
+            return false;
+        }
+        self.probe(Probe::GateAnswerAfterLease);
+        self.fence_node(HaltReason::NodeLeaseExpired, effects);
+        true
     }
 
     /// Share bucket-posture ownership reads across a cell's concurrent gates.
@@ -485,6 +512,9 @@ impl State {
         let Some(round) = self.drop_verify_round(op) else {
             return;
         };
+        if self.refuse_after_lease(effects) {
+            return;
+        }
         let members = round
             .members
             .iter()
@@ -583,5 +613,28 @@ impl State {
             let (id, epoch) = (gate.cell.clone(), gate.epoch);
             self.reset_cell(&id, epoch, effects);
         }
+    }
+}
+
+/// Whether a proof up to a position of one epoch says anything about
+/// `observed` at `epoch`.
+fn covers(proven: Option<(Epoch, u64)>, epoch: Epoch, observed: u64) -> bool {
+    proven.is_some_and(|(proven_at, proven)| proven_at == epoch && proven >= observed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covers;
+
+    /// Positions start over with every residency. Each one also starts with no
+    /// proof on record, so no order of events shows this rule on its own.
+    #[test]
+    fn a_proof_covers_its_own_epoch_only() {
+        let proven = Some((4, 7));
+        assert!(covers(proven, 4, 7));
+        assert!(!covers(proven, 4, 8));
+        assert!(!covers(proven, 5, 1));
+        assert!(!covers(proven, 3, 1));
+        assert!(!covers(None, 4, 0));
     }
 }

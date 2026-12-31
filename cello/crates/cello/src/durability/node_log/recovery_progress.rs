@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Durable hints for the cell epochs a recovery has already folded. The
@@ -54,7 +55,7 @@ impl Progress {
     pub async fn load(
         manager: &super::NodeLogManager,
         session: &str,
-        beat: &mut super::ClaimBeat,
+        recovery: &mut super::Recovery,
     ) -> anyhow::Result<Self> {
         let bucket = &manager.bucket;
         let mut progress = Self {
@@ -101,7 +102,7 @@ impl Progress {
         });
         let mut reads = futures_util::stream::iter(reads).buffer_unordered(READ_CONCURRENCY);
         while let Some((meta, result)) = reads.next().await {
-            manager.beat_claim(session, beat).await?;
+            manager.beat_claim(session, recovery).await?;
             match result {
                 Ok(cells) => {
                     for cell in cells {

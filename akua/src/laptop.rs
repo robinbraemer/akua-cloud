@@ -1,5 +1,5 @@
 //! What a person or an agent types on the laptop.
-use std::{env, fs, path::PathBuf, str::FromStr, time::Duration};
+use std::{env, fs, io::{ErrorKind, IsTerminal, Write, stdin, stdout}, path::PathBuf, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Args;
@@ -15,7 +15,7 @@ use crate::{
     cloud::tunnel,
     setup::BUCKET_HINT,
     alone::{self, ALONE},
-    status::{Facts, Report, State, Todo},
+    status::{Facts, Report, State, Todo, spoken},
     wire::{self, Request, Response, ServerAddress},
 };
 
@@ -37,6 +37,15 @@ pub struct InviteArgs {
     /// Die Adresse aus `akua up`. Nur beim ersten Mal nötig
     #[arg(long)]
     server: Option<ServerAddress>,
+}
+
+#[derive(Args)]
+pub struct ReopenArgs {
+    /// Welches Objekt. Den ganzen Befehl zeigt: akua
+    object: String,
+    /// Nicht nachfragen
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Args)]
@@ -84,12 +93,12 @@ pub async fn status(json: bool) -> Result<()> {
         }
         report
     };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print!("{report}");
+    let text = if json { serde_json::to_string_pretty(&report)? + "\n" } else { report.to_string() };
+    // The reader may have seen enough: `akua | head -1`. Anything else means that nobody got the answer.
+    match stdout().write_all(text.as_bytes()).and_then(|()| stdout().flush()) {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error).context("Die Ausgabe kam nicht an"),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 async fn ask_status() -> Result<Facts> {
@@ -122,6 +131,25 @@ pub async fn invite(args: InviteArgs) -> Result<()> {
     connection.close(0u32.into(), b"done");
     println!("Auf dem neuen Server:\n\n  sudo akua up {invitation}\n\nDie Einladung gilt eine Stunde und nur für einen Server.");
     let _ = timeout(Duration::from_millis(50), endpoint.close()).await;
+    Ok(())
+}
+
+pub async fn reopen(ReopenArgs { object, yes }: ReopenArgs) -> Result<()> {
+    let (_endpoint, connection) = connect(None).await?;
+    let Response::Status { facts } = wire::ask(&connection, &Request::Status).await? else { bail!("Der Server antwortet unverständlich") };
+    let disputed = facts.disputed.get(&object).with_context(|| format!("Von {object} weiß gerade kein Server, dass es zu ist. Was zu ist, zeigt: akua"))?;
+    println!("{}: {}", spoken(&object).1, disputed.given_up());
+    if !yes {
+        ensure!(stdin().is_terminal(), "Das braucht ein Ja. Ohne Nachfrage geht es so: akua reopen {object} --yes");
+        print!("Wirklich? (ja/nein) ");
+        stdout().flush()?;
+        let mut answer = String::new();
+        stdin().read_line(&mut answer)?;
+        ensure!(answer.trim() == "ja", "Es bleibt zu");
+    }
+    let Response::Reopened = wire::ask(&connection, &Request::Reopen { object }).await? else { bail!("Der Server antwortet unverständlich") };
+    connection.close(0u32.into(), b"done");
+    println!("✓ Es öffnet beim nächsten Aufruf");
     Ok(())
 }
 

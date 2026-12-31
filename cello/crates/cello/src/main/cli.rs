@@ -468,6 +468,9 @@ TUNING:
                                   no lifecycle rule deletes own.json)
   CELLO_RESUME_DORMANT_LOCAL      `0` disables same-epoch resume of an idle-evicted
                                   cell from its local image (default: 1)
+  CELLO_LOG_WITNESS_GRACE_S       How long recovery asks a silent follower
+                                  before it gives up what only that disk may
+                                  hold (default: 20, at least 3 lease TTLs)
   CELLO_RECOVERY_RETRY_MS         Dead-owner recovery retry backoff (default: 1000)
   CELLO_RECOVERY_RETRIES          Recovery retries before a request fails (default: 240)
   CELLO_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)

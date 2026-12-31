@@ -17,7 +17,7 @@ Both promises require an object store that implements conditional writes and exa
 | Posture | Env var | Durability proof | Typical write latency | Requirements |
 | --- | --- | --- | --- | --- |
 | **Fleet** (default) | `CELLO_DURABILITY=fleet` | One or two peer nodes fsync the write to disk, while bucket upload races in parallel. | `~25 ms` (lab fleet) | 2+ running nodes (a single node falls back to bucket proofs automatically). |
-| **Bucket** | `CELLO_DURABILITY=bucket` | Direct object-store round trip (optional group-commit batching via `CELLO_BUCKET_BUNDLES=1`). | `~600 ms` (lab fleet) | 1+ nodes. |
+| **Bucket** | `CELLO_DURABILITY=bucket` | Direct object-store round trip. | `~600 ms` (lab fleet) | 1+ nodes. |
 
 In a fleet of 3+ nodes under fleet posture, each acknowledged write lives on 3 nodes (owner + 2 followers). The ensemble continues acknowledging while at least 1 follower remains, and automatically recruits a replacement when another peer joins. A bucket upload races every fleet proof so a slow follower can never make a write slower than a bucket round trip.
 
@@ -39,7 +39,7 @@ Cello reserves `probe/`, `cells/`, `nodes/`, `node-cells/`, `fleet/`, `deploy/`,
 
 ### Process supervisor requirements
 
-Run every Cello node under a supervisor that restarts exited processes indefinitely and waits at least one lease lifetime (`CELLO_TTL_MS`, default `10000` ms) between restarts. When a node loses its lease, it fences itself and exits with code `3`.
+Run every Cello node under a supervisor that restarts exited processes indefinitely and waits at least one lease lifetime (`CELLO_TTL_MS`, default `5000` ms) between restarts. When a node loses its lease, it fences itself and exits with code `3`.
 
 A graceful stop exits `0` whether or not its deadline cut the drain, so exit `0` alone never proves that the bucket holds every acknowledged write. A consumer that migrates a node's data — copying `cells/` to another instance — passes `--require-drain-proof` (see the [CLI reference](../reference/cli.md#stop-proof)) and gets exit `0` only when the required mode drained, the node-log record is sealed (or never published), and the local durability shutdown joined. Exit `4` means the stop did not prove that; `SIGKILL` and crashes never do.
 
@@ -56,7 +56,7 @@ Cello holds all externally visible output until a durability proof covers every 
 
 ### How each proof closes the gate
 
-- **Bucket proof:** After the upload lands, Cello reads the cell's ownership record once (shared across concurrent writes on that cell) and acknowledges only if the record still names this node and epoch. Because it checks the record rather than a local clock, a paused process or skewed clock cannot falsely acknowledge.
+- **Bucket proof:** After the upload lands, Cello reads the cell's ownership record once (shared across concurrent writes on that cell) and acknowledges only if the record still names this node and epoch. The answer counts only while this node's lease still runs when Cello acts on it, so a process that was paused in between acknowledges nothing. For what remains, see [clocks and pauses](#clocks-and-pauses).
 - **Fleet proof:** Each follower fsyncs the batch on disk. A takeover seals the prior node-log session before restoring, preventing a stale owner from completing another fleet proof.
 
 ## Fencing, ownership, and epochs
@@ -84,12 +84,21 @@ Writing a released ownership record before the previous owner's node log is seal
 
 ### Node self-fencing and lease renewal
 
-Each node publishes a lease at `nodes/<node>.json` (`CELLO_TTL_MS`, default `10000` ms) and renews it at 1/3 TTL:
+Each node publishes a lease at `nodes/<node>.json` (`CELLO_TTL_MS`, default `5000` ms) and renews it at 1/3 TTL:
 
 - Each CAS renewal attempt is bounded to half the remaining authority (`250 ms` to `2.5 s`) so one hung store call cannot burn the entire lease.
 - Transient `409` conflicts retry twice with the same guard; `412` races read back a fresh ETag and retry.
 - Once the published expiry passes—or if the lease record disappears or mismatches—the node fences immediately: stops active cells, fails in-flight requests, logs `SELF-FENCE:` (`node_lease_watchdog_fence`, `node_lease_record_missing_fence`, or `node_lease_record_mismatch_fence`), and exits with code `3`.
+- A peer takes over only when it can prove that the lease is over on the owner's own monotonic clock: it knows that clock from the last fleet probe, or it has watched the record stand still for a whole lease. While there is no proof it waits and logs `owner_lease_unproven`.
 - Inspect lease traffic with `RUST_LOG=cello=info,store=debug` (`node_lease_read` / `node_lease_write`).
+
+### Clocks and pauses
+
+Two nodes must never serve one cell at once, so a takeover may only start after the owner has stopped. No comparison of wall clocks is part of that proof:
+
+- **Wall clocks may be wrong by any amount.** A lease names its end on the owner's monotonic clock as well, and peers judge it by that. A fixed gap of a twentieth of the lease lies between the instant the owner stops and the earliest takeover.
+- **A process that hangs, or a machine that sleeps,** finds its lease over when it continues, and refuses every answer.
+- **A hypervisor pause that the guest cannot see** (live migration, snapshot, a frozen VM) can stop every clock of the machine. If it lasts longer than the lease, the node believes for a moment that no time passed. Until its next renewal fails, at most one lease lifetime later and usually within a third of it, it can answer reads from the old state and release acknowledgements whose proof was already on its way. New writes fail, because the followers are sealed and the ownership record names the successor. Every acknowledged write is there after the takeover, unless the follower disks were lost during the same pause: then both copies were out of reach at once.
 
 ## Takeover recovery, witness grace, and loss records
 
@@ -106,7 +115,7 @@ While recovery runs, waiting requests retry with `CELLO_RECOVERY_RETRY_MS` (defa
 
 - **Stable node identity:** Set `CELLO_NODE` explicitly or keep the node's data directory on persistent per-node disk so Cello reuses the pinned `node-id` alongside `peerlog`. Never share one data directory across two processes.
 - **Restarting followers:** A restarting node serves authenticated seal/tail requests for its own session ID before its own startup recovery finishes, allowing fleets that reboot together to recover intact follower disks.
-- **Witness grace (3 TTLs, at least 20 s):** Recovery waits 3 TTLs after a member's lease lapses (or returns `409 WrongTarget` from a fresh session) before declaring it gone, preventing premature data loss during rolling or fleet-wide reboots. While any member is undecided, recovery logs `refusing to seal while member state remains unverified`. Never delete lease or log objects to "unblock" it.
+- **Witness grace (`CELLO_LOG_WITNESS_GRACE_S`, default 20 s, at least 3 TTLs):** Recovery declares a silent member gone only when its lease has been over for the grace and the recovering process has asked it in vain for as long. A node whose lease keeps changing in the bucket is up and is never given up, reachable or not. Time during which no process was there to ask, such as a power cut that took every node down, does not count. A booting node asks every second and does not start before the member answers or the grace is over; `GET /recovery` on the internal listener names the member it waits for. A node that boots also recovers the logs that other nodes left open, and a recovery without a readable copy holds no claim: two nodes that restart and reach the bucket but not each other each bring in the rows of the other. While any member is undecided, recovery logs `refusing to seal while member state remains unverified`. Never delete lease or log objects to "unblock" it.
 - **Loss records:** If no complete witness survives past the witness grace, recovery writes `log/<session>.e<epoch>.loss.json` (or `log/<node>.loss.json`) and seals loudly—never prompting and never silently losing data. After a declared loss, sequence numbers restart; reconcile surviving rows by content against the loss record.
 
 ## Restore, compaction, and epoch GC

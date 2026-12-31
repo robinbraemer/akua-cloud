@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): facet reset/abort regression fixture (cellDST v0.7.0 #17). Apache-2.0.
 import { DurableObject } from 'cloudflare:workers';
 
@@ -44,6 +45,22 @@ export class Child extends DurableObject {
     });
     return `${this.born}|${this.ctx.storage.kv.get('value')}`;
   }
+
+  // Everything it was ever given, in order.
+  append(value) {
+    const all = [...(this.ctx.storage.kv.get('all') ?? []), value];
+    this.ctx.storage.kv.put('all', all);
+    return all.join();
+  }
+
+  entries() {
+    return (this.ctx.storage.kv.get('all') ?? []).join();
+  }
+
+  // The same in a facet of its own.
+  below(method, ...args) {
+    return this.ctx.facets.get('below', () => ({ class: this.ctx.exports.Child }))[method](...args);
+  }
 }
 
 export class Parent extends DurableObject {
@@ -61,6 +78,32 @@ export class Parent extends DurableObject {
           return new Response(String(await this.facet().churned()));
         case '/write':
           return new Response(await this.facet().write(url.searchParams.get('a')));
+        case '/append':
+          return new Response(await this.facet().append(url.searchParams.get('a')));
+        case '/append-below':
+          return new Response(await this.facet().below('append', url.searchParams.get('a')));
+        case '/entries':
+          return new Response(
+            `${await this.facet().entries()}/${await this.facet().below('entries')}`,
+          );
+        case '/delete':
+          this.ctx.facets.delete('child');
+          return new Response('gone');
+        case '/replace':
+          this.ctx.facets.delete('child');
+          return new Response(await this.facet().append(url.searchParams.get('a')));
+        case '/delete-and-forget-all':
+          this.ctx.facets.delete('child');
+          await this.ctx.storage.deleteAll();
+          return new Response('gone');
+        case '/delete-undone':
+          try {
+            this.ctx.storage.transactionSync(() => {
+              this.ctx.facets.delete('child');
+              throw new Error('changed my mind');
+            });
+          } catch {}
+          return new Response('still there');
         case '/throw':
           // A throwing critical section resets the parent and its facets.
           await this.ctx.blockConcurrencyWhile(async () => {

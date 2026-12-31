@@ -9,6 +9,7 @@
 //! these tests rely on; they also call it directly so a release build still
 //! checks the final state.
 
+use cello_logic::lease_life::LeaseClock;
 use cello_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId};
 use cello_logic::{
     on_event, pressure, CasGuard, CasOutcome, Channel, Config, Effect, Event, Failure,
@@ -21,6 +22,7 @@ use std::collections::{BTreeMap, VecDeque};
 const NOW_MS: u64 = 1_800_000_000_000;
 const MONO_MS: u64 = 1_000;
 const TTL_MS: u64 = 10_000;
+const GAP_MS: u64 = 500;
 
 fn config(max_resident: usize) -> Config {
     Config {
@@ -42,6 +44,13 @@ fn config(max_resident: usize) -> Config {
         pressure: pressure::PressureConfig::from_limits(None, Some(0)),
     }
 }
+
+/// The clock in the lease of another node, "n1".
+const PEER_CLOCK: LeaseClock = LeaseClock {
+    id: 9,
+    until_ms: 500_000,
+    for_ms: TTL_MS,
+};
 
 /// A shell that completes every effect immediately against an in-memory
 /// ownership table, except those `hold` selects, which it keeps unanswered.
@@ -84,9 +93,20 @@ impl Shell {
                 generation: "g1".into(),
                 resume_generation: None,
                 ttl_ms: TTL_MS,
+                gap_ms: GAP_MS,
+                clock_id: 1,
             },
         });
         assert!(self.state.node_authoritative());
+    }
+
+    fn hears_the_peer_clock_at(&mut self, said_ms: u64) {
+        self.send(Event::PeerClockHeard {
+            node: "n1".into(),
+            clock: PEER_CLOCK.id,
+            said_ms,
+            heard_mono_ms: MONO_MS,
+        });
     }
 
     fn send(&mut self, event: Event) -> Vec<Effect> {
@@ -1390,6 +1410,7 @@ fn a_takeover_seals_a_lease_that_never_opened_a_log() {
         )
     });
     shell.start();
+    shell.hears_the_peer_clock_at(PEER_CLOCK.until_ms);
     shell.owners.insert(
         "c".into(),
         OwnerRecord {
@@ -1413,6 +1434,7 @@ fn a_takeover_seals_a_lease_that_never_opened_a_log() {
             node: "n1".into(),
             addr: "n1".into(),
             expires_ms: NOW_MS - 1,
+            clock: PEER_CLOCK,
             peer_protocol: 1,
             generation: "g1".into(),
             log_state: None,
@@ -1436,6 +1458,125 @@ fn a_takeover_seals_a_lease_that_never_opened_a_log() {
                 epoch: 4,
                 takeover: true,
                 ..
+            }
+        )),
+        "{effects:?}"
+    );
+}
+
+/// The lease of "n1" as this node reads it, by its wall clock long over.
+fn read_expired_lease(
+    shell: &mut Shell,
+    clock: LeaseClock,
+    log_state: Option<cello_logic::log_tier::LogState>,
+) -> Vec<Effect> {
+    let Some(Effect::ReadNodeLease { op, .. }) = shell.held.pop() else {
+        panic!("expected a lease read: {:?}", shell.held);
+    };
+    shell.send(Event::NodeLeaseRead {
+        op,
+        now_ms: NOW_MS,
+        result: Ok(Some(NodeLeaseRecord {
+            node: "n1".into(),
+            addr: "n1".into(),
+            expires_ms: NOW_MS - 60_000,
+            clock,
+            peer_protocol: 1,
+            generation: "g1".into(),
+            log_state,
+            etag: "lease-n1".into(),
+        })),
+    })
+}
+
+fn shell_that_asks_for_a_cell_of_n1() -> Shell {
+    let mut shell = Shell::new(2, |effect| {
+        matches!(
+            effect,
+            Effect::ReadNodeLease { .. } | Effect::RecoverNodeLog { .. }
+        )
+    });
+    shell.start();
+    shell.owners.insert(
+        "c".into(),
+        OwnerRecord {
+            node: Some("n1".into()),
+            epoch: 3,
+            etag: "owned".into(),
+        },
+    );
+    shell
+}
+
+fn ask(shell: &mut Shell) {
+    shell.send(Event::RequestAt {
+        request: 1,
+        cell: "c".into(),
+        now_mono_ms: MONO_MS,
+    });
+}
+
+/// This node's wall clock jumped ahead, so every lease in the fleet looks
+/// over. Fail-before: the claim followed at once, and the owner went on
+/// answering reads from a state its successor had already replaced. A sealed
+/// log is no excuse: it stops the owner's writes, not its reads.
+#[test]
+fn a_wall_clock_alone_takes_nothing_over() {
+    for log_state in [None, Some(cello_logic::log_tier::LogState::Sealed)] {
+        let mut shell = shell_that_asks_for_a_cell_of_n1();
+        ask(&mut shell);
+        let effects = read_expired_lease(&mut shell, PEER_CLOCK, log_state);
+        let due = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ScheduleTimer {
+                    timer: Timer::OwnerLogRecoveryRetry { .. },
+                    at_mono_ms,
+                } => Some(*at_mono_ms),
+                _ => None,
+            })
+            .expect("waits for the proof");
+        assert!((MONO_MS + TTL_MS..MONO_MS + TTL_MS + 100).contains(&due));
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RecoverNodeLog { .. } | Effect::CasOwner { .. }
+            )),
+            "nothing proves the owner stopped: {effects:?}"
+        );
+        // Untouched for a whole lease: now it is over.
+        let timer = shell.timers.pop().expect("the wait is armed");
+        assert!(matches!(timer, Timer::OwnerLogRecoveryRetry { .. }));
+        shell.send(Event::TimerFired {
+            timer,
+            now_ms: NOW_MS,
+            now_mono_ms: due,
+        });
+        let effects = read_expired_lease(&mut shell, PEER_CLOCK, log_state);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RecoverNodeLog { .. } | Effect::CasOwner { .. }
+            )),
+            "the owner is gone: {effects:?}"
+        );
+    }
+}
+
+/// The same jump, and the owner has said what its own clock reads: it is alive
+/// with most of its lease left, so the request goes there without a wait.
+#[test]
+fn a_peer_known_to_be_alive_is_routed_to_whatever_the_wall_clock_says() {
+    let mut shell = shell_that_asks_for_a_cell_of_n1();
+    shell.hears_the_peer_clock_at(PEER_CLOCK.until_ms - TTL_MS + 1_000);
+    ask(&mut shell);
+    let effects = read_expired_lease(&mut shell, PEER_CLOCK, None);
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Complete {
+                request: 1,
+                result: Ok(cello_logic::Route::Remote { .. }),
             }
         )),
         "{effects:?}"
@@ -1887,7 +2028,7 @@ fn a_write_at_a_verified_position_releases_without_a_new_read() {
 /// core never claims a cell — and never runs the takeover interlock — while
 /// the owner is alive. A single-cell takeover from a live donor is refused
 /// here, not folded: the fold only runs after whole-session recovery fences
-/// the donor (see `NodeLogManager::{recover_serial, fold_cell}`). Fail-before:
+/// the donor (see `NodeLogManager::recover_serial`). Fail-before:
 /// claiming on a live lease routes `Local` (or emits `RecoverNodeLog`) here.
 #[test]
 fn a_live_matching_owner_lease_routes_remote_without_a_claim() {
@@ -1916,6 +2057,7 @@ fn a_live_matching_owner_lease_routes_remote_without_a_claim() {
             node: "n1".into(),
             addr: "n1".into(),
             expires_ms: NOW_MS + TTL_MS,
+            clock: Default::default(),
             peer_protocol: 1,
             generation: "g1".into(),
             log_state: None,
@@ -2013,6 +2155,7 @@ fn a_zero_capacity_node_hands_a_dead_owners_cell_to_a_peer() {
         )
     });
     shell.start();
+    shell.hears_the_peer_clock_at(PEER_CLOCK.until_ms);
     shell.owners.insert(
         "c".into(),
         OwnerRecord {
@@ -2038,6 +2181,7 @@ fn a_zero_capacity_node_hands_a_dead_owners_cell_to_a_peer() {
             node: "n1".into(),
             addr: "n1".into(),
             expires_ms: NOW_MS - 1,
+            clock: PEER_CLOCK,
             peer_protocol: 1,
             generation: "g1".into(),
             log_state: Some(cello_logic::log_tier::LogState::Sealed),
@@ -2069,6 +2213,7 @@ fn a_zero_capacity_node_hands_a_dead_owners_cell_to_a_peer() {
         result: Ok(vec![cello_logic::CapacityPeer {
             node: "n2".into(),
             addr: "n2".into(),
+            probe_public_key: String::new(),
             expires_ms: NOW_MS + TTL_MS,
             peer_protocol: 1,
             sampled_ms: NOW_MS,
@@ -3882,4 +4027,214 @@ fn load_sampled_prunes_capacity_shed_and_cancelled_queued_cells() {
         "cancelled queued activation must not be retained by stale queued_generation"
     );
     shell.state.validate().expect("state invariant");
+}
+
+/// A write whose proof or ownership answer is acted on `late_ms` after the last
+/// renewal, by a process that stood still in between. The clocks come with the
+/// event, the answer itself carries no time.
+fn release_of_a_write_answered_late(source: ProofSource, wall_late_ms: u64, mono_late_ms: u64) {
+    let mut shell = Shell::new(2, |effect| {
+        matches!(
+            effect,
+            Effect::AwaitDurable { .. } | Effect::VerifyOwnership { .. }
+        )
+    });
+    shell.start();
+    let routed = shell.send(Event::RequestAt {
+        request: 1,
+        cell: "a".into(),
+        now_mono_ms: MONO_MS,
+    });
+    assert!(routed
+        .iter()
+        .any(|effect| matches!(effect, Effect::Complete { result: Ok(_), .. })));
+    shell.send(Event::OutputAt {
+        request: 1,
+        channel: Channel::Response,
+        position: Some(1),
+        observed: None,
+        epoch: None,
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::AwaitDurable { op, .. }) = shell.held.pop() else {
+        panic!("the write waits for its proof");
+    };
+    let proof = Event::DurableReached {
+        op,
+        result: Ok(1),
+        source,
+    };
+    let answer = match source {
+        ProofSource::Fleet => proof,
+        ProofSource::Bucket => {
+            shell.send(proof);
+            let Some(Effect::VerifyOwnership { op, .. }) = shell.held.pop() else {
+                panic!("a bucket proof waits for its ownership read");
+            };
+            Event::OwnershipVerified { op, result: Ok(()) }
+        }
+    };
+    let effects = cello_logic::on_event_at(
+        &mut shell.state,
+        NOW_MS + wall_late_ms,
+        MONO_MS + mono_late_ms,
+        answer,
+    );
+    let released = effects.iter().find_map(|effect| match effect {
+        Effect::Release { result, .. } => Some(*result),
+        _ => None,
+    });
+    let lapsed = wall_late_ms.max(mono_late_ms) >= TTL_MS;
+    if lapsed {
+        assert_eq!(released, Some(Err(RequestError::NodeFenced)));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Halt { .. })));
+        assert!(shell.state.is_fenced());
+    } else {
+        assert_eq!(released, Some(Ok(())));
+        assert!(shell.state.node_authoritative());
+    }
+    let taken = shell
+        .state
+        .probes()
+        .any(|(probe, count)| probe == Probe::GateAnswerAfterLease && count == 1);
+    assert_eq!(taken, lapsed);
+}
+
+/// The successor may have taken the cell over meanwhile, and with every
+/// follower gone it may have declared this very write lost. Found by the model
+/// that we check this code with, first described for the ownership answer in
+/// meln1k/cellDST ("An ownership answer after a lapsed lease refuses").
+#[test]
+fn an_answer_acted_on_after_the_lease_ran_out_acknowledges_nothing() {
+    for source in [ProofSource::Fleet, ProofSource::Bucket] {
+        release_of_a_write_answered_late(source, 0, 0);
+        release_of_a_write_answered_late(source, TTL_MS - 1, TTL_MS - 1);
+        release_of_a_write_answered_late(source, TTL_MS, TTL_MS);
+        release_of_a_write_answered_late(source, 60_000, 60_000);
+        // A suspended VM: its monotonic clock stood still, the wall clock says it.
+        release_of_a_write_answered_late(source, 60_000, 1);
+    }
+}
+
+/// A wall clock that jumps ahead and is set right again takes authority away
+/// only while it is wrong.
+#[test]
+fn authority_returns_once_the_wall_clock_is_right_again() {
+    let mut shell = Shell::new(2, |_| false);
+    shell.start();
+    let quiet = || Event::CellsBusy {
+        cells: Vec::new(),
+        now_mono_ms: MONO_MS,
+    };
+    cello_logic::on_event_at(&mut shell.state, NOW_MS + 60_000, MONO_MS + 1, quiet());
+    assert!(!shell.state.node_authoritative());
+    cello_logic::on_event_at(&mut shell.state, NOW_MS + 2, MONO_MS + 2, quiet());
+    assert!(shell.state.node_authoritative());
+}
+
+/// A request can start under a live lease and reach its output after it ran
+/// out. A reader that waits for no proof has nothing else that would stop it:
+/// a successor can have written since.
+#[test]
+fn an_output_reached_after_the_lease_ran_out_is_refused() {
+    for (observed, late_ms) in [(None, 0), (None, TTL_MS), (Some(1), TTL_MS)] {
+        let mut shell = Shell::new(2, |_| false);
+        shell.start();
+        shell.send(Event::RequestAt {
+            request: 1,
+            cell: "a".into(),
+            now_mono_ms: MONO_MS,
+        });
+        let effects = shell.send(Event::OutputAt {
+            request: 1,
+            channel: Channel::Response,
+            position: None,
+            observed,
+            epoch: None,
+            now_mono_ms: MONO_MS + late_ms,
+        });
+        let results = effects.iter().filter_map(|effect| match effect {
+            Effect::Release { result, .. } => Some(*result),
+            _ => None,
+        });
+        let expected = if late_ms < TTL_MS {
+            Ok(())
+        } else {
+            Err(RequestError::NodeFenced)
+        };
+        assert_eq!(results.collect::<Vec<_>>(), [expected]);
+    }
+}
+
+/// A reader waits for the proof of the write it saw. When that proof fails,
+/// what it saw may be gone, so it gets no answer either.
+#[test]
+fn a_reader_behind_a_write_shares_its_failed_proof() {
+    for source in [ProofSource::Fleet, ProofSource::Bucket] {
+        let mut shell = bucket_gate_shell();
+        shell.start();
+        open_gated_writes(&mut shell, &[1]);
+        shell.send(Event::RequestAt {
+            request: 2,
+            cell: "a".into(),
+            now_mono_ms: MONO_MS,
+        });
+        shell.send(Event::OutputAt {
+            request: 2,
+            channel: Channel::Response,
+            position: None,
+            observed: Some(1),
+            epoch: None,
+            now_mono_ms: MONO_MS,
+        });
+        let effects = shell.send(Event::DurableReached {
+            op: held_gate_op_for_position(&shell.held, 1),
+            result: Err(Failure::Definite),
+            source,
+        });
+        for request in [1, 2] {
+            assert!(
+                effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Release { request: r, result: Err(RequestError::DurabilityUnproven), .. } if *r == request
+                )),
+                "request {request} is refused: {effects:?}"
+            );
+        }
+        shell.state.validate().expect("state invariant");
+    }
+}
+
+/// A renewal that lands after the lease it extends gives nothing back, even
+/// though the record it wrote is valid: a peer was entitled to take over in
+/// between.
+#[test]
+fn a_renewal_that_lands_after_the_lease_ran_out_is_no_authority() {
+    for (late_ms, holds) in [(TTL_MS - 1, true), (TTL_MS, false)] {
+        let mut shell = Shell::new(4, |_| false);
+        shell.start();
+        shell.hold = |effect| matches!(effect, Effect::CasNodeLease { .. });
+        renew_lease(&mut shell, MONO_MS + TTL_MS / 3);
+        let Some(Effect::CasNodeLease { op, record, .. }) = shell.held.pop() else {
+            panic!("the renew timer issues one lease CAS");
+        };
+        // Peers wait for the gap on top of the time this node serves.
+        assert_eq!(record.clock.for_ms, TTL_MS + GAP_MS);
+        assert_eq!(
+            record.clock.until_ms,
+            MONO_MS + TTL_MS / 3 + TTL_MS + GAP_MS
+        );
+        let effects = shell.send(Event::NodeLeaseCasCompleted {
+            op,
+            now_mono_ms: MONO_MS + late_ms,
+            result: Ok(LeaseCasOutcome::Applied {
+                etag: "renewed".into(),
+            }),
+            stamped_log_state: None,
+        });
+        assert_eq!(shell.state.node_authoritative(), holds);
+        assert_eq!(shell.state.is_fenced(), !holds, "{effects:?}");
+    }
 }

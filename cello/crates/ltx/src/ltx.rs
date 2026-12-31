@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 //! ltx.rs — LTX (Lite Transaction) file reader/writer + CRC64-ISO checksums.
 //!
 //! Ported from ltx@v0.5.2 `ltx.go`, `checksum.go`, `encoder.go`, `decoder.go`
@@ -6,8 +7,8 @@
 //!
 //! The reader decodes a complete LTX file with either v0.5.2 LZ4 blocks or the
 //! older LZ4 frames. It verifies the CRC64-ISO file checksum and the rolling
-//! snapshot checksum. The v0.5.2 writer emits exact upstream bytes, while the
-//! default writer preserves the legacy layout during the staged rollout.
+//! snapshot checksum. The v0.5.2 writer emits exact upstream bytes. Cello writes
+//! the older layout, which has a checksum per page.
 
 use crate::error::{Error, Result};
 use crate::{Checksum, Pos, CHECKSUM_FLAG, TXID};
@@ -401,6 +402,20 @@ pub fn decode_file(bytes: &[u8]) -> Result<DecodedFile> {
     decode_file_inner(bytes, false).map(|(file, _)| file)
 }
 
+/// Whether `bytes` are the file of exactly these transactions, and undamaged:
+/// its checksum covers the header and every page. Whoever reads a file from a
+/// disk or gets it from another node asks this before it passes it on.
+///
+/// Returns that checksum. Compare it and not the bytes to tell whether two
+/// files are the same: a few bits of an LZ4 frame mean nothing.
+pub fn check_file(bytes: &[u8], min_txid: TXID, max_txid: TXID) -> Result<Checksum> {
+    let file = decode_file(bytes)?;
+    if (file.header.min_txid, file.header.max_txid) != (min_txid, max_txid) {
+        return Err(Error::LTXCorrupted);
+    }
+    Ok(file.trailer.file_checksum)
+}
+
 /// Decodes a complete LTX file and retains each decompressed page.
 pub(crate) fn decode_file_with_pages(bytes: &[u8]) -> Result<(DecodedFile, DecodedPages)> {
     decode_file_inner(bytes, true)
@@ -482,11 +497,10 @@ pub fn decode_database_image(bytes: &[u8]) -> Result<Vec<u8>> {
 
 // ── Encoder (round-trip; byte-fidelity vs the real binary is D1's job) ────────
 
-/// Encodes a complete LTX file with the legacy LZ4 frame representation.
-///
-/// This function preserves the current cello write format during the staged
-/// v0.5.2 reader rollout. [`decode_file`] accepts this representation and the
-/// v0.5.2 block representation.
+/// Encodes a complete LTX file with the older LZ4 frame representation, the one
+/// cello writes: it has a checksum per page, and every LTX version reads it.
+/// [`decode_file`] accepts this representation and the v0.5.2 block
+/// representation.
 pub fn encode_file(
     header: &Header,
     pages: &[(u32, Vec<u8>)],

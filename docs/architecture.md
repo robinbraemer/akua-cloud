@@ -25,7 +25,7 @@ akua and cello are two processes, so that one can restart or crash without the o
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/on-top-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="images/on-top-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="images/on-top-dark.svg">
-  <img width="100%" src="images/on-top.svg" alt="A row of machines is the ground. On it stand your app and a database, drawn solid, because they work today. A private network, a front door, containers and Kubernetes have dashed lines, because they are still coming.">
+  <img width="100%" src="images/on-top.svg" alt="A row of machines is the ground. On it stand your app and a database, drawn solid, because they work today. A private network and Kubernetes are pale: they ran in an experiment. A public entrance and containers have dashed lines, because they are coming.">
 </picture>
 </p>
 
@@ -83,7 +83,7 @@ The other machine first adds the writes it kept as a copy, then continues. Reque
 
 **Does it still accept writes when only one is left?** Yes. In [our test](status.md#measurements) orders went on after the pause. There is no second machine to hold a copy now, so each write waits until the bucket has it. That should make it slower, but we have not measured by how much. Until the other one is back, nothing else may fail.
 
-**What is where?** With several machines, the bucket holds everything: the code of your apps, their settings, all data, and who owns what. The disk of each machine holds a working copy of the objects that live there, and the newest writes of its neighbour until they have reached the bucket. On a single Mac there is no bucket, and everything is on its disk.
+**What is where?** With several machines, the bucket holds the code of your apps, their settings, who owns what, and all data except the newest writes. The disk of each machine holds a working copy of the objects that live there, and the newest writes of its neighbour until they have reached the bucket. On a single Mac there is no bucket, and everything is on its disk.
 
 No machine leads. Today the lease and the count are in the bucket, which is why it must support conditional writes. The price: without the bucket the machines do not dare to continue. See [about the bucket](guides/machines.md#about-the-bucket).
 
@@ -129,4 +129,4 @@ A machine is its key, not its address. If its IP changes, it tells the others.
 3. **Any machine may go at any time.** So the base has no volumes.
 4. **What nobody needs does not run.**
 5. **Everything is closed until somebody opens it.**
-6. **It runs without us.** No account, no call home.
+6. **It runs without us.** No account, and akua does not call home. [The wrangler of your project does](security.md#where-your-data-is).

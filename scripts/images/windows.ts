@@ -19,6 +19,7 @@ export const pane = (
   s: number,
   stage: Stage = "today",
   h = 78,
+  size = 13,
 ) => {
   const b = WIDE,
     now = stage === "today",
@@ -27,7 +28,7 @@ export const pane = (
     x,
     y + 6,
     z + h * s,
-    `<g transform="scale(${s})">${rect(0, 0, b, 21, c.blue, 0, now ? "" : `opacity="${tried ? 0.24 : 0.12}"`)}${[0, 1, 2].map((i) => dot(8 + i * 6.2, 10.5, 1.8, now ? "#ffffff" : c.blue, 'opacity=".75"')).join("")}${write(name, 30, 14.8, 13, now ? "#ffffff" : deep(c), "i6")}${content(c)}</g>`,
+    `<g transform="scale(${s})">${rect(0, 0, b, 21, c.blue, 0, now ? "" : `opacity="${tried ? 0.24 : 0.12}"`)}${[0, 1, 2].map((i) => dot(8 + i * 6.2, 10.5, 1.8, now ? "#ffffff" : c.blue, 'opacity=".75"')).join("")}${write(name, 30, 10.2 + size * 0.35, size, now ? "#ffffff" : deep(c), "i6")}${content(c)}</g>`,
   );
   if (now) return box(c, x, y, z, b * s, 6, h * s, { front: c.card, side: c.blueSide, top: c.blueTop, edge: c.blue, highlight: "" }) + face;
   const edge = [at(x, y + 6, z), at(x + b * s, y + 6, z), at(x + b * s, y + 6, z + h * s), at(x, y + 6, z + h * s)];
@@ -123,6 +124,11 @@ export const rows =
     rect(5, 40, 116, 15, tint(c), 3) +
     write(answer, 8, 51, 9.6, deep(c), "i6") +
     write(more, 8, 67.5, 9.6, c.ink, "i5");
+/** The same for a phone: two short lines, large. */
+export const brief =
+  (first: string, second: string): Content =>
+  (c) =>
+    rect(5, 25, 116, 24, tint(c), 3) + write(first, 9, 43, 17, deep(c), "i6") + write(second, 9, 68, 17, c.ink, "i5");
 const bubble = (c: Look, x: number, y: number, b: number, own: boolean, text: readonly string[]) =>
   rect(x, y, b, 8 + text.length * 11, own ? c.blue : tint(c), 6) +
   text.map((t, i) => write(t, x + 6, y + 13 + i * 11, 8.6, own ? "#ffffff" : c.ink, "i5")).join("");

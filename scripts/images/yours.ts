@@ -1,6 +1,6 @@
 // Two pictures about changing your cloud: the three layers, and three windows one after another.
 import { at, box, floor, group, led, line, n, onFront, picture, rect, width, write, type Look } from "./kit";
-import { asked, changed, chat, pane, quiet, rows, sales, shop, shown, sign, TRIED, type Content, type Stage } from "./windows";
+import { asked, brief, changed, chat, pane, quiet, rows, sales, shop, shown, sign, TRIED, type Content, type Stage } from "./windows";
 
 const spot = (x: number, y: number, rx: number, ry: number) => {
   const [a, b] = at(x, y);
@@ -9,8 +9,8 @@ const spot = (x: number, y: number, rx: number, ry: number) => {
 
 const B = 700,
   T = 150;
-const row = (c: Look, list: readonly (readonly [string, Content, Stage?])[]) =>
-  list.map(([name, inside, stage], i) => pane(c, 20 + i * 228, 62, 0, name, inside, 1.62, stage)).join("");
+const row = (c: Look, list: readonly (readonly [string, Content, Stage?])[], size = 13) =>
+  list.map(([name, inside, stage], i) => pane(c, 20 + i * 228, 62, 0, name, inside, 1.62, stage, 78, size)).join("");
 const people3 = [
   ["shop", shop],
   ["team chat", chat],
@@ -20,6 +20,11 @@ const managing = [
   ["releases", rows("New version?", "Show Ana first.", "Live after a yes."), "tried"],
   ["access", rows("Who may do what?", "Ana: everything.", "Agent: the shop."), "coming"],
   ["scaling", rows("Getting busy?", "Add a server.", "Quiet? Remove it."), "coming"],
+] as const;
+const managingBrief = [
+  ["releases", brief("Ana first,", "then live."), "tried"],
+  ["access", brief("Ana: all.", "Agent: shop."), "coming"],
+  ["scaling", brief("Busy? Add", "a server."), "coming"],
 ] as const;
 const slab = (c: Look, h: number) => floor(c, 0, 0, B, T, h);
 const blueSlab = (c: Look) =>
@@ -31,15 +36,17 @@ const blueSlab = (c: Look) =>
     edge: c.blue,
     highlight: "",
   });
-const base = (c: Look) =>
+const base = (c: Look, phone: boolean) =>
   slab(c, 62) +
-  ["run code", "keep data", "connect machines"]
+  ["run code", "keep data", phone ? "connect" : "connect machines"]
     .map((text, i) =>
       onFront(
         (i * B) / 3,
         T,
         0,
-        (i ? rect(-0.5, 0, 1, 62, c.lo) : "") + led(c, 20, 32, true, 3.4) + write(text, 36, 38.5, 18.5, c.ink, "i6"),
+        (i ? rect(-0.5, 0, 1, 62, c.lo) : "") +
+          led(c, 20, 32, true, 3.4) +
+          write(text, 36, phone ? 40.5 : 38.5, phone ? 27 : 18.5, c.ink, "i6"),
       ),
     )
     .join("");
@@ -84,12 +91,12 @@ const says = (c: Look, i: number, x: number, y: number, g: number) => {
     (i === 1 ? sign(c, x, y + g * 4.55, g * 0.62, "tried", [TRIED]) + sign(c, x, y + g * 5.5, g * 0.62, "coming", ["coming"]) : "")
   );
 };
-const stack = (c: Look, x: number, y: readonly [number, number, number], s: number, posts1: number, posts2: number) =>
+const stack = (c: Look, x: number, y: readonly [number, number, number], s: number, posts1: number, posts2: number, phone = false) =>
   group(x, y[1], posts(c, posts2), s) +
-  group(x, y[2], spot(350, 90, 460, 100) + base(c), s) +
+  group(x, y[2], spot(350, 90, 460, 100) + base(c, phone), s) +
   group(x, y[0], posts(c, posts1), s) +
-  group(x, y[1], spot(350, 80, 520, 130) + blueSlab(c) + row(c, managing), s) +
-  group(x, y[0], slab(c, 14) + row(c, people3), s);
+  group(x, y[1], spot(350, 80, 520, 130) + blueSlab(c) + row(c, phone ? managingBrief : managing, phone ? 17 : 13), s) +
+  group(x, y[0], slab(c, 14) + row(c, people3, phone ? 17 : 13), s);
 export const layers = {
   wide: (c: Look) =>
     picture(
@@ -108,7 +115,7 @@ export const layers = {
       1190,
       0,
       layersTitle,
-      stack(c, 50, [230, 640, 980], s, 420, 370) +
+      stack(c, 50, [230, 640, 980], s, 420, 370, true) +
         says(c, 0, 40, 62, 38) +
         write("Apps that manage your cloud", 40, 480, 38, c.name === "light" ? c.blue : c.blueTop, "i6", -0.02) +
         sign(c, 40, 524, 25, "tried", [TRIED]) +

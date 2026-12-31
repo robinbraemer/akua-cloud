@@ -41,7 +41,7 @@ import {
   type Look,
   type Point,
 } from "./kit";
-import { branches, chat, deep, growing, pane, people, quiet, sales, shop, sign, TRIED, WIDE } from "./windows";
+import { branches, chat, deep, growing, pane, people, quiet, sales, shop, sign, tint, TRIED, WIDE, type Stage } from "./windows";
 import { change, layers } from "./yours";
 
 const glow = (x: number, y: number, rx: number, ry: number) => {
@@ -107,15 +107,15 @@ const bigSwitch = (c: Look, x: number, y: number, b: number, t: number) => {
   );
 };
 
-const crowd = (c: Look, x: number, z: number, s: number, gap: number) => {
+const crowd = (c: Look, x: number, z: number, s: number, gap: number, size = 13) => {
   const step = WIDE * s + gap,
     up = z + 78 * s + gap;
   return (
-    pane(c, x + step / 2, 34, up, "access", people, s, "coming") +
-    pane(c, x + step * 1.5, 34, up, "scaling", growing, s, "coming") +
-    pane(c, x, 36, z, "shop", shop, s) +
-    pane(c, x + step, 36, z, "team chat", chat, s) +
-    pane(c, x + step * 2, 36, z, "orders", sales, s)
+    pane(c, x + step / 2, 34, up, "access", people, s, "coming", 78, size) +
+    pane(c, x + step * 1.5, 34, up, "scaling", growing, s, "coming", 78, size) +
+    pane(c, x, 36, z, "shop", shop, s, "today", 78, size) +
+    pane(c, x + step, 36, z, "team chat", chat, s, "today", 78, size) +
+    pane(c, x + step * 2, 36, z, "orders", sales, s, "today", 78, size)
   );
 };
 /** A low desk with a small computer, a plant and a mug. */
@@ -207,7 +207,7 @@ const hero = {
       floor(c, 0, 0, 552, 252) +
       glow(276, 50, 360, 100) +
       cloud(c, 4, 6, 0, shape, 24) +
-      crowd(c, 34, 122, 1.24, 9) +
+      crowd(c, 34, 122, 1.24, 9, 17) +
       wire(c, [
         [100, 150],
         [100, 166],
@@ -292,8 +292,8 @@ const numbers = (c: Look, xs: readonly number[], y: number, size: number, small:
         write(big, xs[i]!, y, size, i === 1 ? c.blue : c.ink, "i6", -0.035) + write(what, xs[i]! + 2, y + small * 1.75, small, quiet(c)),
     )
     .join("");
-const plugTitle =
-  "The Akua shark swims off with the power cord of a small computer, which is dark now. The guestbook that ran there carries on at the machine next to it. 4,563 orders confirmed, 0 missing afterwards, longest pause 6.2 seconds.";
+const RUN = "one run, two virtual machines";
+const plugTitle = `The Akua shark swims off with the power cord of a small computer, which is dark now. The app that ran there, orders, carries on at the machine next to it. 4,563 orders confirmed, 0 missing afterwards, longest pause 6.2 seconds: ${RUN}.`;
 const left = (c: Look, floorWidth: number, scale: number) =>
   floor(c, 0, 0, floorWidth, 236) +
   glow(floorWidth * 0.62, 100, 300, 115) +
@@ -316,29 +316,31 @@ const left = (c: Look, floorWidth: number, scale: number) =>
   ) +
   miniPc(c, 40, 100, 0, false) +
   server(c, 226, 74) +
-  app(c, 222, 122, 40, "guestbook", book(c, "still here"), 126, 92, scale);
+  app(c, 222, 122, 40, "orders", guests(c, ["4,561: a mug", "4,562: coffee", "4,563: a plant"]), 126, 92, scale);
 const failure = {
   wide: (c: Look) =>
     picture(
       c,
       1280,
-      590,
+      614,
       0,
       plugTitle,
       group(420, 184, left(c, 700, 1.15) + rack(c, 452, 76, 0, 188, 96, 0) + rack(c, 562, 76, 0, 188, 96, 1), 0.97) +
         thief(c, 58, 96, 0.98) +
-        numbers(c, [92, 520, 880], 512, 58, 21),
+        numbers(c, [92, 520, 880], 508, 58, 21) +
+        write(RUN, 94, 584, 18, quiet(c)),
     ),
   narrow: (c: Look) =>
     picture(
       c,
       720,
-      790,
+      826,
       0,
       plugTitle,
       group(62, 402, left(c, 560, 1.42) + rack(c, 440, 76, 0, 188, 96, 0), 0.92) +
         thief(c, 22, 90, 0.96) +
-        numbers(c, [46, 330, 500], 700, 66, 26, "missing"),
+        numbers(c, [46, 330, 500], 700, 66, 26, "missing") +
+        write(RUN, 48, 794, 24, quiet(c)),
     ),
 };
 
@@ -361,11 +363,12 @@ const database = (c: Look, cx: number, cy: number, r: number, h: number, z = 0) 
 const network = (c: Look, x: number, y: number) => {
   const p = [at(x + 14, y + 30, 26), at(x + 60, y + 30, 96), at(x + 104, y + 30, 34), at(x + 60, y + 30, 40)] as const;
   return (
-    dashed(line([p[0], p[1], p[2], p[0]], c.blue, 1.8) + [p[0], p[1], p[2]].map((q) => line([q, p[3]], c.blue, 1.8)).join("")) +
+    line([p[0], p[1], p[2], p[0]], c.blue, 1.8) +
+    [p[0], p[1], p[2]].map((q) => line([q, p[3]], c.blue, 1.8)).join("") +
     p
       .map(
         ([a, b], i) =>
-          `<circle cx="${n(a)}" cy="${n(b)}" r="${i === 3 ? 11 : 14}" fill="${c.card}" stroke="${c.blue}" stroke-width="1.8" stroke-dasharray="5 4"/>`,
+          `<circle cx="${n(a)}" cy="${n(b)}" r="${i === 3 ? 11 : 14}" fill="${tint(c)}" stroke="${c.blue}" stroke-width="1.8"/>`,
       )
       .join("")
   );
@@ -408,42 +411,45 @@ const ground = (c: Look, b: number, t: number, count: number) => {
     ).join("")
   );
 };
-const label = (c: Look, x: number, y: number, z: number, text: string, solid: boolean, size = 17.5) => {
+const label = (c: Look, x: number, y: number, z: number, text: string, stage: Stage, size = 17.5, down = 26) => {
+  const solid = stage === "today",
+    dash = stage === "coming" ? ' stroke-dasharray="5 4"' : "";
   const b = width(text, size, "i5") + size * 1.5,
     [a, d] = at(x, y, z);
   return (
-    line([[a, d], at(x, y, z - 26)], c.blue, 1.5, solid ? "" : 'stroke-dasharray="4 4"') +
+    line([[a, d], at(x, y, z - down)], c.blue, 1.5, dash) +
     rect(
       a - b / 2,
       d - size * 1.9,
       b,
       size * 1.9,
-      solid ? c.blue : c.card,
+      solid ? c.blue : stage === "tried" ? tint(c) : c.card,
       size,
-      solid ? "" : `stroke="${c.blue}" stroke-width="1.5" stroke-dasharray="5 4"`,
+      solid ? "" : `stroke="${c.blue}" stroke-width="1.5"${dash}`,
     ) +
     write(text, a - b / 2 + size * 0.75, d - size * 0.6, size, solid ? "#ffffff" : c.name === "light" ? c.blue : "#a9c2ff", "i5")
   );
 };
 const legend = (c: Look, x: number, y: number, size: number) => {
-  const h = size * 1.1,
-    next = x + h * 2.2 + width("works today", size, "i5") + size * 1.6;
+  const second = x + size * 3.8 + width("works today", size, "i5"),
+    third = second + size * 3.8 + width(TRIED, size, "i5");
   return (
-    rect(x, y - h * 0.82, h * 1.5, h, c.blue, 5) +
-    write("works today", x + h * 1.95, y, size, quiet(c), "i5") +
-    rect(next, y - h * 0.82, h * 1.5, h, c.card, 5, `stroke="${c.blue}" stroke-width="1.5" stroke-dasharray="5 4"`) +
-    write("coming", next + h * 1.95, y, size, quiet(c), "i5")
+    rect(x, y - size * 0.86, size * 1.7, size * 1.1, c.blue, 4) +
+    write("works today", x + size * 2.2, y, size, quiet(c), "i5") +
+    sign(c, second, y, size, "tried", [TRIED]) +
+    sign(c, third, y, size, "coming", ["coming"])
   );
 };
+const STAGES = ["today", "today", "tried", "coming", "coming", "tried"] as const;
 const topTitle =
-  "A row of machines is the ground. On it stand your app and a database, drawn solid, because they work today. A private network, a front door, containers and Kubernetes have dashed lines, because they are coming.";
+  "A row of machines is the ground. On it stand your app and a database, drawn solid, because they work today. A private network and Kubernetes are pale: they ran in an experiment. A public entrance and containers have dashed lines, because they are coming.";
 const onTopOf = {
   wide: (c: Look) => {
     const names = [
       ["Your app", 100, 94, 142],
       ["Database", 268, 92, 142],
       ["Private network", 426, 92, 146],
-      ["Front door", 573, 87, 170],
+      ["Public entrance", 573, 87, 170],
       ["Containers", 726, 91, 120],
       ["Kubernetes", 900, 91, 146],
     ] as const;
@@ -454,7 +460,7 @@ const onTopOf = {
       0,
       topTitle,
       more(c) +
-        legend(c, 798, 52, 18) +
+        legend(c, 700, 52, 18) +
         group(
           110,
           262,
@@ -465,8 +471,8 @@ const onTopOf = {
             network(c, 366, 62) +
             door(c, 534, 76) +
             containers(c, 662, 62) +
-            dashed(cubes(c, 846, 56)) +
-            names.map(([text, x, y, z], i) => label(c, x, y, z, text, i < 2)).join(""),
+            cubes(c, 846, 56) +
+            names.map(([text, x, y, z], i) => label(c, x, y, z, text, STAGES[i]!)).join(""),
           0.92,
         ),
     );
@@ -474,18 +480,18 @@ const onTopOf = {
   narrow: (c: Look) => {
     const names = [
       ["Network", 74, 90, 140],
-      ["Front door", 199, 83, 170],
+      ["Public entrance", 199, 83, 212],
       ["Containers", 334, 89, 124],
       ["Kubernetes", 478, 87, 146],
     ] as const;
     return picture(
       c,
       720,
-      930,
+      966,
       0,
       topTitle,
       more(c) +
-        legend(c, 46, 56, 25) +
+        legend(c, 40, 52, 22) +
         group(
           62,
           316,
@@ -493,19 +499,19 @@ const onTopOf = {
             glow(190, 90, 240, 90) +
             app(c, 50, 90, 0, "guestbook", book(c), 126, 92, 1.42) +
             database(c, 410, 92, 62, 122) +
-            label(c, 140, 96, 168, "Your app", true, 25) +
-            label(c, 410, 92, 166, "Database", true, 25),
+            label(c, 140, 96, 168, "Your app", "today", 25) +
+            label(c, 410, 92, 166, "Database", "today", 25),
           0.92,
         ) +
         group(
           62,
-          728,
+          764,
           ground(c, 560, 180, 3) +
             network(c, 14, 60) +
             door(c, 160, 72) +
             containers(c, 270, 60) +
-            dashed(cubes(c, 430, 52)) +
-            names.map(([text, x, y, z]) => label(c, x, y, z, text, false, 22)).join(""),
+            cubes(c, 430, 52) +
+            names.map(([text, x, y, z], i) => label(c, x, y, z, text, STAGES[i + 2]!, 22, text === "Public entrance" ? 56 : 26)).join(""),
           0.92,
         ),
     );
@@ -747,7 +753,7 @@ const dreams: readonly Dream[] = [
     title: "Kubernetes, as an app",
     text: "Start a cluster when you need one.",
     stage: "tried",
-    why: ["It passed 465 of the 467 official conformance", "tests. The other two need a second machine."],
+    why: ["On one server, not with akua yet: 465 of the 467", "official conformance tests passed."],
     draw: (c) => cubes(c, 68, 36),
   },
   {
@@ -758,23 +764,23 @@ const dreams: readonly Dream[] = [
     draw: twoNetworks,
   },
   {
-    title: "Yesterday's error, again",
-    text: "With the code and the data of that moment.",
+    title: "Undo a bad day",
+    text: "Put one database back to any earlier moment.",
     stage: "coming",
-    why: ["When an object moves, its old state is already", "kept for 30 days. A finer history is missing."],
+    why: ["Any moment of the last 30 days. So far, only the", "state from before an object moved is kept."],
     draw: (c) =>
       pane(
         c,
         36,
         62,
         0,
-        "yesterday",
+        "orders",
         (l) =>
-          write("order failed", 9, 40, 11, red(l), "m") +
+          write("all deleted", 9, 40, 11, red(l), "m") +
           rect(9, 52, 108, 3, l.faint, 1.5) +
           rect(9, 52, 66, 3, l.blue, 1.5) +
           dot(75, 53.5, 5, l.blue) +
-          write("play again", 9, 71, 10, deep(l), "i6"),
+          write("back to 5:58 pm", 9, 71, 10, deep(l), "i6"),
         1.36,
         "coming",
       ),
@@ -870,7 +876,7 @@ const inside = (W: number, H: number, x: number, y: number, scale: number, words
           database(c, 196, 74, 34, 74, h) +
           box(c, 272, 60, h, 66, 20, 98) +
           onFront(272, 80, h + 98, `<path d="M13 98V38a20 20 0 0 1 40 0V98" fill="${c.blue}"/>` + dot(45, 66, 3, "#ffffff")) +
-          label(c, 196, 74, h + 134, "Everything else: scripts", true, words * 0.86),
+          label(c, 196, 74, h + 134, "Everything else: scripts", "today", words * 0.86),
         scale,
       ),
   );

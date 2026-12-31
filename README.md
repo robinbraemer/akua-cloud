@@ -26,19 +26,19 @@ akua open    # see it in your browser
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/failure-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/failure-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/failure-dark.svg">
-  <img width="100%" src="docs/images/failure.svg" alt="The Akua shark swims off with the power cord of a small computer, which is dark now. The guestbook that ran there carries on at the machine next to it. 4,563 orders confirmed, 0 missing afterwards, longest pause 6.2 seconds.">
+  <img width="100%" src="docs/images/failure.svg" alt="The Akua shark swims off with the power cord of a small computer, which is dark now. The app that ran there, orders, carries on at the machine next to it. 4,563 orders confirmed, 0 missing afterwards, longest pause 6.2 seconds: one run, two virtual machines.">
 </picture>
 </p>
 
 Sharks almost never bite internet cables. People trip over them all the time. So we took one of two machines away while orders kept coming in: network off, programs killed, machine switched off.
 
-**And the data?** While two machines run, an order only counts as confirmed once both have it. So whichever one is left already holds everything, and there is nothing to restore. Switch the other one back on, and it joins again by itself.
+**And the data?** While two machines run, an order only counts as confirmed once both have it. If one goes, the other adds these newest orders to what is already in the bucket, and carries on. Switch the first one back on, and it joins again by itself.
 
 This was one run on two virtual machines, not a real power cut yet. If both go down at once, or a disk gets damaged, confirmed orders can still be lost today. [What happens in a failure](docs/architecture.md#a-failure) · [How we measured](docs/status.md#measurements)
 
 ## What you get
 
-**An app is a folder.** You write it the way you do for Cloudflare Workers. This is a whole one, next to one line of [settings](docs/getting-started.md#5-write-your-own). `akua deploy` puts it into your cloud, and only you can open it.
+**An app is a folder.** You write it the way you do for Cloudflare Workers. This is a whole one, next to one line of [settings](docs/getting-started.md#5-write-your-own). `akua deploy` puts it into your cloud. Nobody can open it from outside, but programs on the same machine can.
 
 ```js
 export default {
@@ -46,9 +46,11 @@ export default {
 };
 ```
 
-**Its data lives right next to it.** No database to set up, no connection string. We killed the program the hard way between two visits, and it went on counting.
+**Its data lives right next to it.** No database to set up, no connection string. We killed the program the hard way between two visits, and it went on counting. This is all the code. The settings look like [these](examples/guestbook/wrangler.jsonc), with other names.
 
 ```js
+import { DurableObject } from "cloudflare:workers";
+
 export class Counter extends DurableObject {
   visit() {
     const visits = (this.ctx.storage.kv.get("visits") ?? 0) + 1;
@@ -56,9 +58,16 @@ export class Counter extends DurableObject {
     return visits;
   }
 }
+
+export default {
+  async fetch(request, env) {
+    const visits = await env.COUNTER.getByName("page").visit();
+    return new Response(`Visit number ${visits}\n`);
+  },
+};
 ```
 
-**An app can serve the others.** Then it's a service, and you can write one before lunch. [Our database service](examples/database) is about ten lines of code, and it gives every app as many databases as it likes.
+**An app can serve the others.** Then it's a service, and you can write one before lunch. [Our database service](examples/database) is about ten lines of code, and it gives every app as many databases as it likes. Once one of them has a table for orders:
 
 ```js
 await env.DB.query("orders", "INSERT INTO orders (item) VALUES (?)", "one cloud");
@@ -69,6 +78,8 @@ await env.DB.query("orders", "INSERT INTO orders (item) VALUES (?)", "one cloud"
 ```sh
 akua --json   # what is running, whether a machine can fail, what to do next
 ```
+
+On a Mac it will suggest `akua invite`. Ignore that, it does not work there yet.
 
 All of this runs today.
 
@@ -87,7 +98,7 @@ There are only two things in it: a few primitives, and apps. The apps in the pic
 
 **The primitives** run code, keep data and connect machines. Everything leans on them, so there are few of them and they rarely change. Every machine has them all, and none is in charge.
 
-**Everything else is meant to be an app.** Some are for people: the shop, the team chat. Others will manage the cloud itself: who may do what, how a new version goes live, when to add a server. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> You will get simple ones that work from the start, and you will be able to change or replace each of them. [Look inside](docs/architecture.md)
+**Everything else is meant to be an app.** Some are for people: the shop, the team chat. Others will manage the cloud itself: who may do what, how a new version goes live, when to add a server. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> You will get simple ones for access and new versions, and an example for adding servers. You will be able to change or replace each of them. [Look inside](docs/architecture.md)
 
 ## One sentence is enough
 
@@ -106,7 +117,7 @@ Say you want to see every new version before your visitors do. You will tell you
 
 Two lines will change in one small app, and your whole cloud will behave differently. No feature request, no waiting for us.
 
-<img src="docs/images/tried.svg" alt="tried" height="18" align="absmiddle"> The app in the middle ran in an experiment. It showed a preview, waited for the yes, and only then went live, even though we killed it while it was waiting. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Still missing: the real switch to live, and a yes that only you can give.
+<img src="docs/images/tried.svg" alt="tried" height="18" align="absmiddle"> The app in the middle ran in an experiment. It noted a preview, waited for the yes, and only then noted the new version as live, even though we killed it while it was waiting. <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Still missing: the real preview, the real switch to live, and a yes that only you can give.
 
 ## What becomes possible
 
@@ -117,7 +128,7 @@ Most of this will not be part of akua. It will be apps: take one, change it, or 
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/possible-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/possible-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/possible-dark.svg">
-  <img width="100%" src="docs/images/possible.svg" alt="Four things your cloud could do. Your own GitHub (ran in an experiment): Push, and an app tests it and shows a preview. Every branch got its own preview, and main went live only after a yes. Kubernetes, as an app (ran in an experiment): Start a cluster when you need one. It passed 465 of the 467 official conformance tests. The other two need a second machine. Private networks (ran in an experiment): One for the shop, another for the office. Two networks with the same addresses shared two machines and stayed apart. Yesterday's error, again (coming): With the code and the data of that moment. When an object moves, its old state is already kept for 30 days. A finer history is missing.">
+  <img width="100%" src="docs/images/possible.svg" alt="Four things your cloud could do. Your own GitHub (ran in an experiment): Push, and an app tests it and shows a preview. Every branch got its own preview, and main went live only after a yes. Kubernetes, as an app (ran in an experiment): Start a cluster when you need one. On one server, not with akua yet: 465 of the 467 official conformance tests passed. Private networks (ran in an experiment): One for the shop, another for the office. Two networks with the same addresses shared two machines and stayed apart. Undo a bad day (coming): Put one database back to any earlier moment. Any moment of the last 30 days. So far, only the state from before an object moved is kept.">
 </picture>
 </p>
 
@@ -150,8 +161,8 @@ That is a whole cloud, with storage that survives a crash. akua asks for no acco
 | **A Mac and Linux machines** together | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> For now each is a cloud of its own |
 | **Several machines, no bucket** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Your own disks as the only storage. We are working on it now |
 | **A Raspberry Pi** | Nobody has tried it yet |
-| **Docker images** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Containers, as an app on top |
-| **Visitors from the internet** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> A public address. For now only you can open your apps |
+| **Containers** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> As an app on top. No Docker images today |
+| **Visitors from the internet** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> A public address. For now nobody gets in from outside. Programs on the same machine do |
 | **Passwords and API keys** for your apps | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> There is no safe place for them yet |
 | **A backup** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> One command. For now you [copy a folder](docs/guides/backup.md) on a Mac |
 
@@ -160,6 +171,7 @@ That is a whole cloud, with storage that survives a crash. akua asks for no acco
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
 - **Confirmed writes can still get lost** in a few cases we know. The worst two: two machines go down together, or the data on the disk of one gets damaged. [All of them](docs/status.md#known-limits).
 - **A machine that was once part of your cloud cannot be shut out.** [What that means](docs/security.md#known-gaps).
+- **Without the bucket, everything stops.** With several machines, if it is out of reach for more than about five seconds, your apps wait until it is back.
 - **The bucket is not encrypted yet.** With several machines, all your data is in there. Don't put in anything that must not leak.
 - **The program still speaks German.** We're on it.
 

@@ -18,13 +18,27 @@ akua deploy
 
 One plain JavaScript file needs neither.
 
+## A project from a template
+
+- **From [cloudflare/templates](https://github.com/cloudflare/templates):** take `observability` and `upload_source_maps` out of the wrangler file. All 41 templates have them (December 31, 2026), and akua refuses both.
+- **From `cf init`:** it writes a `cloudflare.config.ts`, which akua cannot read yet. Write a `wrangler.jsonc` next to it, with `name`, `main`, `compatibility_date` and your bindings.
+
+## A build command of your own
+
+If your wrangler file has `"build": { "command": … }`, that command does not find the tools of the project yet, and you see for example `esbuild: command not found`. Until this is fixed, name their folder:
+
+```sh
+cd my-app
+PATH="$PWD/node_modules/.bin:$PATH" akua deploy
+```
+
 ## Settings to take out first
 
 akua refuses what it does not know, so that nothing is missing without you noticing. These lines are common and stop a deploy:
 
 | In your wrangler file | Do this |
 | --- | --- |
-| `observability`, `workers_dev`, `preview_urls`, `routes`, `account_id`, `placement`, `minify`, `upload_source_maps` | Remove it. It has no meaning here yet |
+| `observability`, `upload_source_maps`, `workers_dev`, `preview_urls`, `routes`, `account_id`, `placement`, `minify` | Remove it. It has no meaning here yet |
 | `new_classes` in `migrations` | Write `new_sqlite_classes`. Every Durable Object here has SQLite |
 | Numbers or objects in `vars` | Write them as text, and use `JSON.parse` in your code |
 

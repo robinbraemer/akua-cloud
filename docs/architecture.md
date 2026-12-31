@@ -34,13 +34,11 @@ Teams, customers, isolation, renting machines, who may enter: all of these are t
 
 A Durable Object lives on exactly one machine at a time and has its own SQLite database on the disk there. Its answer is held back until its writes are stored:
 
-- **With two or more machines,** when another one has them on its disk.
-- **With one Linux machine,** when the storage outside has them. So each write waits for a round trip, which is slower.
+- **While two or more machines run,** when another one has them on its disk.
+- **While only one Linux machine runs,** when the storage outside has them. So each write waits for a round trip, which is slower.
 - **On a single Mac,** when they are on its disk. This includes the cache of the drive itself, which costs about 6 ms for each write one after another.
 
 **Today** several machines also share a bucket at R2 or S3. Finished files go there, and it is the referee that says which machine owns which object. **Next** the machines do both by themselves, and the bucket turns into a copy you may have. Your apps will not notice the difference.
-
-What nobody needs gives its memory back: after 2 minutes without a request and without open work, the JavaScript of an object leaves memory, and its database stays open on the disk. States that a newer one replaced are deleted after 30 days. [The details](#what-goes-by-itself).
 
 ## A request
 
@@ -49,7 +47,7 @@ What nobody needs gives its memory back: after 2 minutes without a request and w
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/request-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="images/request-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="images/request-dark.svg">
-  <img width="100%" src="images/request.svg" alt="Your machine carries the request through an encrypted link. Any machine of the cloud lets in only a key it knows. The door finds the app by its name. The app answers, and a write counts once a second machine has it.">
+  <img width="100%" src="images/request.svg" alt="Your machine carries the request through an encrypted link. Any machine of the cloud lets in only a key it knows. The door finds the app by its name. The app answers. A write goes to a second machine first, if one is running.">
 </picture>
 </p>
 
@@ -66,11 +64,11 @@ What nobody needs gives its memory back: after 2 minutes without a request and w
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/failure-steps-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="images/failure-steps-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="images/failure-steps-dark.svg">
-  <img width="100%" src="images/failure-steps.svg" alt="Every write is on two machines before it counts. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.">
+  <img width="100%" src="images/failure-steps.svg" alt="While both machines run, a write counts once both have it. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.">
 </picture>
 </p>
 
-Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. This keeps a machine that was only cut off, not dead, from writing to an object that has moved on. One [gap](status.md#known-limits) is known: a machine that was frozen for a while.
+Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. This keeps a machine that was only cut off, not dead, from writing to an object that has moved on. Two [gaps](status.md#known-limits) are known: a machine that was frozen for a while, and one whose clock is wrong.
 
 The other machine first adds the writes it kept as a copy, then continues. Requests that arrive in between wait.
 

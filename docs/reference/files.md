@@ -29,9 +29,6 @@
 | --- | --- |
 | Size of an app | 64 MB compressed |
 | Name of an app | 1 to 63 characters: `a` to `z`, digits and `-`, not at the beginning or end. `akua-door` is taken |
-| Open work of a Durable Object | 15 minutes for each piece, then it no longer keeps the object awake |
-| Idle Durable Object | leaves memory after 2 minutes |
-| Replaced states in the storage | deleted after 30 days |
 | An invitation | one hour, one machine |
 
-You cannot change these. The limits of cello itself, for example for a single value or a static file, are in [its own list](../../cello/website/docs/reference/limits.md).
+When objects fall asleep and old states are deleted: [what goes by itself](../architecture.md#what-goes-by-itself). You cannot change any of these. The limits of cello itself, for example for a single value or a static file, are in [its own list](../../cello/website/docs/reference/limits.md).

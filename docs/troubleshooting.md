@@ -22,7 +22,7 @@ First step for anything else: type `akua`. It says what runs and what to do.
 
 | Message | What it means | What to do |
 | --- | --- | --- |
-| `Hier liegt keine App` | No wrangler file in this folder | Go to the folder of the app, or name it: `akua deploy my-app` |
+| `Hier liegt keine App` | No wrangler file in this folder | Go to the folder of the app, or name it: `akua deploy my-app`. If there is a `cloudflare.config.ts`, [write one](guides/deploy.md#a-project-from-a-template) |
 | `Noch keine Cloud verbunden` | akua does not know where to send it | On a Mac `akua up` first. For Linux machines `akua deploy --server ADDRESS` |
 | `does not support these config keys: …` | A setting that cello does not know | Remove those lines. [Which ones, and why](guides/deploy.md#settings-to-take-out-first) |
 | `does not support these migration keys: new_classes` | Only SQLite objects exist here | Write `new_sqlite_classes` |
@@ -32,7 +32,8 @@ First step for anything else: type `akua`. It says what runs and what to do.
 | `has no service` for `ai` or `send_email` | There is no model and no mail server here | [Workers features](reference/workers.md#bindings) |
 | `muss erst gebaut werden` | TypeScript, or an import of another file | `bun add -d wrangler` in the project. It also needs a `package.json` |
 | `wrangler fehlt im Projekt` | There is a `package.json`, but no wrangler | `bun add -d wrangler` |
-| `Die App lässt sich nicht bauen` | wrangler could not build it | Its own message follows |
+| `Die App lässt sich nicht bauen` | wrangler could not build it | Its own message follows, at the end of a long text |
+| `command not found` inside of it, for example `esbuild` | The `build` command does not find the tools of the project | [One more word in front](guides/deploy.md#a-build-command-of-your-own) |
 | `Der Name "…" geht nicht` | Only `a` to `z`, digits and `-` | Change `name` |
 | `Die neue Version startet nicht` | Your code fails while loading | The reason follows, mostly a typing mistake or an error outside of a function |
 | `load carried script "…"` | A service your app binds to is not there | Deploy that service first |
@@ -49,7 +50,7 @@ First step for anything else: type `akua`. It says what runs and what to do.
 | `… gibt es hier nicht. Es gibt: …` | No app with this name | Take one from the list |
 | A page `Diese App gibt es nicht` | The same, in the browser | Take one from the list |
 | `Connection refused` from curl | `akua open` is not running | Start it, and keep it running |
-| `Not found`, but the file is there | Static files are not served by themselves | [One line of code](guides/deploy.md#static-files) |
+| `Not found`, but the file is there | A static file | [One line of code](guides/deploy.md#static-files) |
 | `Von einer fremden Seite geht das nicht` | Another website or a development server, such as `localhost:5173`, calls your app. The door refuses this, to protect your private apps | Serve the page from an app in the same cloud |
 | `Diese Adresse gibt es hier nicht` | The name does not end in `localhost` | Use `http://APP.localhost:4400` |
 | `Worker failed: …` with status 500 | Your code threw an error | The text says which. [Logs](guides/logs.md) |

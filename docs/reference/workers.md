@@ -22,7 +22,7 @@ What cello does not know stops the deploy, with the name of the setting. For the
 | `WorkerEntrypoint`, `ctx.waitUntil()`, `ctx.exports` | ✓ | |
 | `ctx.props` from a service binding | ✗ | Arrives empty |
 | `ctx.passThroughOnException()` | ✗ | Does nothing |
-| `email`, `tail` | ✗ | |
+| `email`, `tail` | ✗ | Accepted in your code without a word, but nothing calls them |
 | Python Workers | ✗ | |
 
 ## Bindings
@@ -36,11 +36,11 @@ What cello does not know stops the deploy, with the name of the setting. For the
 | `queues` | ✓ | Delay, retries, dead letter queue. No pull consumers |
 | `workflows` | ✓ | `step.do`, `step.sleep`, `step.waitForEvent`. Only in the app that declares it, no `script_name` |
 | `services` | ✓ | `fetch()`, and functions that return data. No streams, functions, `Response` or `RpcTarget` in either direction. The other app has to be there first |
-| `assets` | ✓ | Only through `env.ASSETS.fetch()`. By themselves the files answer 404, so `run_worker_first` and a site without a Worker are of no use yet. [What to do](../guides/deploy.md#static-files) |
+| `assets` | ✓ | Only through `env.ASSETS.fetch()`, not by themselves. [What to do](../guides/deploy.md#static-files) |
 | `worker_loaders` (Dynamic Workers) | ✓ | |
 | `artifacts` (Git) | ✓ | Creating and listing repositories. The address it returns is only reachable on the machine itself |
 | `vars` | ✓ | Text only, no numbers or objects |
-| `limits` | ✓ | Is accepted. Whether it holds, we have not tried |
+| `limits` | ✓ | `cpu_ms` stops an app that takes longer |
 | `version_metadata` | ✗ | cello wants `id`, `tag` and `timestamp` written in the file, so the usual form is refused |
 | `ai`, `send_email` | ○ | Only with a `service` of your own that does the work |
 | `containers` | ○ | Experimental, and only on a Mac with Docker so far. One image started there, another could not be stored. [Planned](../status.md#roadmap) |
@@ -75,7 +75,7 @@ What cello does not know stops the deploy, with the name of the setting. For the
 | `BroadcastChannel` | ✗ | |
 | `eval`, `new Function` | ✗ | As on Cloudflare |
 
-**Node.js with `nodejs_compat`:** `node:crypto`, `node:buffer`, `node:fs` (`/tmp`), `node:async_hooks` and `process.env` ✓. cello lists `assert`, `diagnostics_channel`, `events`, `os`, `path`, `stream`, `timers`, `url`, `util` and parts of `zlib` ○. All others, among them `node:http` and `node:net`, can be imported but fail when you call them ✗.
+**Node.js with `nodejs_compat`:** `node:crypto`, `node:buffer`, `node:fs` (`/tmp`), `node:async_hooks` and `process.env` ✓. cello lists `assert`, `diagnostics_channel`, `events`, `os`, `path`, `stream`, `util` and parts of `zlib` ○. `setTimeout` from `node:timers` and `parse` from `node:url` do not work, use the global `setTimeout` and `URL` ✗. All others, among them `node:http` and `node:net`, can be imported but fail when you call them ✗.
 
 ## Other settings in the wrangler file
 

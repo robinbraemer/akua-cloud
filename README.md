@@ -23,7 +23,7 @@ You write apps the way you do for Cloudflare Workers.
 
 ## Just add machines.
 
-**Start with one.** There is no download yet, so you build it once. For now this first machine is a Mac with Apple silicon, [Rust](https://rustup.rs) and the Xcode command line tools. The first build takes a while, because a JavaScript engine is part of it.
+**Start with one.** There is no download yet, so you build it once. For now this first machine is a Mac with Apple silicon, [Rust](https://rustup.rs) and the Xcode command line tools. The first build took us about seven minutes and 3 GB of disk, because a JavaScript engine is part of it.
 
 ```sh
 git clone git@github.com:robinbraemer/akua-cloud.git && cd akua-cloud
@@ -37,7 +37,7 @@ akua open guestbook
 
 That is a whole cloud, with storage that survives a crash. No account, no questions. [Getting started](docs/getting-started.md) goes on from here, up to an app of your own.
 
-**Add more when you want to.** Every machine runs the same program, and none of them is in charge. A new one joins with a single line that `akua invite` prints for you. With two, a write only counts once both have it. For now several machines need Linux and a storage bucket at R2 or S3, and a cloud that starts on a Mac stays on that Mac. [Step by step](docs/guides/machines.md).
+**Add more when you want to.** Every machine runs the same program, and none of them is in charge. A new one joins with a single line that `akua invite` prints for you. While two run, a write only counts once both have it. For now several machines need Linux and a storage bucket at R2 or S3, and a cloud that starts on a Mac stays on that Mac. [Step by step](docs/guides/machines.md).
 
 There is no home edition and no enterprise edition. It's meant to be the same thing at your desk and in the rack.
 
@@ -54,7 +54,7 @@ There is no home edition and no enterprise edition. It's meant to be the same th
 
 Sharks almost never bite internet cables. People trip over them all the time.
 
-So we took away one machine at a time while orders kept coming in: network off, programs killed, power off. Everything that had been confirmed was still there, and after a few seconds the other machine carried on. That was a cloud of two virtual machines on one computer. [How we measured](docs/status.md#measurements).
+So we took away one machine at a time while orders kept coming in: network off, programs killed, machine switched off. Everything that had been confirmed was still there, and after a few seconds the other machine carried on. That was a cloud of two virtual machines on one computer, and not a real power cut yet. [How we measured](docs/status.md#measurements).
 
 Afterwards there is nothing to repair. Switch the machine back on, and it joins again by itself.
 
@@ -103,7 +103,8 @@ Private networks, a front door for the public, containers and even Kubernetes ar
 **Before you rely on it:**
 
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
-- **Both machines at once is too many.** If two go down together, confirmed writes can be missing afterwards, even if both come back. [What we measured](docs/status.md#known-limits).
+- **Confirmed writes can still get lost** in two cases we know: two machines go down together, or the data on the disk of one gets damaged. [What we measured](docs/status.md#known-limits).
+- **A machine that was once part of your cloud cannot be shut out.** [What that means](docs/security.md#known-gaps).
 - **Several machines still need a bucket at R2 or S3.** What lies in it is not encrypted yet, so put nothing in there that must not leak. Doing without it is the [next step](docs/status.md#roadmap).
 - **The program still speaks German.** We're on it.
 

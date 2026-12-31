@@ -30,4 +30,4 @@ journalctl -u akua -f           # connections, invitations, deploys
 
 ## When an app throws
 
-The visitor gets status 500 with the text of the error. It is not in the log. Catch the error in your app and print it if you want to find it later.
+The visitor gets status 500 with the whole text of the error, also with a secret in it. It is not in the log. Catch the error in your app and print it if you want to find it later.

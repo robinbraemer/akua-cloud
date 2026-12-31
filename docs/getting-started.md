@@ -14,7 +14,7 @@ sh scripts/build.sh
 export PATH="$PWD/akua/target/release:$PATH"
 ```
 
-The first build takes a while, because a JavaScript engine is part of it. `JOBS=2 sh scripts/build.sh` leaves more of the computer to you. The result is one file, `akua/target/release/akua`. The `export` counts for this terminal only.
+The first build needs almost 3 GB of disk, because a JavaScript engine is part of it. It took 6 minutes 38 seconds on a busy Mac with 12 cores and `JOBS=2 sh scripts/build.sh`, which leaves more of the computer to you. The result is one file, `akua/target/release/akua`. The `export` counts for this terminal only.
 
 ## 2. Switch on your cloud
 
@@ -44,7 +44,7 @@ curl http://guestbook.localhost:4400 -d Ada     # ["Ada"]
 Kill the runtime the hard way, and look again:
 
 ```sh
-pkill -9 -f cloud/programm/cello
+pkill -9 -f ~/.config/akua-cloud/cloud/programm/cello
 curl --retry 9 --retry-all-errors http://guestbook.localhost:4400     # ["Ada"]
 ```
 

@@ -23,7 +23,7 @@ Each point but the last two has an automatic test that uses akua the way a perso
 
 | | |
 | --- | --- |
-| **Next** | **Storage on your own machines.** They keep all data and agree among themselves. R2 or S3 become a copy that you may have, always encrypted. **Taking a machine out in good order**, so that it hands over what it holds. **Growing from any machine**, also from the Mac you started on. |
+| **Next** | **Storage on your own machines.** They keep all data and agree among themselves. R2 or S3 become a copy that you may have, always encrypted. **Taking a machine out** with `akua host remove`: it hands over what it holds, and has no access any more. **Growing from any machine**, also from the Mac you started on. |
 | **Before real use** | Dangerous steps only with your fingerprint, and a second way on paper. Remove an app. Secrets. Rebuild everything from a copy, and go back to an earlier moment. Logs, metrics, warnings |
 | **What goes on top** | Scripts that run commands on machines and open connections between them. With these: a public entrance with your own domain and rules for who may enter, private networks, Postgres on the storage of the cloud, containers, Kubernetes. The whole cloud described in one file. Your own rules for who may deploy. Propose and approve versions |
 | **By itself** | Updates that nobody notices. A replacement for a lost machine, after you said yes. Machines at home without an open port |
@@ -37,8 +37,12 @@ An order, not a promise. There are no dates.
 
 **Data**
 
-- **If two machines go down together, confirmed writes can be missing, even if both return.** In our test 1,097 of 7,353 were gone after both had been off for 30 seconds, and `akua` said that all was well. The same can happen if both restart and cannot reach each other. When one machine failed while the other one ran, nothing was missing in any test. In development nothing is missing any more when both return (0 of 4,963, one run). If only one returns, writes can still be missing there, but `akua` says so. None of this is in this version yet.
-- **A machine that was frozen for a while,** for example a paused virtual machine, can confirm a write to an object that has moved on in the meantime. Fixed in development too, not in this version yet.
+- **If two machines go down together, confirmed writes can be missing, even if both return.** In our test 1,097 of 7,353 were gone after both had been off for 30 seconds, and `akua` said that all was well. The same can happen if both restart and cannot reach each other. In development nothing is missing any more when both return (0 of 4,963, one run). If only one returns, writes can still be missing there, but `akua` says so.
+- **If data on the disk of one machine gets damaged, confirmed writes can be missing, even though the other machine has them.** We caused it on purpose: on one of two machines we flipped a bit in the newest data of some objects, or deleted a piece of it, before it had reached the bucket, and had the objects opened again. 626 of 1,672 confirmed writes were missing, three objects could not be read, and `akua` said that all was well. This was a cello slightly newer than the one here. We have not measured this version, but it does not have the fix either, so expect the same. In development 0 of 4,517 were missing, in three runs.
+- **A Durable Object facet that an app deletes and creates again under the same name can lose writes without a word.** Seen in one test of a slightly newer cello, with an old facet that had already been saved to the bucket. A new name each time should avoid it, but we have not tried that.
+- **The clocks of all machines must be right.** With one clock 3 or 6 seconds ahead, readers got old values for a moment in 6 of 8 runs. No confirmed write was missing. This too was a slightly newer cello.
+- **A machine that was frozen for a while,** for example a paused virtual machine, can confirm a write to an object that has moved on in the meantime. If the other machine also loses its disk then, the write is gone. It can also answer with old values for a moment after it wakes up. The first is fixed in development, the second is not.
+- **None of these fixes is in this version yet.** When we switched off one machine and the data on the other was sound, no confirmed write was missing.
 - Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. What lies in it is not encrypted.
 - There is no backup command, and no way back to an earlier moment.
 
@@ -46,13 +50,14 @@ An order, not a promise. There are no dates.
 
 - One machine alone works on a Mac, several machines on Linux. The two cannot be mixed yet, and data does not move from one to the other.
 - `akua invite` does not work for a cloud on a Mac yet, although `akua` suggests it there.
-- No command takes a machine or an app out.
+- **A machine that was part of the cloud cannot be shut out again.** [What that means](security.md#known-gaps). There is no command to remove an app either.
 - `akua` can still say for up to three seconds that a machine may fail when one has just gone.
 
 **Apps**
 
-- Static files are not served by themselves, a Worker has to [pass them on](guides/deploy.md#static-files). A site without a Worker answers 404.
-- Common lines in a wrangler file, such as `observability` or `workers_dev`, [stop the deploy](guides/deploy.md#settings-to-take-out-first).
+- Static files need [one line of code](guides/deploy.md#static-files).
+- Common lines in a wrangler file, such as `observability`, [stop the deploy](guides/deploy.md#settings-to-take-out-first). No template of Cloudflare works without a change.
+- A `build` command in the wrangler file does not find the tools of the project [by itself](guides/deploy.md#a-build-command-of-your-own).
 - Secrets cannot be set.
 - A sleeping Durable Object gives back its JavaScript, not everything. A little memory and a few open files stay for each one.
 - Old states are deleted only by an object that is awake and has written something itself. Those of facets, small extra databases inside an object, are never deleted yet.
@@ -72,10 +77,13 @@ All on one Mac, so they compare things with each other and say little about mach
 
 | Question | Result | Setup | Runs |
 | --- | --- | --- | --- |
+| How long does the first build take? | 6 min 38 s, almost 3 GB of disk | Busy Mac with 12 cores, `JOBS=2` | 1 |
 | How long from `akua up` to the first page? | 1.1 and 2.3 s | Mac, `akua` already built, sample app, nothing running before | 2 |
 | How long until a first Linux machine and its app are online? | 1.0 s | Linux machine in OrbStack, bucket next door, `akua` already there | 1 |
 | Do confirmed writes survive if both machines die at once? | **No.** 458, 297 and 342 missing, 1,097 of 7,353 together | Two machines, both off for 30 s, back at once, 4 and 15 s apart | 3 |
-| Do confirmed writes survive one dead machine? | 4,563 orders confirmed, 0 missing, longest pause 6.2 s | Two machines. Orders without a pause, then network off, processes killed, machine off | 1 |
+| Do they survive damaged data on one machine? | **No.** 626 of 1,672 missing. 839 of 1,335 if the other machine had lost its disk too | Two machines, eight objects, five of them damaged by hand. A slightly newer cello | 1 each |
+| What if the clock of one machine is 3 or 6 s ahead? | old values for a moment in 6 of 8 runs, no confirmed write missing | Two machines. A slightly newer cello | 8 |
+| Do confirmed writes survive one dead machine? | 4,563 orders confirmed, 0 missing, longest pause 6.2 s | Two machines. Orders without a pause, then network off, processes killed, virtual machine stopped | 1 |
 | The same with the changes of December 29 | 5,329 confirmed, 0 missing, longest pause 6.1 s | the same. What we changed about open work the night after is not in it | 1 |
 | The same with an earlier version | 3,771 confirmed, 0 missing, longest pause 6.0 s | the same | 1 |
 | Do visitors notice deploys of other apps and broken deploys? | 6,028 and 488 pages in two tests, 0 errors | One and two machines, page loaded over and over | 1 each |

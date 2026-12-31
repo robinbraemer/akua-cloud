@@ -18,6 +18,7 @@ For now this is a cloud of its own. It does not take over what you started on a 
 - **Linux machines** with systemd and root. We test on ARM (arm64). x86-64 should build the same way, but nobody has tried it yet.
 - **UDP port 7443** open between them, and from the machine you type on. No other port.
 - **A bucket that can write conditionally**, with an access key for only this bucket. Amazon S3 and Cloudflare R2 can. [Backblaze B2, Hetzner and DigitalOcean Spaces cannot](https://cello.ryuzcorp.com/guides/storage), and akua refuses them. We tested with a small S3 server of our own, not with a real provider yet. **What lies in the bucket is not encrypted**, see [security](../security.md#known-gaps).
+- **A clock that is right** on each of them, for example with `systemd-timesyncd` or `chrony`. If one is seconds ahead, readers can get [old values](../status.md#known-limits).
 - **akua on each of them.** Build it on one with `sh scripts/build.sh` and copy `akua/target/release/akua` to the others.
 
 ## Set it up
@@ -56,7 +57,7 @@ sudo ./akua up INVITATION      # the new one
 
 The new machine takes its share of the objects by itself.
 
-**5. Pull the plug.** Leave `akua open` running, switch one machine off and reload the page. It pauses for about six seconds and goes on with all data. `akua` says which machine is gone. Switch it on again and it joins by itself.
+**5. Switch one off.** Leave `akua open` running, stop one machine and reload the page. It pauses for about six seconds and goes on with all data. `akua` says which machine is gone. Switch it on again and it joins by itself.
 
 ## When a machine fails
 
@@ -65,16 +66,18 @@ The new machine takes its share of the objects by itself.
 | **One of two fails** | Nothing, or repair it. The other one continues. While it is alone, nothing else may fail, and `akua` says so |
 | **It comes back** | Nothing. It joins again |
 | **All fail at the same moment** | Switch them on again, as quickly as you can. **Confirmed writes can be missing afterwards**, even if all of them return, and `akua` does not tell you. See [known limits](../status.md#known-limits) |
+| **The data on one disk gets damaged** | **Confirmed writes can be missing**, although the other machine has them, and `akua` does not tell you. See [known limits](../status.md#known-limits) |
 
 ## Take a machine out for good
 
-There is no command yet. Switch it off, and it stays in the list as gone. It still knows the keys of your bucket, so replace them at your provider and give every remaining machine the new ones:
+There is no command yet. Switch it off, and it stays in the list as gone.
 
-```sh
-sudo AKUA_BUCKET=… S3_ENDPOINT=… \
-  AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… \
-  ./akua up
-```
+**That does not shut it out.** It is still a member, and it still has the keys that open everything. New keys for the bucket do not change that, because the other machines go on trusting it.
+
+- **You still have it and it goes to somebody else:** erase its disk first.
+- **It was lost, stolen or broken into, or you do not trust it any more:** start a new cloud with a new bucket and fresh machines, and deploy your apps again. Take away the old keys at your provider. No command moves the data yet.
+
+`akua host remove` is [planned](../status.md#roadmap).
 
 ## About the bucket
 

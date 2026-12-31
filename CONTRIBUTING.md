@@ -1,6 +1,6 @@
 # Contributing
 
-**We cannot take changes yet.** The license is not decided, and `akua/` and `cello/` here are generated from another repository, so changes made to them here get lost. This page helps you to build it, test it and find your way in the code.
+**We cannot take changes yet.** The license is not decided, and `akua/` and `cello/` here are generated from another repository, so changes made to them here get lost. This page helps you to build it, test it and find your way in the code. Reports of what is broken and ideas are welcome. [How we treat each other](.github/CODE_OF_CONDUCT.md) and [how to report a security hole](.github/SECURITY.md).
 
 ## Build
 
@@ -19,7 +19,7 @@ cargo test                                           # quick, touches nothing
 cargo test --test story_8 -- --ignored --nocapture   # a cloud on this Mac, in a folder of its own
 ```
 
-The last one needs a build first. `scripts/check.sh` deploys the examples only if there is a build.
+The last one needs a build first. `scripts/check.sh` deploys the examples only if there is a build. On GitHub the same runs as [`check`](.github/workflows/check.yml), for now only by hand.
 
 The tests `story_1` to `story_5` play on four machines, described in [`akua/tests/maschinen/mod.rs`](akua/tests/maschinen/mod.rs). **They wipe those machines.** They expect them to be set up by hand, for which there is no guide yet.
 

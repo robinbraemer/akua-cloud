@@ -1,0 +1,28 @@
+# Starts only when somebody presses the button. Once the project is open, add `pull_request` and `push` here.
+name: check
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Also build akua and run the examples (takes long)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  check:
+    # A Mac, because the examples run on one machine only there.
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build akua
+        if: inputs.build
+        run: sh scripts/build.sh
+      - name: Links, language and, with a build, the examples
+        run: sh scripts/check.sh
+      - name: Quick tests
+        run: cargo test --locked
+        working-directory: akua

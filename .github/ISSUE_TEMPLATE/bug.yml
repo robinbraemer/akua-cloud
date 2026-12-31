@@ -1,0 +1,27 @@
+name: Something is broken
+description: It does not do what the documentation says, or what you expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "A security hole? Please use the [private form](https://github.com/robinbraemer/akua-cloud/security/advisories/new) instead."
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: The commands, and what they printed. Please take out secrets first.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where does it run?
+      description: One Mac or several Linux machines, which processor, and the output of `akua --version`.
+    validations:
+      required: true

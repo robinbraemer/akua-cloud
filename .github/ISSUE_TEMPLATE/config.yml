@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security hole
+    url: https://github.com/robinbraemer/akua-cloud/security/advisories/new
+    about: Please report it privately.
+  - name: Something does not work and you are stuck
+    url: https://github.com/robinbraemer/akua-cloud/blob/main/docs/troubleshooting.md
+    about: Messages, what they mean and what helps.

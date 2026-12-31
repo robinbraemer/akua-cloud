@@ -132,7 +132,7 @@ Most of this will not be part of akua. It will be apps: take one, change it, or 
 </picture>
 </p>
 
-[What exactly ran](docs/status.md#tried-in-experiments), and what those experiments don't show. For fourteen ideas and how each could be built, see [Build your own ...](docs/build-your-own.md)
+[What exactly ran](docs/status.md#tried-in-experiments), and what those experiments don't show. For fifteen ideas and how each could be built, see [Build your own ...](docs/build-your-own.md)
 
 Further out: <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Kubernetes that sleeps when nobody needs it, Postgres, servers that an app rents on a busy night, and starting on your laptop and taking it out later. [Roadmap](docs/status.md#roadmap)
 
@@ -161,7 +161,7 @@ That is a whole cloud, with storage that survives a crash. akua asks for no acco
 | **A Mac and Linux machines** together | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> For now each is a cloud of its own |
 | **Several machines, no bucket** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Your own disks as the only storage. We are working on it now |
 | **A Raspberry Pi** | Nobody has tried it yet |
-| **Containers** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> As an app on top. No Docker images today |
+| **Containers** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Next to an object of an app. No Docker images today |
 | **Visitors from the internet** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> A public address. For now nobody gets in from outside. Programs on the same machine do |
 | **Passwords and API keys** for your apps | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> There is no safe place for them yet |
 | **A backup** | <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> One command. For now you [copy a folder](docs/guides/backup.md) on a Mac |

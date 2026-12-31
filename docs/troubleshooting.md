@@ -99,7 +99,7 @@ The version of January 1, 2027, stores its data in a new format. It does not ope
 
 | Where | What you see |
 | --- | --- |
-| Mac | `akua up` says `Deine Cloud startet nicht` or `ist nach 30 Sekunden noch nicht bereit`, and names the log |
+| Mac | `akua up` says `Deine Cloud ist nach 30 Sekunden noch nicht bereit`, and names the log. After that `akua` says `Kein Server antwortet`. It goes on trying until you type `akua down` |
 | Linux | `akua up` says `cello startet nicht` after a minute, and names `journalctl -u akua -u akua-cello` |
 | In that log | `the data in this bucket has format 2, this cello reads only format 3` |
 

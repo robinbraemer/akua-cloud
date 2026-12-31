@@ -193,4 +193,12 @@ What works, what comes next and every number: [status](docs/status.md).
 
 ## License
 
-`cello/` is under the [Apache License 2.0](cello/LICENSE), see its [NOTICE](cello/NOTICE). We changed it: [what and why](docs/cello-changes.md), [which files](cello/MODIFICATIONS.md). For everything else the license is **not decided yet**. Until it is, no permission to use, copy or change it is given.
+`cello/` is under the [Apache License 2.0](cello/LICENSE), see its [NOTICE](cello/NOTICE). We changed it: [what and why](docs/cello-changes.md), [which files](cello/MODIFICATIONS.md).
+
+Everything else is under the [Fair Core License](LICENSE.md), `FCL-1.0-ALv2`. In short, and only the license itself counts:
+
+- **Use it, change it, run your company on it.** That is free, also in production.
+- **Don't sell it as a competing product or cloud.**
+- **Two years after we publish a version, it becomes Apache 2.0.**
+
+Later there may be paid features for companies, unlocked with a key. Today there are none. This is not "open source" by the usual definition. The name for it is [fair source](https://fair.io).

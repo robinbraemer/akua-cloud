@@ -1,6 +1,6 @@
 # Contributing
 
-**We cannot take changes yet.** The license is not decided, and `akua/` and `cello/` here are generated from another repository, so changes made to them here get lost. This page helps you to build it, test it and find your way in the code. Reports of what is broken and ideas are welcome. [How we treat each other](.github/CODE_OF_CONDUCT.md) and [how to report a security hole](.github/SECURITY.md).
+**We cannot take changes yet.** We have not settled the terms for them, and `akua/` and `cello/` here are generated from another repository, so changes made to them here get lost. This page helps you to build it, test it and find your way in the code. Reports of what is broken and ideas are welcome. [How we treat each other](.github/CODE_OF_CONDUCT.md) and [how to report a security hole](.github/SECURITY.md).
 
 ## Build
 

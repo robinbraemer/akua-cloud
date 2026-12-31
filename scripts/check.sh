@@ -29,6 +29,7 @@ done
 
 for file in $pages $(git ls-files -co --exclude-standard examples scripts | grep -vE '\.(md|lock|svg)$|check\.sh$'); do
   [ -f "$file" ] || continue
+  [ "$file" != LICENSE.md ] || continue   # The words of others, and a name.
   case $file in *.md) text=$(prose "$file") ;; *) text=$(cat "$file") ;; esac
   found=$(printf '%s\n' "$text" | grep -nwiE '[a-z]*(ä|ö|ü|ß)[a-z]*|und|nicht|oder|ist|wird|eine|einen|keine|für|mit|auf|das|dass' | head -3)
   [ -z "$found" ] || fail "$file: German? $found"

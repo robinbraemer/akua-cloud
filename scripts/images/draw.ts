@@ -616,11 +616,11 @@ const machines = steps("Machines come and go. One machine is a cloud. Others joi
   { title: "One goes", text: ["The cloud stays"], draw: (c) => pc(c, L, false) + pc(c, S) + page(c, S) },
 ]);
 const failureSteps = steps(
-  "Three moments. Every write is on two machines before it counts. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.",
+  "Three moments. While both machines run, a write counts once both have it. One machine drops out and requests wait. About six seconds later the other machine carries on, with everything that counted.",
   [
     {
       title: "Both have it",
-      text: ["Every write is on two machines", "before it counts"],
+      text: ["While both run, a write", "counts once both have it"],
       draw: (c) =>
         wire(c, [
           [60, 118],
@@ -647,7 +647,7 @@ const failureSteps = steps(
   ],
 );
 const request = steps(
-  "The way of a request: your machine carries it through an encrypted link. Any machine of the cloud lets in only a key it knows. The door finds the app by its name. The app answers, and a write counts once a second machine has it.",
+  "The way of a request: your machine carries it through an encrypted link. Any machine of the cloud lets in only a key it knows. The door finds the app by its name. The app answers. A write goes to a second machine first, if one is running.",
   [
     {
       title: "Your machine",
@@ -670,7 +670,7 @@ const request = steps(
     { title: "The door", text: ["finds the app", "by its name"], draw: gate },
     {
       title: "The app",
-      text: ["answers. A write counts once", "a second machine has it"],
+      text: ["answers. A write goes to a", "second one first, if one runs"],
       draw: (c) =>
         wire(c, [
           [60, 118],
@@ -871,7 +871,7 @@ const facts = (c: Look) => {
       .map(([what, much], i) => write(what, m, 95 + i * 23, 13, s, i ? "i5" : "i6") + last(much, 95 + i * 23) + thin(102 + i * 23))
       .join("") +
     rect(m, 200, b - 26, 5, s) +
-    write("Orders lost, plug pulled", m, 224, 13, s, "i6") +
+    write("Orders lost, one switched off", m, 224, 13, s, "i6") +
     last("0", 224) +
     write("of 4,563, on two virtual machines", m, 239, 10.6, s) +
     thin(247) +

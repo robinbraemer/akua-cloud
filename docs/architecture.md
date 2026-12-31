@@ -1,4 +1,4 @@
-# Architecture
+# How it works
 
 Look inside any machine of the cloud and you find the same: two programs and the disk. That is the base. Everything else stands on it as a script.
 
@@ -32,7 +32,7 @@ Teams, customers, isolation, renting machines, who may enter: all of these are t
 
 ## Where the data lives
 
-A Durable Object lives on exactly one machine at a time and has its own SQLite database on the disk there. Its answer is held back until its writes are safe:
+A Durable Object lives on exactly one machine at a time and has its own SQLite database on the disk there. Its answer is held back until its writes are stored:
 
 - **With two or more machines,** when another one has them on its disk.
 - **With one Linux machine,** when the storage outside has them. So each write waits for a round trip, which is slower.
@@ -40,7 +40,7 @@ A Durable Object lives on exactly one machine at a time and has its own SQLite d
 
 **Today** several machines also share a bucket at R2 or S3. Finished files go there, and it is the referee that says which machine owns which object. **Next** the machines do both by themselves, and the bucket turns into a copy you may have. Your apps will not notice the difference.
 
-What nobody needs gives its memory back: after 2 minutes without a request and without open work, the JavaScript of an object leaves memory, and its database stays open on the disk. States that a newer one replaced are deleted after 30 days. [The details](operations.md#what-goes-by-itself).
+What nobody needs gives its memory back: after 2 minutes without a request and without open work, the JavaScript of an object leaves memory, and its database stays open on the disk. States that a newer one replaced are deleted after 30 days. [The details](#what-goes-by-itself).
 
 ## A request
 
@@ -70,11 +70,11 @@ What nobody needs gives its memory back: after 2 minutes without a request and w
 </picture>
 </p>
 
-Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. So a machine that was only cut off, not dead, cannot write to an object that has moved on.
+Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. This keeps a machine that was only cut off, not dead, from writing to an object that has moved on. One [gap](status.md#known-limits) is known: a machine that was frozen for a while.
 
 The other machine first adds the writes it kept as a copy, then continues. Requests that arrive in between wait.
 
-No machine leads. Today the lease and the count are in the bucket, which is why it must support conditional writes. The price: without the bucket the machines do not dare to continue. See [operations](operations.md#the-bucket).
+No machine leads. Today the lease and the count are in the bucket, which is why it must support conditional writes. The price: without the bucket the machines do not dare to continue. See [about the bucket](guides/machines.md#about-the-bucket).
 
 ## A deploy
 
@@ -96,6 +96,14 @@ No machine leads. Today the lease and the count are in the bucket, which is why 
 Durable Objects of other apps stay where they are, with their memory and WebSockets. D1, KV and queues are still moved with every deploy, which can repeat or interrupt a query that is running.
 
 A rehearsal shows that an app starts. It does not show that it calculates correctly.
+
+## What goes by itself
+
+You set none of this. The rules come with the program.
+
+- **Objects fall asleep after 2 minutes** in which nobody asks them and nothing is left to do, much as on Cloudflare. What an object only keeps in a variable is gone then, what it stored stays. The next request wakes it. WebSockets with the hibernation API stay open, and alarms ring.
+- **An object with open work stays awake:** a `waitUntil()`, a timer, a `fetch()`, a call to somebody else. Each keeps it awake for at most 15 minutes from its own start. For anything longer, or anything that comes back, use an alarm. If work ends because its object had to leave memory, the log says so.
+- **Old states go after 30 days.** Whenever an object moves or its machine restarts, it begins a new set of files in the storage. The machine that owns the object deletes the old set after 30 days, and only after it has checked that the new one is complete. This keeps the storage from growing without end. It is not an undo: there is no command that goes back to an older state.
 
 ## Links between machines
 

@@ -31,12 +31,13 @@ Ordered by how much they should worry you.
 
 1. **The bucket is readable for whoever has access to it.** Code, data of all apps and their secrets are in it without encryption of our own. This includes the provider. Next: your machines keep the data themselves, and akua encrypts every copy that leaves them.
 2. **cello and akua run as the same Linux user.** If somebody breaks out of the JavaScript engine, they can read the key of the machine and of the bucket. systemd limits what they can write there, but there is no second wall. Planned: a user of its own and a sandbox.
-3. **All apps of a cloud trust each other.** They share one process. Never run code of strangers. cello [says the same](../cello/website/docs/concepts/security-boundary.md).
+3. **All apps of a cloud trust each other.** They share one process. Never run code of strangers. cello [says the same](../cello/website/docs/concepts/security-boundary.md). KV, D1, R2 and queues with the same name are shared between them on purpose.
 4. **One key owns everything.** It is a file on your machine, readable by programs running as you. There is no second key, no confirmation for dangerous steps, and no recovery if it is lost. Planned: dangerous steps only with a fingerprint, and a second way on paper.
-5. **No protection against somebody who deletes or restores old files in the bucket**, and no backup.
-6. **Updates are up to you.** cello contains V8, which regularly needs security fixes. Nobody tells you yet when there is one.
-7. **No protection against floods of traffic.** This matters once there is a public entrance.
+5. **No place for secrets.** An API key in `vars` is plain text in your project and in the storage.
+6. **No protection against somebody who deletes or restores old files in the bucket**, and no backup.
+7. **Updates are up to you.** cello contains V8, which regularly needs security fixes. Nobody tells you yet when there is one.
+8. **No protection against floods of traffic.** This matters once there is a public entrance.
 
 ## Reporting a problem
 
-There is no private address for reports yet. It has to exist before this project becomes public.
+There is no address for reports yet. It has to exist before this project becomes public.

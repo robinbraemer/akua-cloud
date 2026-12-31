@@ -6,7 +6,7 @@ akua does not want to replace what you know. Most of it has a place here: some t
 
 A cloud of your own has a few places in the world. Cloudflare has [348 cities](https://www.cloudflare.com/network/), and it absorbs attacks. So let it do what only it can do, and keep behind it what should be yours: the data, the internal tools, the part that must not leave the building.
 
-Because both speak the same language, a part can move from one side to the other without being written again. What cello does not know of Cloudflare is refused when you deploy. The [list of supported services](../cello/README.md#supported-cloudflare-services--apis) is long, but not complete.
+Because both speak the same language, a part can move from one side to the other without being written again. What cello does not know of Cloudflare is refused when you deploy. The [list of what works](reference/workers.md) is long, but not complete.
 
 The way in from the public internet is [planned](status.md#roadmap). Until then, everything here is private.
 

@@ -1,4 +1,4 @@
-// The pictures of docs/build-your-own.md: fourteen ideas, and the three patterns behind them.
+// The pictures of docs/build-your-own.md: fifteen ideas, and the three patterns behind them.
 import {
   type Look,
   width,
@@ -17,7 +17,7 @@ import {
   floor,
   picture,
 } from "./kit";
-import { ring, band, more, planned, dashed, database, door, cubes, steps, L, M, S, pc, page, gap, twoNetworks } from "./things";
+import { ring, band, more, planned, dashed, database, door, cubes, steps, L, S, pc, page, gap, twoNetworks } from "./things";
 import { quiet, tint, deep, type Stage, type Content, pane, sign, TRIED, shop, branches } from "./windows";
 
 const green = (c: Look) => (c.name === "light" ? "#0b8f5a" : "#3ddc97");
@@ -85,6 +85,11 @@ const talk: Content = (c) =>
   rect(5, 49, 88, 28, tint(c), 6) +
   rect(12, 57, 68, 4, c.blueTop, 2, 'opacity=".6"') +
   rect(12, 66, 48, 4, c.blueTop, 2, 'opacity=".6"');
+const asked: Content = (c) =>
+  rect(26, 28, 95, 18, c.blue, 6) +
+  write("Fridays in 2027?", 34, 40.5, 9.8, "#ffffff", "i5") +
+  rect(5, 54, 82, 22, tint(c), 6) +
+  write("There are 53.", 13, 68.5, 10.8, deep(c), "i6");
 const till: Content = (c) =>
   row(c, 39, "2 coffees") +
   write("6.40", 117 - width("6.40", 11, "i6"), 39, 11, c.ink, "i6") +
@@ -132,6 +137,12 @@ const ideas: readonly Idea[] = [
     draw: (c) => pane(c, 36, 62, 0, "party plan", typing, 1.36, "today", 100),
   },
   { title: "Shopify", text: "Every shop has its own data", stage: "today", draw: (c) => own(c, ["tea", "books", "bikes"]) },
+  {
+    title: "Pi or OpenCode",
+    text: "An agent of your own",
+    stage: "today",
+    draw: (c) => pane(c, 36, 62, 0, "Ana's agent", asked, 1.36, "today", 90),
+  },
   {
     title: "Zapier",
     text: "It asks before it pays",
@@ -211,11 +222,11 @@ const ideas: readonly Idea[] = [
   },
 ];
 const groups = [
-  { stage: "today", head: ["The parts", "run today"], more: ["We have not built", "these three yet."] },
+  { stage: "today", head: ["The parts", "run today"], more: ["Not built yet."] },
   { stage: "tried", head: ["The core", "already ran"], more: [TRIED, "Not in akua yet."] },
   { stage: "coming", head: ["A part is", "still coming"], more: ["coming"] },
 ] as const;
-const ideasTitle = `Build your own. Fourteen ideas in three groups. The parts run today, but we have not built these yet: ${ideas
+const ideasTitle = `Build your own. Fifteen ideas in three groups. The parts run today, but we have not built these yet: ${ideas
   .filter((d) => d.stage === "today")
   .map((d) => d.title)
   .join(", ")}. The core already ran in an experiment: ${ideas
@@ -238,7 +249,7 @@ const heading = (c: Look, i: number, x: number, y: number, size: number, small: 
       ? write(g.head.join(" "), x, y, size, blue, "i6", -0.02)
       : g.head.map((t, k) => write(t, x, y + k * size * 1.12, size, blue, "i6", -0.02)).join("")) +
     (g.stage === "today"
-      ? g.more.map((t, k) => write(t, x, under + k * small * 1.35, small, quiet(c))).join("")
+      ? write(g.more.join(" "), x + width(g.head.join(" "), size, "i6", -0.02) + small * 1.4, y - small * 0.12, small, quiet(c))
       : flat
         ? sign(c, x + width(g.head.join(" "), size, "i6", -0.02) + small * 1.4, y - small * 0.12, small, g.stage, [g.more[0]])
         : sign(c, x, under, small, g.stage, [g.more[0]]) +
@@ -258,17 +269,17 @@ export const buildYourOwn = {
     return picture(
       c,
       1280,
-      1382,
+      1452,
       0,
       ideasTitle,
       more(c) +
-        heading(c, 0, 54, 150, 33, 18) +
-        put(inGroup("today"), 1, 46) +
-        heading(c, 1, 54, 150 + high, 33, 18) +
-        put(inGroup("tried"), 1, 46 + high) +
-        heading(c, 2, 54, 84 + high * 2, 33, 18, true) +
-        put(inGroup("coming").slice(0, 4), 0, 120 + high * 2) +
-        put(inGroup("coming").slice(4), 0, 120 + high * 3),
+        heading(c, 0, 54, 74, 33, 18, true) +
+        put(inGroup("today"), 0, 110) +
+        heading(c, 1, 54, 220 + high, 33, 18) +
+        put(inGroup("tried"), 1, 116 + high) +
+        heading(c, 2, 54, 154 + high * 2, 33, 18, true) +
+        put(inGroup("coming").slice(0, 4), 0, 190 + high * 2) +
+        put(inGroup("coming").slice(4), 0, 190 + high * 3),
     );
   },
   narrow: (c: Look) => {
@@ -280,16 +291,16 @@ export const buildYourOwn = {
     return picture(
       c,
       720,
-      50 + high * 8 + 70,
+      116 + high * 8 + 70,
       0,
       ideasTitle,
       more(c) +
-        heading(c, 0, 40, 180, 44, 23.5) +
-        put(inGroup("today"), 1, 40) +
-        heading(c, 1, 40, 180 + high * 2, 44, 23.5) +
-        put(inGroup("tried"), 1, 40 + high * 2) +
-        heading(c, 2, 40, 86 + high * 4, 44, 25, true) +
-        put(inGroup("coming"), 0, 106 + high * 4),
+        heading(c, 0, 40, 86, 44, 23.5, true) +
+        put(inGroup("today"), 0, 106) +
+        heading(c, 1, 40, 246 + high * 2, 44, 23.5) +
+        put(inGroup("tried"), 1, 106 + high * 2) +
+        heading(c, 2, 40, 152 + high * 4, 44, 25, true) +
+        put(inGroup("coming"), 0, 172 + high * 4),
     );
   },
 };
@@ -316,49 +327,135 @@ export const oneEach = steps(
     },
   ],
 );
-/** An object, and the container it has started on the same machine. */
-const together = (c: Look, x: number) =>
-  pc(c, x) +
-  page(c, x, "Ana's VM") +
-  laterBox(c, x + 40, 70, 26, 46, 30, 40) +
-  onFront(x + 40, 100, 66, [0, 1, 2, 3].map((i) => rect(7 + i * 10, 8, 1.6, 24, c.blue, 0, 'opacity=".7"')).join(""));
-const script: Content = (c) =>
-  (
-    [
-      ["API", "list, create"],
-      ["Head", "an object"],
-      ["Hands", "a container"],
-    ] as const
-  )
-    .map(([name, what], i) => {
-      const y = 26 + i * 22;
-      return (
-        rect(5, y, 116, 19, i === 1 ? tint(c) : "none", 3, i === 1 ? "" : `stroke="${c.faint}" stroke-width=".7"`) +
-        write(name, 10, y + 13, 10.4, deep(c), "i6") +
-        write(what, 117 - width(what, 9.4, "i5"), y + 13, 9.4, c.ink, "i5")
-      );
+/** `top` is where the line to it ends. */
+type Hand = { title: string; text: readonly string[]; stage: Stage; top: number; draw: (c: Look) => string };
+const head: Hand = {
+  title: "One head",
+  text: ["The agent's loop,", "in an object"],
+  stage: "today",
+  top: 60,
+  draw: (c) => pane(c, 36, 62, 0, "Ana's agent", todo(1, "Ask the model", "Use a hand", "Remember"), 1.36, "today", 90),
+};
+/** From cheap to expensive, and they grow on the way. */
+const hands: readonly Hand[] = [
+  {
+    title: "Another app",
+    text: ["One call inside", "your cloud"],
+    stage: "today",
+    top: 142,
+    draw: (c) =>
+      pane(
+        c,
+        76,
+        62,
+        0,
+        "calendar",
+        (l) => tick(l, 40) + rect(9, 36, 78, 5, l.soft, 2) + rect(9, 50, 60, 5, l.faint, 2),
+        0.76,
+        "today",
+        64,
+        16,
+      ),
+  },
+  {
+    title: "A piece of code",
+    text: ["In a box of its own,", "without network"],
+    stage: "today",
+    top: 74,
+    draw: (c) => pane(c, 52, 62, 0, "count.js", terminal("fridays(2027)", "53"), 1.12, "today", 100, 14),
+  },
+  {
+    title: "A Linux computer",
+    text: ["In a container, only", "while it is needed"],
+    stage: "coming",
+    top: 30,
+    draw: (c) =>
+      laterBox(c, 26, 24, 0, 190, 84, 132) +
+      onFront(
+        26,
+        108,
+        132,
+        rect(16, 18, 158, 96, c.glass[1]!, 5) +
+          ["$ cargo test", "42 passed", "$"].map((t, i) => write(t, 28, 46 + i * 25, 17, i ? "#8fb1ff" : "#dfe5ef", "m")).join(""),
+      ),
+  },
+];
+const handsTitle =
+  "Head and hands. One head: the loop of an agent, in an object. Three hands, from cheap to expensive: another app, a piece of code without network, and a Linux computer in a container, only while it is needed. The last one is dashed, because it is still coming.";
+const scene = (c: Look, d: Hand, middle: number, y: number, scale: number, big: number, small: number) =>
+  group(middle - 134 * scale, y + 148 * scale, floor(c, 0, 0, 250, 130, 14) + d.draw(c), scale) +
+  centered(d.title, middle, y + 250 * scale + big, big, c.ink, "i6", -0.02) +
+  d.text.map((words, k) => centered(words, middle, y + 250 * scale + big + (k + 1) * small * 1.42 + 5, small, quiet(c))).join("");
+/** The lines from the head to its hands. The one to a hand that is coming is dashed. */
+const wires = (c: Look, from: readonly [number, number], y: number, to: readonly number[], down: (d: Hand) => number) =>
+  hands
+    .map((d, i) => {
+      const path = line([from, [from[0], y], [to[i]!, y], [to[i]!, down(d)]], c.blue, 2.6);
+      return d.stage === "today" ? path : dashed(path);
     })
     .join("");
-export const headAndHands = steps(
-  "Head and hands. One script has three parts: an API, the head, which is an object, and the hands, a container. They go live with one deploy. The object starts its container on the same machine. If that machine dies, the object goes on at another one and starts a new container there. The containers are dashed, because they are still coming.",
-  [
-    {
-      title: "One script",
-      text: ["API, head and hands,", "live with one deploy"],
-      draw: (c) => pane(c, 36, 62, 0, "vm.js", script, 1.36, "coming", 96),
-    },
-    {
-      title: "The head starts a hand",
-      text: ["The object has a container", "next to it, and checks on it"],
-      draw: (c) => together(c, M),
-    },
-    {
-      title: "The machine dies",
-      text: ["The object moves, and", "starts a new container"],
-      draw: (c) => pc(c, L, false) + gap(c, L) + together(c, S),
-    },
-  ],
-);
+const prices = (c: Look, from: number, to: number, y: number, size: number) => {
+  const a = from + width("cheap", size, "i6") + 16,
+    b = to - width("expensive", size, "i6") - 16;
+  return (
+    write("cheap", from, y, size, deep(c), "i6") +
+    write("expensive", to - width("expensive", size, "i6"), y, size, deep(c), "i6") +
+    line(
+      [
+        [a, y - size * 0.32],
+        [b, y - size * 0.32],
+      ],
+      c.faint,
+      2,
+    ) +
+    line(
+      [
+        [b - 8, y - size * 0.32 - 6],
+        [b, y - size * 0.32],
+        [b - 8, y - size * 0.32 + 6],
+      ],
+      c.faint,
+      2,
+    )
+  );
+};
+const comingSign = (c: Look, middle: number, y: number, size: number) =>
+  sign(c, middle - (size * 2.2 + width("coming", size, "i5")) / 2, y, size, "coming", ["coming"]);
+export const headAndHands = {
+  wide: (c: Look) => {
+    const x = (i: number) => 172 + i * 312,
+      to = [1, 2, 3].map(x);
+    return picture(
+      c,
+      1280,
+      462,
+      0,
+      handsTitle,
+      more(c) +
+        wires(c, [x(0), 58 + head.top * 0.94], 30, to, (d) => 58 + d.top * 0.94) +
+        scene(c, head, x(0), 58, 0.94, 25, 18) +
+        hands.map((d, i) => scene(c, d, to[i]!, 58, 0.94, 25, 18)).join("") +
+        comingSign(c, to[2]!, 408, 18) +
+        prices(c, to[0]! - 60, to[2]! + 110, 446, 18),
+    );
+  },
+  narrow: (c: Look) => {
+    const to = [122, 360, 598];
+    return picture(
+      c,
+      720,
+      886,
+      0,
+      handsTitle,
+      more(c) +
+        scene(c, head, 360, 0, 1.28, 36, 25) +
+        wires(c, [360, 452], 482, to, (d) => 510 + d.top * 0.82) +
+        hands.map((d, i) => scene(c, d, to[i]!, 510, 0.82, 26, 21)).join("") +
+        comingSign(c, to[2]!, 836, 21) +
+        prices(c, 24, 696, 872, 23),
+    );
+  },
+};
 export const stepByStep = steps(
   "Trigger, steps, a yes. A message comes in and wakes a workflow. It remembers every finished step, so it goes on at the right place after a crash. Then it waits until a person says yes, even if the program is killed in the meantime.",
   [

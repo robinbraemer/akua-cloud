@@ -1,6 +1,6 @@
 # Contributing
 
-**We cannot take changes yet.** The license is not decided, and development happens in another repository from which `akua/` and `cello/` here are generated. This page helps you to build it, test it and find your way in the code.
+**We cannot take changes yet.** The license is not decided, and `akua/` and `cello/` here are generated from another repository, so changes made to them here get lost. This page helps you to build it, test it and find your way in the code.
 
 ## Build
 
@@ -13,7 +13,7 @@ You need [Rust](https://rustup.rs) and a C compiler (on a Mac: `xcode-select --i
 ## Test
 
 ```sh
-sh scripts/check.sh                                  # links, language and examples. Seconds
+sh scripts/check.sh                                  # links and language in seconds, the examples too once akua is built
 cd akua
 cargo test                                           # quick, touches nothing
 cargo test --test story_8 -- --ignored --nocapture   # a cloud on this Mac, in a folder of its own
@@ -35,7 +35,6 @@ cello has tests of its own, see [its guide](cello/CONTRIBUTING.md).
 | [`examples/`](examples) | Small apps to deploy and copy from |
 | [`scripts/build.sh`](scripts/build.sh) | Builds everything |
 | [`scripts/check.sh`](scripts/check.sh) | Checks the documentation and the examples |
-| [`scripts/sync.sh`](scripts/sync.sh) | Refreshes `akua/` and `cello/` from one commit of the development repository. One way: changes made to them here are lost |
 | [`scripts/images/`](scripts/images) | Draws all pictures: `bun install && bun draw.ts` there. The letters are outlines of [Inter](https://rsms.me/inter/) and [Geist Mono](https://vercel.com/font) (both OFL) |
 
 ## What we look for

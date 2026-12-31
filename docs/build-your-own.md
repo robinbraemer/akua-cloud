@@ -263,7 +263,7 @@ Pi comes as packages, so this folder [needs a build](guides/deploy.md):
 
 ```sh
 echo '{}' > package.json
-bun add agents @earendil-works/{pi-durable,pi-ai,pi-schema,chord}
+bun add agents@0.39 @earendil-works/{pi-durable,pi-ai,pi-schema,chord}@1.12
 bun add -d wrangler
 WRANGLER_SEND_METRICS=false akua deploy
 ```
@@ -298,7 +298,7 @@ You push. The tests run, every branch gets its own preview, and a yes brings it 
 
 - **How:** The push wakes an app. A Workflow tests the code and asks you. The code under test runs as a Dynamic Worker, without network and without any rights.
 - **Uses:** Git storage (`artifacts`), Workflows, Dynamic Workers. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> An interface through which an app may deploy other apps. Pattern 3.
-- **Hard:** Anyone who may push can name a branch as they like. If the preview of a branch `admin` were called `shop-admin`, it would replace a real app of that name, without your yes. And everything that is not JavaScript, such as `cargo` or `docker build`, needs a container.
+- **Hard:** Anyone who may push can name a branch as they like. If the preview of a branch `admin` were called `shop-admin`, it would replace a real app of that name, without your yes. A name like `feature/x` must first be turned into one that works as an address. If two versions of `main` wait at once, they share one preview. So a yes must name the version you saw, and an old yes must never replace a newer version. And everything that is not JavaScript, such as `cargo` or `docker build`, needs a container.
 
 These two ran in the experiment. The previews have dots in their names, because no app can have one:
 

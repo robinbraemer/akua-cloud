@@ -1,7 +1,6 @@
 // The pictures of docs/build-your-own.md: fourteen ideas, and the three patterns behind them.
 import {
   type Look,
-  n,
   width,
   write,
   centered,
@@ -18,8 +17,8 @@ import {
   floor,
   picture,
 } from "./kit";
-import { ring, band, more, planned, dashed, database, door, cubes, steps, L, S, pc, page, gap, twoNetworks } from "./things";
-import { quiet, tint, deep, type Stage, type Content, pane, sign, TRIED, shop, rows, branches } from "./windows";
+import { ring, band, more, planned, dashed, database, door, cubes, steps, L, M, S, pc, page, gap, twoNetworks } from "./things";
+import { quiet, tint, deep, type Stage, type Content, pane, sign, TRIED, shop, branches } from "./windows";
 
 const green = (c: Look) => (c.name === "light" ? "#0b8f5a" : "#3ddc97");
 const row = (c: Look, y: number, text: string, colour = c.ink) => write(text, 9, y, 11, colour, "i5");
@@ -317,31 +316,46 @@ export const oneEach = steps(
     },
   ],
 );
-const hand = (c: Look, x: number) =>
-  laterBox(c, x + 16, 46, 26, 60, 44, 52) + onFront(x + 16, 90, 78, centered("VM", 30, 33, 19, deep(c), "i6"));
-const over = (c: Look, from: number, to: number, z: number, up: number) => {
-  const [a, b] = [at(from, 66, z), at(to, 66, z)] as const,
-    x = (a[0] + b[0]) / 2,
-    y = (a[1] + b[1]) / 2 - up;
-  return `<path d="M${n(a[0])} ${n(a[1])}Q${n(x)} ${n(y)} ${n(b[0])} ${n(b[1])}" fill="none" stroke="${c.blue}" stroke-width="2.6" stroke-dasharray="6 5"/><path d="M${n(b[0] - 11)} ${n(b[1] - 9)}L${n(b[0])} ${n(b[1])}L${n(b[0] + 3)} ${n(b[1] - 14)}" fill="none" stroke="${c.blue}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`;
-};
+/** An object, and the container it has started on the same machine. */
+const together = (c: Look, x: number) =>
+  pc(c, x) +
+  page(c, x, "Ana's VM") +
+  laterBox(c, x + 40, 70, 26, 46, 30, 40) +
+  onFront(x + 40, 100, 66, [0, 1, 2, 3].map((i) => rect(7 + i * 10, 8, 1.6, 24, c.blue, 0, 'opacity=".7"')).join(""));
+const script: Content = (c) =>
+  (
+    [
+      ["API", "list, create"],
+      ["Head", "an object"],
+      ["Hands", "a container"],
+    ] as const
+  )
+    .map(([name, what], i) => {
+      const y = 26 + i * 22;
+      return (
+        rect(5, y, 116, 19, i === 1 ? tint(c) : "none", 3, i === 1 ? "" : `stroke="${c.faint}" stroke-width=".7"`) +
+        write(name, 10, y + 13, 10.4, deep(c), "i6") +
+        write(what, 117 - width(what, 9.4, "i5"), y + 13, 9.4, c.ink, "i5")
+      );
+    })
+    .join("");
 export const headAndHands = steps(
-  "Head and hands. The head is an object that knows what should run. The hands are programs on the machines, here a virtual machine. If a machine dies, the head starts the hand again on another one. The hands are dashed, because the part that starts them is still coming.",
+  "Head and hands. One script has three parts: an API, the head, which is an object, and the hands, a container. They go live with one deploy. The object starts its container on the same machine. If that machine dies, the object goes on at another one and starts a new container there. The containers are dashed, because they are still coming.",
   [
     {
-      title: "The head knows",
-      text: ["An object remembers what", "should run, and for whom"],
-      draw: (c) => pane(c, 36, 62, 0, "Ana's VM", rows("For whom?", "Ana, until 6 pm", "Where? Server 2"), 1.36, "today"),
+      title: "One script",
+      text: ["API, head and hands,", "live with one deploy"],
+      draw: (c) => pane(c, 36, 62, 0, "vm.js", script, 1.36, "coming", 96),
     },
     {
-      title: "The hands work",
-      text: ["It starts a program on a", "machine, and checks on it"],
-      draw: (c) => pc(c, L) + page(c, L, "Ana's VM") + pc(c, S) + hand(c, S) + over(c, L + 60, S + 40, 104, 52),
+      title: "The head starts a hand",
+      text: ["The object has a container", "next to it, and checks on it"],
+      draw: (c) => together(c, M),
     },
     {
-      title: "One is gone",
-      text: ["The head starts it", "again, somewhere else"],
-      draw: (c) => pc(c, L, false) + gap(c, L) + pc(c, S) + hand(c, S) + over(c, L + 50, S + 40, 104, 52),
+      title: "The machine dies",
+      text: ["The object moves, and", "starts a new container"],
+      draw: (c) => pc(c, L, false) + gap(c, L) + together(c, S),
     },
   ],
 );

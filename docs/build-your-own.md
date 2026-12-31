@@ -38,18 +38,20 @@ Every document, every shop, every game gets an object of its own: a small progra
 
 ### 2. Head and hands
 
-An object is the head. It knows what should run, and for whom. The hands are normal programs on your machines: a virtual machine, Postgres, an AI model. The head starts them and checks on them. If one is gone, it starts another.
+An object is the head. It knows what should run, and for whom. The hands are everything that cannot be a script: Postgres, a Kubernetes, a whole Linux computer. They run in a container that the object starts, checks and stops, one for each object. Head, container and the API in front are one script and go live with one deploy.
 
 <p>
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/head-and-hands-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="images/head-and-hands-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="images/head-and-hands-dark.svg">
-  <img width="100%" src="images/head-and-hands.svg" alt="Head and hands. The head is an object that knows what should run. The hands are programs on the machines, here a virtual machine. If a machine dies, the head starts the hand again on another one. The hands are dashed, because the part that starts them is still coming.">
+  <img width="100%" src="images/head-and-hands.svg" alt="Head and hands. One script has three parts: an API, the head, which is an object, and the hands, a container. They go live with one deploy. The object starts its container on the same machine. If that machine dies, the object goes on at another one and starts a new container there. The containers are dashed, because they are still coming.">
 </picture>
 </p>
 
-<img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> The part that lets an app start programs on your machines. We call it `HOSTS` for now. Five of the ideas below wait for it.
+<img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> Containers. The runtime inside akua [has them as an experiment](../cello/website/docs/services/containers.mdx), akua does not offer them yet. What a container writes to its disk is gone when it stops, so everything that counts belongs in the object or in a bucket.
+
+A few ideas change the machines themselves, or need a line to one of them. For these, an app will be able to work on your machines directly. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> We call that part `HOSTS` for now.
 
 ### 3. Trigger, steps, a yes
 
@@ -164,7 +166,7 @@ You push. The tests run, every branch gets its own preview, and a yes brings it 
 
 - **How:** The push wakes an app. A Workflow tests the code and asks you. The code under test runs as a Dynamic Worker, without network and without any rights.
 - **Uses:** Git storage (`artifacts`), Workflows, Dynamic Workers. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> An interface through which an app may deploy other apps. Pattern 3.
-- **Hard:** Everything that is not JavaScript. `cargo` or `docker build` need containers or virtual machines.
+- **Hard:** Everything that is not JavaScript. `cargo` or `docker build` need a container.
 
 These two ran in the experiment:
 
@@ -216,39 +218,53 @@ Laptop, server and office in one private network, with names instead of addresse
 
 ### boat.dev: a computer for every agent
 
-One call, and shortly after an agent has a Linux computer of its own. It can pause, and its programs go on later where they were.
+One call, and shortly after an agent has a Linux computer of its own.
 
-- **How:** One object per computer: whose it is, where it runs, for how many seconds. It starts the virtual machine with [Firecracker](https://github.com/firecracker-microvm/firecracker). An alarm pauses it when nothing happens.
-- **Uses:** <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> `HOSTS`. Pattern 2.
-- **Hard:** Code of strangers belongs only on machines that take orders but cannot read the data of the cloud. akua has no such machines yet. Paused computers take a lot of disk. And if the machine dies, everything since the last copy is gone.
+- **How:** One object with one container per computer: whose it is, how long it runs, when it sleeps. A second class in the same script is the API that creates and lists them all. Before a computer sleeps, its object saves the folder of the agent.
+- **Uses:** <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> Containers. Patterns 1 and 2.
+- **Hard:** After a sleep the files can come back, but running programs do not. A normal container cannot do that. And computers for strangers belong on machines that cannot read the data of the cloud. akua has no such machines yet.
 
-A draft of the head. It cannot run yet, and the names may change:
+<img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> A draft, without the part that saves the folder. It has not run, because akua has no containers yet. The calls are those of [Cloudflare Containers](https://developers.cloudflare.com/containers/):
 
 ```js
+import { Container, getContainer } from "@cloudflare/containers";
 import { DurableObject } from "cloudflare:workers";
 
-// A draft. HOSTS is planned.
-// vm-start and vm-pause would be small scripts of yours around Firecracker.
-export class Computer extends DurableObject {
-  async start(owner, machine) {
-    this.ctx.storage.kv.put("computer", { owner, machine });
-    await this.run("vm-start");
-    await this.used();
+// Head and hands: one object, one Linux computer. It starts when somebody asks for it.
+export class Vm extends Container {
+  defaultPort = 8080;
+  sleepAfter = "10m";
+}
+
+// All computers together.
+export class Vms extends DurableObject {
+  create(owner) {
+    const id = crypto.randomUUID();
+    this.ctx.storage.kv.put(id, { owner, since: Date.now() });
+    return id;
   }
-  // Called with everything the agent does. After ten quiet minutes the alarm rings.
-  used() {
-    return this.ctx.storage.setAlarm(Date.now() + 10 * 60 * 1000);
+  list() {
+    return [...this.ctx.storage.kv.list()];
   }
-  alarm() {
-    return this.run("vm-pause");
-  }
-  async run(command) {
-    const { machine } = this.ctx.storage.kv.get("computer");
-    const running = await this.env.HOSTS.get(machine).exec([command, this.ctx.id.toString()]);
-    if ((await running.exitCode) !== 0) throw new Error(`${command} failed on ${machine}`);
+  has(id) {
+    return this.ctx.storage.kv.get(id) !== undefined;
   }
 }
+
+// The API in front: POST /vms creates one, GET /vms lists them, /vms/ID/... goes to that computer.
+export default {
+  async fetch(request, env) {
+    const vms = env.VMS.getByName("all");
+    const id = new URL(request.url).pathname.split("/")[2];
+    if (id && (await vms.has(id))) return getContainer(env.VM, id).fetch(request);
+    if (id) return new Response("No such computer\n", { status: 404 });
+    if (request.method === "POST") return Response.json(await vms.create(await request.text()));
+    return Response.json(await vms.list());
+  },
+};
 ```
+
+One line in the settings says what is on the computer: `"containers": [{ "class_name": "Vm", "image": "./Dockerfile" }]`.
 
 ### Lovable or v0: one sentence, one app
 
@@ -263,16 +279,16 @@ export class Computer extends DurableObject {
 The computer with the graphics card under the desk becomes the AI for the whole team. No question goes to a provider of AI.
 
 - **How:** A ready-made server for models runs there, such as [vLLM](https://docs.vllm.ai) or [Ollama](https://docs.ollama.com). An app takes the questions, puts them in line, counts who uses how much, and passes them on through iroh. No open port.
-- **Uses:** Durable Objects for the line. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> `HOSTS`, also for the connection. Pattern 2.
+- **Uses:** Durable Objects for the line. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> `HOSTS`, for the connection to that computer. Pattern 2.
 - **Hard:** One card is soon busy. And if that computer is off, the AI is gone, unless you have a second one.
 
 ### Neon: Postgres that sleeps
 
-An app asks for a Postgres and has one. Without questions nothing runs, and a branch of the database for a test takes hardly any space.
+An app asks for a Postgres and has one. When nobody asks it anything, nothing runs. A branch of the database for a test takes little space.
 
-- **How:** One object per database is the head. Postgres runs on a machine, but its data lies in the storage of the cloud and not on that disk. If the machine dies, Postgres starts elsewhere with the same data.
-- **Uses:** <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> `HOSTS`, and bindings of your own such as `env.POSTGRES`. Pattern 2.
-- **Hard:** Never two Postgres on the same data. [Neon's own storage](https://neon.com/docs/introduction/branching) can branch like this, but we have not checked whether it can be run with only a few programs.
+- **How:** One object per database, and next to it an unchanged Postgres in a container. A second class in the same script is the API: create, list, branch. The object listens to Postgres like a second Postgres would, and stores every change. Only when a change is safe there does Postgres say "saved". If the machine dies, a new Postgres starts from the last copy and these changes.
+- **Uses:** R2 for the copies. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> Containers, and bindings of your own such as `env.POSTGRES`. Patterns 1 and 2.
+- **Hard:** This is only an idea. We have tried none of it, and above all we do not know how fast it can write.
 
 ### Okta or Cloudflare Access
 
@@ -306,17 +322,19 @@ An agency gives every customer a small cloud. When the customer sleeps, it sleep
 - **Uses:** <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> Code of strangers, billing, networks of their own. Patterns 1 and 2.
 - **Hard:** Code of strangers is the most dangerous thing on this page. That is why it comes last.
 
-## Better somewhere else
+## Possible too, but not our strength
 
-- **Fast everywhere in the world.** That takes hundreds of places. Keep it [at Cloudflare](comparison.md#together-with-cloudflare).
-- **Huge reports over all your data, and training AI models.** There, many machines work on one task. That is the opposite of one thing, one object.
+In the end these run on servers as well, so you could build them. Others are simply better placed.
+
+- **A CDN:** a small cache on servers in several places. The code is the easy part. It only gets fast with many places, and with a way to send each visitor to the nearest one. [Cloudflare has hundreds](comparison.md#together-with-cloudflare).
+- **Reports over huge amounts of data, and training AI models:** many containers, and one head that shares out the work. With very much data, what counts most is the connection between the machines.
 
 ## The next one is yours
 
 Take a product you know and ask three questions:
 
 1. **What is the one thing?** A document, a shop, a cluster. It gets an object.
-2. **Does it need hands?** A program that is no JavaScript has to run on a machine.
+2. **Does it need hands?** What cannot be a script goes into a container, and the object looks after it.
 3. **What wakes it, and who has to say yes?** That becomes a Workflow.
 
 Then [start with an app](getting-started.md), or see [which building blocks work](reference/workers.md).

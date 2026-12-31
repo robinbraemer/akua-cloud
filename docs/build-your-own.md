@@ -310,8 +310,8 @@ On a normal day everything runs on your own machines. On Black Friday the cloud 
 
 500 shops with three small computers each. If the internet is gone, a shop goes on selling, and settles with head office afterwards.
 
-- **How:** Every shop is a small cloud of its own. Each sale is stored there first, and a queue sends it on to head office.
-- **Uses:** Queues. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> Storage on your own machines, and a view of many clouds.
+- **How:** Every shop is a small cloud of its own. Each sale is stored in an object there first. An alarm sends it on to head office, again and again until head office confirms it.
+- **Uses:** Durable Objects with an alarm. <img src="images/coming.svg" alt="coming" height="18" align="absmiddle"> Storage on your own machines, and a view of many clouds.
 - **Hard:** The tills have to reach the cloud inside the shop, and there is no plan for that yet. And two shops can sell the same last piece.
 
 ### Cloudflare

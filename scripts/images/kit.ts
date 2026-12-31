@@ -159,20 +159,13 @@ export const shark = (x: number, y: number, h: number, id: string) =>
 // Machines ----------------------------------------------------------------------------------------------------------------
 export const led = (c: Look, x: number, y: number, on = true, r = 2.6) =>
   on ? dot(x, y, r * 2.4, c.ok, `opacity=".25"`) + dot(x, y, r, c.ok) : dot(x, y, r, c.lo, `opacity=".6"`);
-export const badge = (c: Look, x: number, y: number, g = 1) =>
-  `<g transform="translate(${x} ${y}) scale(${g})">${rect(0, 0, 40, 14, c.blue, 3)}${write("akua", 7.4, 10, 9.6, "#ffffff", "m")}</g>`;
+/** What kind of machine this is, written on it. Never a brand: these are computers people already have. */
+export const kind = (c: Look, x: number, y: number, text: string, size: number, on = true) =>
+  write(text, x, y, size, on ? c.ink : c.mid, "i6");
 export const miniPc = (c: Look, x: number, y: number, z = 0, on = true) =>
   (z ? "" : shadow(c, x, y, 92, 84)) +
   box(c, x, y, z, 92, 84, 26) +
-  onFront(
-    x,
-    y + 84,
-    z + 26,
-    (on ? badge(c, 7, 6) : rect(7, 6, 40, 14, c.faint, 3) + write("akua", 14.4, 16, 9.6, c.mid, "m")) +
-      rect(55, 10, 9, 5, "url(#glass)", 1) +
-      rect(68, 10, 9, 5, "url(#glass)", 1) +
-      led(c, 84.5, 12.8, on),
-  ) +
+  onFront(x, y + 84, z + 26, kind(c, 8, 18, "mini PC", 14.5, on) + rect(68, 10.5, 9, 5, "url(#glass)", 1) + led(c, 84.5, 12.8, on)) +
   onTop(x, y, z + 26, dot(46, 42, 21, "none", `stroke="${c.lo}" stroke-width="1" opacity=".7"`));
 export const tower = (c: Look, x: number, y: number, z = 0, h = 128) => {
   let v = "";
@@ -186,7 +179,7 @@ export const tower = (c: Look, x: number, y: number, z = 0, h = 128) => {
       z + h,
       rect(9, 9, 46, 12, "url(#glass)", 2) +
         (h > 100 ? rect(9, 26, 46, 5, c.faint, 1.5) : "") +
-        badge(c, 9, h > 100 ? 42 : 34) +
+        kind(c, 9, h > 100 ? 54 : 45, "PC", 15) +
         led(c, 52, h > 100 ? 66 : 26) +
         v,
     )
@@ -196,32 +189,29 @@ export const server = (c: Look, x: number, y: number, z = 0, on = true) => {
   let v = "";
   for (let i = 0; i < 5; i++)
     v +=
-      rect(57 + i * 21, 7, 17.5, 26, "url(#glass)", 2) +
-      rect(60.5 + i * 21, 27, 10.5, 1.6, c.glassText, 0.8, `opacity=".5"`) +
-      dot(63 + i * 21, 11.5, 1.3, on ? c.ok : c.lo);
+      rect(66 + i * 19, 7, 16, 26, "url(#glass)", 2) +
+      rect(69 + i * 19, 27, 10, 1.6, c.glassText, 0.8, `opacity=".5"`) +
+      dot(71 + i * 19, 11.5, 1.3, on ? c.ok : c.lo);
   return (
     (z ? "" : shadow(c, x, y, 176, 110)) +
     box(c, x, y, z, 176, 110, 40) +
-    onFront(
-      x,
-      y + 110,
-      z + 40,
-      (on ? badge(c, 9, 13) : rect(9, 13, 40, 14, c.faint, 3) + write("akua", 16.4, 23, 9.6, c.mid, "m")) + v + led(c, 168, 20, on),
-    )
+    onFront(x, y + 110, z + 40, kind(c, 8, 25.5, "server", 15.5, on) + v + led(c, 168, 20, on))
   );
 };
 /** A rack full of servers. `seed` varies what their fronts look like. */
 export const rack = (c: Look, x: number, y: number, z = 0, h = 226, deep = 96, seed = 0) => {
   const b = 108,
-    rows = Math.floor((h - 18) / 19),
-    step = (h - 21) / rows;
-  let v = rect(5, 5, b - 10, h - 13, "url(#glass)", 3) + rect(5, 5, b - 10, h - 13, "url(#shine)", 3);
+    head = 24,
+    rows = Math.floor((h - 13 - head) / 19),
+    step = (h - 16 - head) / rows;
+  let v =
+    kind(c, 8, 18.5, "rack", 16) +
+    rect(5, head, b - 10, h - 8 - head, "url(#glass)", 3) +
+    rect(5, head, b - 10, h - 8 - head, "url(#shine)", 3);
   for (let i = 0; i < rows; i++) {
-    const yy = 9.5 + i * step,
+    const yy = head + 4.5 + i * step,
       kind = (i * 5 + seed * 3) % 4;
-    v +=
-      rect(10, yy, b - 20, 15.5, c.glassLine, 1.8, `opacity=".75"`) +
-      `<g transform="translate(13 ${yy + 3.2}) scale(.64)">${rect(0, 0, 40, 14, c.blue, 3)}${write("akua", 7.4, 10, 9.6, "#ffffff", "m")}</g>`;
+    v += rect(10, yy, b - 20, 15.5, c.glassLine, 1.8, `opacity=".75"`) + rect(14, yy + 3.4, 24, 8.6, c.glass[1]!, 0.8);
     if (kind === 0) for (let k = 0; k < 6; k++) v += rect(45 + k * 6.6, yy + 3.4, 4.6, 8.6, c.glass[1]!, 0.8);
     else if (kind === 1)
       v += rect(45, yy + 4.5, 38, 1.4, c.glassText, 0.7, `opacity=".32"`) + rect(45, yy + 9, 27, 1.4, c.glassText, 0.7, `opacity=".32"`);
@@ -255,7 +245,6 @@ export const desk = (c: Look, x: number, y: number, z: number, b: number, t: num
 };
 export const mug = (c: Look, x: number, y: number, z = 0) => {
   const [a, b] = at(x, y, z);
-  const o = `stroke="${c.mid}"`;
   return `<g transform="translate(${n(a)} ${n(b)}) scale(.72)"><path d="M15 -22c14 -3 14 17 0 14" fill="none" stroke="${c.blueSide}" stroke-width="4"/><path d="M-17 -30v26c0 9 34 9 34 0v-26" fill="${c.blue}"/><ellipse cy="-30" rx="17" ry="6.6" fill="${c.blueTop}"/><ellipse cy="-29.4" rx="13.5" ry="4.8" fill="${c.blueSide}"/><path d="M-4 -44c-5 -6 5 -9 0 -16M6 -42c-5 -6 5 -9 0 -16" fill="none" stroke="${c.lo}" stroke-width="2" stroke-linecap="round"/></g>`;
 };
 export const plant = (c: Look, x: number, y: number, z = 0, s = 1) => {

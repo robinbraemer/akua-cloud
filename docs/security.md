@@ -42,4 +42,4 @@ Ordered by how much they should worry you.
 
 ## Reporting a problem
 
-There is no address for reports yet. It has to exist before this project becomes public.
+Please report it privately, not in an issue: [how](../.github/SECURITY.md).

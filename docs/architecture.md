@@ -20,6 +20,15 @@ Look inside any machine of the cloud and you find the same: two programs and the
 
 akua and cello are two processes, so that one can restart or crash without the other. On Linux, systemd keeps both running. On a Mac, akua looks after cello, and cello ends when akua does.
 
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/on-top-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="images/on-top-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="images/on-top-dark.svg">
+  <img width="100%" src="images/on-top.svg" alt="A row of machines is the ground. On it stand your app and a database, drawn solid, because they work today. A private network, a front door, containers and Kubernetes have dashed lines, because they are still coming.">
+</picture>
+</p>
+
 ## What belongs into the base
 
 Only what must be there before a script can run. Three questions decide it:

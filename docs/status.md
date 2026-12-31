@@ -26,8 +26,10 @@ Each point but the last two has an automatic test that uses akua the way a perso
 | **Next** | **Storage on your own machines.** They keep all data and agree among themselves. R2 or S3 become a copy that you may have, always encrypted. **Taking a machine out** with `akua host remove`: it hands over what it holds, and has no access any more. **Growing from any machine**, also from the Mac you started on. |
 | **Before real use** | Dangerous steps only with your fingerprint, and a second way on paper. Remove an app. Secrets. Rebuild everything from a copy, and go back to an earlier moment. Logs, metrics, warnings |
 | **What goes on top** | Scripts that run commands on machines and open connections between them. With these: a public entrance with your own domain and rules for who may enter, private networks, Postgres on the storage of the cloud, containers, Kubernetes. The whole cloud described in one file. Your own rules for who may deploy. Propose and approve versions |
+| **Apps that manage the cloud** | How a new version goes live, who may do what, when a server is added. The code of an app in a Git repository next to it, and an app that reacts to a push. Servers that such an app orders and gives back |
 | **By itself** | Updates that nobody notices. A replacement for a lost machine, after you said yes. Machines at home without an open port |
-| **For others** | Code of strangers behind a wall of its own. Clouds that sleep as a whole and wake up for a request |
+| **For others** | Code of strangers behind a wall of its own. Clouds that sleep as a whole and wake up for a request. Your software in the cloud of a customer, who says yes to each version |
+| **Only an idea so far** | Playing an error of yesterday again, with the code and the data of that moment |
 
 An order, not a promise. There are no dates.
 

@@ -23,7 +23,7 @@ You write apps the way you do for Cloudflare Workers.
 
 ## Just add machines.
 
-**Start with one.** There is no download yet, so you build it once. For now this first machine is a Mac with Apple silicon, [Rust](https://rustup.rs) and the Xcode command line tools. The build took about seven minutes on ours, a JavaScript engine is part of it.
+**Start with one.** There is no download yet, so you build it once. For now this first machine is a Mac with Apple silicon, [Rust](https://rustup.rs) and the Xcode command line tools. The first build takes a while, because a JavaScript engine is part of it.
 
 ```sh
 git clone git@github.com:robinbraemer/akua-cloud.git && cd akua-cloud
@@ -35,9 +35,9 @@ akua deploy examples/guestbook
 akua open guestbook
 ```
 
-That is a whole cloud, with storage that survives a crash. No account, no questions.
+That is a whole cloud, with storage that survives a crash. No account, no questions. [Getting started](docs/getting-started.md) goes on from here, up to an app of your own.
 
-**Add more when you want to.** Every machine runs the same program, and none of them is in charge. A new one joins with a single line that `akua invite` prints for you. With two, a write only counts once both have it. For now several machines need Linux and a storage bucket at R2 or S3, and a cloud that starts on a Mac stays on that Mac. [Step by step](docs/getting-started.md#more-machines).
+**Add more when you want to.** Every machine runs the same program, and none of them is in charge. A new one joins with a single line that `akua invite` prints for you. With two, a write only counts once both have it. For now several machines need Linux and a storage bucket at R2 or S3, and a cloud that starts on a Mac stays on that Mac. [Step by step](docs/guides/machines.md).
 
 There is no home edition and no enterprise edition. It's meant to be the same thing at your desk and in the rack.
 
@@ -54,7 +54,7 @@ There is no home edition and no enterprise edition. It's meant to be the same th
 
 Sharks almost never bite internet cables. People trip over them all the time.
 
-So we took machines away while orders kept coming in: network off, programs killed, power off. Everything that had been confirmed was still there, and after a few seconds the other machine carried on. That was a cloud of two virtual machines on one computer. [How we measured](docs/status.md#measurements).
+So we took away one machine at a time while orders kept coming in: network off, programs killed, power off. Everything that had been confirmed was still there, and after a few seconds the other machine carried on. That was a cloud of two virtual machines on one computer. [How we measured](docs/status.md#measurements).
 
 Afterwards there is nothing to repair. Switch the machine back on, and it joins again by itself.
 
@@ -85,7 +85,7 @@ Add a function that others may call, deploy it, and every app in your cloud can 
 await env.DB.query("orders", "INSERT INTO orders (item) VALUES (?)", "one cloud");
 ```
 
-Both halves are in the box: [`examples/database`](examples/database) and [`examples/orders`](examples/orders).
+Both halves are in the box: [`examples/database`](examples/database) and [`examples/orders`](examples/orders). [How to use them](docs/guides/shared-database.md).
 
 Private networks, a front door for the public, containers and even Kubernetes are meant to work the same way: scripts on top that you can read, change or throw out. The base stays small. It connects machines, runs code and keeps data. [How it works](docs/architecture.md).
 
@@ -97,19 +97,27 @@ Private networks, a front door for the public, containers and even Kubernetes ar
 | More machines by invitation, on Linux | Your own disks as the only storage, no bucket |
 | A machine that dies without warning | Growing from the Mac you started on |
 | Many apps side by side, each with its own data | Taking a machine out in good order |
-| Services that your apps share | Later: your own domain, private networks, containers, Kubernetes |
+| Services that your apps share | Secrets, backups, logs by command |
+| Most of Cloudflare Workers: [the list](docs/reference/workers.md) | Later: your own domain, private networks, containers, Kubernetes |
 
 **Before you rely on it:**
 
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
+- **Both machines at once is too many.** If two go down together, confirmed writes can be missing afterwards, even if both come back. The fix is not in this version yet. [What we measured](docs/status.md#known-limits).
 - **Several machines still need a bucket at R2 or S3.** What lies in it is not encrypted yet, so put nothing in there that must not leak. Doing without it is the [next step](docs/status.md#roadmap).
 - **The program still speaks German.** We're on it.
 
 All of it, with limits and numbers: [status](docs/status.md).
 
-## Read on
+## Documentation
 
-[Get started](docs/getting-started.md) · [How it works](docs/architecture.md) · [Day to day](docs/operations.md) · [Security](docs/security.md) · [What belongs where](docs/comparison.md) · [Contributing](CONTRIBUTING.md)
+| | |
+| --- | --- |
+| **[Get started](docs/getting-started.md)** | From nothing to your own app |
+| **[Guides](docs/README.md#i-want-to)** | One task each: your own project, staging, a shared database, more machines, logs |
+| **Look it up** | [Commands](docs/reference/commands.md) · [Workers features](docs/reference/workers.md) · [Files, ports and limits](docs/reference/files.md) · [Troubleshooting](docs/troubleshooting.md) |
+| **Understand it** | [How it works](docs/architecture.md) · [Security](docs/security.md) · [What belongs where](docs/comparison.md) · [Status](docs/status.md) |
+| **Take part** | [Contributing](CONTRIBUTING.md) · [Examples](examples) |
 
 ## Thanks
 

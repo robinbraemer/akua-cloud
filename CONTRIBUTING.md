@@ -1,32 +1,49 @@
 # Contributing
 
-The project is not open for contributions yet: the license is not decided, and development happens in another repository from which this one is generated. This page is for finding your way in the code.
+**We cannot take changes yet.** The license is not decided, and development happens in another repository from which `akua/` and `cello/` here are generated. This page helps you to build it, test it and find your way in the code.
+
+## Build
+
+```sh
+sh scripts/build.sh
+```
+
+You need [Rust](https://rustup.rs) and a C compiler (on a Mac: `xcode-select --install`). It builds cello first and then akua, which carries cello inside. The result is `akua/target/release/akua`, for the kind of machine you build on.
+
+## Test
+
+```sh
+sh scripts/check.sh                                  # links, language and examples. Seconds
+cd akua
+cargo test                                           # quick, touches nothing
+cargo test --test story_8 -- --ignored --nocapture   # a cloud on this Mac, in a folder of its own
+```
+
+The last one needs a build first. `scripts/check.sh` deploys the examples only if there is a build.
+
+The tests `story_1` to `story_5` play on four machines, described in [`akua/tests/maschinen/mod.rs`](akua/tests/maschinen/mod.rs). **They wipe those machines.** They expect them to be set up by hand, for which there is no guide yet.
+
+cello has tests of its own, see [its guide](cello/CONTRIBUTING.md).
 
 ## Where things are
 
 | | |
 | --- | --- |
-| [`akua/`](akua) | The program every machine runs, about 2,200 lines of Rust. [Map of the files](akua/README.md) |
+| [`akua/`](akua) | The program every machine runs, about 2,300 lines of Rust. [Map of the files](akua/README.md) |
 | [`cello/`](cello) | The runtime, [with changes of ours](docs/cello-changes.md) |
-| [`examples/`](examples), [`akua/examples/`](akua/examples) | Small apps, and a [service](examples/database) that other apps use. The tests use the second folder |
-| [`docs/`](docs) | These pages, with their pictures in `docs/images` |
-| [`scripts/build.sh`](scripts/build.sh) | Builds everything for this machine |
-| [`scripts/images/`](scripts/images) | Draws all pictures, for light and dark pages, wide and narrow, and the ones for sharing: `bun install && bun draw.ts` there. The letters are outlines of [Inter](https://rsms.me/inter/) and [Geist Mono](https://vercel.com/font) (both OFL) |
-| [`scripts/sync.sh`](scripts/sync.sh) | Refreshes `akua/` and `cello/` from one commit of the development repository, one way |
+| [`docs/`](docs/README.md) | The documentation, with its pictures in `docs/images` |
+| [`examples/`](examples) | Small apps to deploy and copy from |
+| [`scripts/build.sh`](scripts/build.sh) | Builds everything |
+| [`scripts/check.sh`](scripts/check.sh) | Checks the documentation and the examples |
+| [`scripts/sync.sh`](scripts/sync.sh) | Refreshes `akua/` and `cello/` from one commit of the development repository. One way: changes made to them here are lost |
+| [`scripts/images/`](scripts/images) | Draws all pictures: `bun install && bun draw.ts` there. The letters are outlines of [Inter](https://rsms.me/inter/) and [Geist Mono](https://vercel.com/font) (both OFL) |
 
-## Test
+## What we look for
 
-```sh
-cd akua
-cargo test                                                # quick, touches nothing
-cargo test --test story_8 -- --ignored --nocapture        # a cloud on this Mac, in a folder of its own
-```
+- **Like Cloudflare.** We look at how Cloudflare does it first, and differ only for a good reason.
+- **A script instead of a feature.** If an app can do it, it does not belong into the base. [The three questions](docs/architecture.md#what-belongs-into-the-base)
+- **One test that uses it like a person would,** for every feature.
+- **Numbers with a story.** How it was measured, how often, and what it does not prove.
+- **Small and simple before complete.**
 
-The second one needs `sh scripts/build.sh` first. The tests `story_1` to `story_5` play on four machines, described in [`akua/tests/maschinen/mod.rs`](akua/tests/maschinen/mod.rs). They wipe those machines, and expect them to be set up by hand, for which there is no guide yet. Their names were changed for this repository.
-
-## How we work
-
-- Look at how Cloudflare does it first, and deviate only for a good reason.
-- Every feature has one test that uses it like a person would.
-- Every number comes with how it was measured and what it does not prove.
-- Small and simple before complete.
+Documentation is plain English in short sentences. It describes what works today. What is missing goes into the [status](docs/status.md).

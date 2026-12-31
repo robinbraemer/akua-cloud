@@ -117,13 +117,13 @@ Most of this will not be part of akua. It will be apps: take one, change it, or 
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/possible-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/images/possible-narrow.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/possible-dark.svg">
-  <img width="100%" src="docs/images/possible.svg" alt="Four things your cloud could do. Your own GitHub (ran in an experiment): Push, and an app tests it and shows a preview. Every branch got its own preview, and main went live only after a yes. Private networks (ran in an experiment): One for the shop, another for the office. Two networks with the same addresses shared two machines and stayed apart. Yesterday's error, again (coming): With the code and the data of that moment. When an object moves, its old state is already kept for 30 days. A finer history is missing. Start on your laptop (coming): Add servers when it grows, then take the laptop out. In an experiment, a small cloud moved from one Linux machine to another, with all its data.">
+  <img width="100%" src="docs/images/possible.svg" alt="Four things your cloud could do. Your own GitHub (ran in an experiment): Push, and an app tests it and shows a preview. Every branch got its own preview, and main went live only after a yes. Kubernetes, as an app (ran in an experiment): Start a cluster when you need one. It passed 465 of the 467 official conformance tests. The other two need a second machine. Private networks (ran in an experiment): One for the shop, another for the office. Two networks with the same addresses shared two machines and stayed apart. Yesterday's error, again (coming): With the code and the data of that moment. When an object moves, its old state is already kept for 30 days. A finer history is missing.">
 </picture>
 </p>
 
 [What exactly ran](docs/status.md#tried-in-experiments), and what those experiments don't show.
 
-Further out: <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Postgres, Kubernetes that sleeps when nobody needs it, and servers that an app rents on a busy night. [Roadmap](docs/status.md#roadmap)
+Further out: <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Kubernetes that sleeps when nobody needs it, Postgres, servers that an app rents on a busy night, and starting on your laptop and taking it out later. [Roadmap](docs/status.md#roadmap)
 
 ## Try it yourself
 
@@ -167,11 +167,11 @@ What works, what comes next and every number: [status](docs/status.md).
 
 ## Documentation
 
-| | |
+| You want to | Go to |
 | --- | --- |
 | **[Get started](docs/getting-started.md)** | From nothing to your own app |
-| **[Guides](docs/README.md#i-want-to)** | One task each: your own project, staging, a shared database, more machines, logs |
-| **Look it up** | [Commands](docs/reference/commands.md) · [Workers features](docs/reference/workers.md) · [Files, ports and limits](docs/reference/files.md) · [Troubleshooting](docs/troubleshooting.md) |
+| **[Follow a guide](docs/README.md#i-want-to)** | One task each: your own project, staging, a shared database, more machines, logs |
+| **Look something up** | [Commands](docs/reference/commands.md) · [Workers features](docs/reference/workers.md) · [Files, ports and limits](docs/reference/files.md) · [Troubleshooting](docs/troubleshooting.md) |
 | **Understand it** | [How it works](docs/architecture.md) · [Security](docs/security.md) · [What belongs where](docs/comparison.md) · [Status](docs/status.md) |
 | **Take part** | [Contributing](CONTRIBUTING.md) · [Examples](examples) |
 

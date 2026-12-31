@@ -15,7 +15,7 @@
 
 ## Ports
 
-| | |
+| Port | What for |
 | --- | --- |
 | UDP 7443 | Linux: how machines talk to each other and to you. The only one open to the network |
 | TCP 8080 on `127.0.0.1` | Linux: the apps, for programs on that machine |
@@ -25,7 +25,7 @@
 
 ## Limits
 
-| | |
+| What | Limit |
 | --- | --- |
 | Size of an app | 64 MB compressed |
 | Name of an app | 1 to 63 characters: `a` to `z`, digits and `-`, not at the beginning or end. `akua-door` is taken |

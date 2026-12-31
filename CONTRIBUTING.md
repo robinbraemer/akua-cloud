@@ -27,7 +27,7 @@ cello has tests of its own, see [its guide](cello/CONTRIBUTING.md).
 
 ## Where things are
 
-| | |
+| Where | What |
 | --- | --- |
 | [`akua/`](akua) | The program every machine runs, about 2,300 lines of Rust. [Map of the files](akua/README.md) |
 | [`cello/`](cello) | The runtime, [with changes of ours](docs/cello-changes.md) |

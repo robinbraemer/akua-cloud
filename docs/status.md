@@ -21,18 +21,19 @@ Each point but the last two has an automatic test that uses akua the way a perso
 
 ## Tried in experiments
 
-These things ran, but they are not in akua. The code of the experiments is not in this repository. Each one worked on a small scale, which shows that it can be done, not that it is done.
+These things ran, but they are not in akua. The code of the experiments is not in this repository. They were small, and they show that something can be done, not that it is done.
 
 | | What ran | Runs | What it does not show |
 | --- | --- | --- | --- |
 | **An app that handles new versions** | It showed a preview, waited for a yes and only then went live. We killed it with `kill -9` while it was waiting, and it went on waiting | 2 | The switch to live was a stand-in that only took notes. One Mac. Nobody checked who gave the yes |
 | **Your own GitHub** | We pushed with the normal `git`. An app tested the code, made a preview for each branch, and listed them on a page of its own. `main` went live after a yes. If a test failed, nothing came out | 3 | The same stand-in. One Mac, small projects, no containers |
+| **Kubernetes, as an app** | A whole Kubernetes 1.38 as one Worker on cello 0.8, with the state of each cluster in a Durable Object. 465 of the 467 official conformance tests passed. After we lost the server, the same pod ran again 12 to 26 seconds later | 1 of each test | The two that failed need a second machine in the cluster. This is no official certificate. One rented server, and not with akua. cello still needs changes for it, which our test code imitated. Sleeping when nobody needs it: we only measured parts of that |
 | **Private networks** | Two networks with the same addresses and names across two Linux machines. Neither saw the other, and a removed one was gone at once | 2 | Set up by a script as root, not by an app. No firewall inside a network. Virtual machines |
 | **Moving a small cloud** | Stopped on one Linux machine, copied, started on another. 200 of 200 entries were there, and it went on writing | 3 | From a Mac to Linux. While it is running. Large data |
 
 ## Roadmap
 
-| | |
+| When | What |
 | --- | --- |
 | **Next** | **Storage on your own machines.** They keep all data and agree among themselves. R2 or S3 become a copy that you may have, always encrypted. **Taking a machine out** with `akua host remove`: it hands over what it holds, and has no access any more. **Growing from any machine**, also from the Mac you started on. |
 | **Before real use** | Dangerous steps only with your fingerprint, and a second way on paper. Remove an app. Secrets. Rebuild everything from a copy, and go back to an earlier moment. Logs, metrics, warnings |

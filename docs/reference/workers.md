@@ -2,7 +2,7 @@
 
 Which parts of Cloudflare Workers work in akua, as of December 31, 2026.
 
-| | |
+| Sign | Meaning |
 | --- | --- |
 | ✓ **tried** | A small app used it through akua, on one Mac. One or a few calls, not a full test |
 | ○ **not tried** | [cello](../../cello), the runtime inside akua, says it can do it. Nobody has tried it through akua |
@@ -79,7 +79,7 @@ What cello does not know stops the deploy, with the name of the setting. For the
 
 ## Other settings in the wrangler file
 
-| | |
+| Setting | What happens |
 | --- | --- |
 | `name`, `main`, `compatibility_date`, `compatibility_flags`, `migrations`, `triggers`, `no_bundle`, `env`, `$schema` | Used |
 | `build`, `define`, `rules` | Used by wrangler when the project has a `package.json`, refused without |

@@ -44,7 +44,7 @@ Teams, customers, isolation, renting machines, who may enter: all of these are t
 A Durable Object lives on exactly one machine at a time and has its own SQLite database on the disk there. Its answer is held back until its writes are stored:
 
 - **While two or more machines run,** when another one has them on its disk.
-- **While only one Linux machine runs,** when the storage outside has them. So each write waits for a round trip, which is slower.
+- **While only one Linux machine runs,** when the storage outside has them. So each write waits for a round trip. We have not measured what that costs.
 - **On a single Mac,** when they are on its disk. This includes the cache of the drive itself, which costs about 6 ms for each write one after another.
 
 **Today** several machines also share a bucket at R2 or S3. Finished files go there, and it is the referee that says which machine owns which object. **Next** the machines do both by themselves, and the bucket turns into a copy you may have. Your apps will not notice the difference.
@@ -81,7 +81,7 @@ Every machine holds a lease and keeps renewing it. If it stops, the lease runs o
 
 The other machine first adds the writes it kept as a copy, then continues. Requests that arrive in between wait.
 
-**Does it still accept writes when only one is left?** Yes. In [our test](status.md#measurements) orders went on after the pause. There is no second machine to hold a copy now, so each write waits until the bucket has it, which is slower. Until the other one is back, nothing else may fail.
+**Does it still accept writes when only one is left?** Yes. In [our test](status.md#measurements) orders went on after the pause. There is no second machine to hold a copy now, so each write waits until the bucket has it. That should make it slower, but we have not measured by how much. Until the other one is back, nothing else may fail.
 
 **What is where?** With several machines, the bucket holds everything: the code of your apps, their settings, all data, and who owns what. The disk of each machine holds a working copy of the objects that live there, and the newest writes of its neighbour until they have reached the bucket. On a single Mac there is no bucket, and everything is on its disk.
 

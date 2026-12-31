@@ -382,16 +382,14 @@ const containers = (c: Look, x: number, y: number) => {
     onFront(x + a, y + 58, z + 40, [0, 1, 2, 3, 4].map((i) => rect(8 + i * 11, 7, 1.4, 26, c.blue, 0, 'opacity=".6"')).join(""));
   return dashed(one(0, 0) + one(66, 0) + one(32, 41));
 };
-const cluster = (c: Look, x: number, y: number) =>
-  dashed(
-    [0, 1, 2]
-      .flatMap((z) =>
-        [0, 1].flatMap((d) =>
-          [0, 1, 2].filter((a) => z < 2 || (a < 2 && d > 0)).map((a) => box(c, x + a * 37, y + d * 37, z * 36, 32, 32, 32, planned(c))),
-        ),
-      )
-      .join(""),
-  );
+const cubes = (c: Look, x: number, y: number) =>
+  [0, 1, 2]
+    .flatMap((z) =>
+      [0, 1].flatMap((d) =>
+        [0, 1, 2].filter((a) => z < 2 || (a < 2 && d > 0)).map((a) => box(c, x + a * 37, y + d * 37, z * 36, 32, 32, 32, planned(c))),
+      ),
+    )
+    .join("");
 /** Machines side by side: together they are the ground on which everything stands. */
 const ground = (c: Look, b: number, t: number, count: number) => {
   const one = b / count;
@@ -467,7 +465,7 @@ const onTopOf = {
             network(c, 366, 62) +
             door(c, 534, 76) +
             containers(c, 662, 62) +
-            cluster(c, 846, 56) +
+            dashed(cubes(c, 846, 56)) +
             names.map(([text, x, y, z], i) => label(c, x, y, z, text, i < 2)).join(""),
           0.92,
         ),
@@ -506,7 +504,7 @@ const onTopOf = {
             network(c, 14, 60) +
             door(c, 160, 72) +
             containers(c, 270, 60) +
-            cluster(c, 430, 52) +
+            dashed(cubes(c, 430, 52)) +
             names.map(([text, x, y, z]) => label(c, x, y, z, text, false, 22)).join(""),
           0.92,
         ),
@@ -719,16 +717,6 @@ const deploy = steps(
 // What it could become: four scenes, and for each of them why we think it can be done ------------------------------------
 
 const red = (c: Look) => (c.name === "light" ? "#d92d20" : "#ff9d92");
-const laptop = (c: Look, x: number) =>
-  dashed(
-    box(c, x, 30, 0, 92, 72, 7, planned(c)) +
-      onFront(
-        x,
-        32,
-        72,
-        rect(0, 0, 92, 64, c.card, 4, `stroke="${c.blue}" stroke-width="1.8"`) + rect(8, 9, 40, 7, c.blue, 2, 'opacity=".35"'),
-      ),
-  );
 /** Two private networks across the same two machines. Each has its own colour. */
 const twoNetworks = (c: Look) => {
   const net = (y: number, up: number, colour: string, name: string) => {
@@ -754,6 +742,13 @@ const dreams: readonly Dream[] = [
     stage: "tried",
     why: ["Every branch got its own preview, and", "main went live only after a yes."],
     draw: (c) => pane(c, 36, 62, 0, "our code", branches, 1.36, "tried", 100),
+  },
+  {
+    title: "Kubernetes, as an app",
+    text: "Start a cluster when you need one.",
+    stage: "tried",
+    why: ["It passed 465 of the 467 official conformance", "tests. The other two need a second machine."],
+    draw: (c) => cubes(c, 68, 36),
   },
   {
     title: "Private networks",
@@ -783,13 +778,6 @@ const dreams: readonly Dream[] = [
         1.36,
         "coming",
       ),
-  },
-  {
-    title: "Start on your laptop",
-    text: "Add servers when it grows, then take the laptop out.",
-    stage: "coming",
-    why: ["In an experiment, a small cloud moved from one", "Linux machine to another, with all its data."],
-    draw: (c) => laptop(c, L) + miniPc(c, S, 24, 0) + page(c, S),
   },
 ];
 const possibleTitle = `Four things your cloud could do. ${dreams.map((d) => `${d.title} (${d.stage === "tried" ? TRIED : "coming"}): ${d.text} ${d.why.join(" ")}`).join(" ")}`;

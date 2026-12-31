@@ -49,7 +49,7 @@ sudo ./akua up INVITATION         # every other one
 sudo ./akua up                    # again, for example with a newer akua
 ```
 
-| | |
+| Part | Meaning |
 | --- | --- |
 | `INVITATION` | What `akua invite` printed |
 | `--owner YOUR_KEY` | The public key of your machine. `akua` prints it there while it has no cloud |
@@ -66,7 +66,7 @@ Stops the cloud on this Mac. All data stays. On Linux use `systemctl stop akua a
 akua deploy [FOLDER]
 ```
 
-| | |
+| Part | Meaning |
 | --- | --- |
 | `FOLDER` | The folder of the app. Default: the one you are in |
 | `--env NAME` | Deploys this environment of the wrangler file as an app `<name>-<NAME>`. [Staging](../guides/staging.md) |
@@ -80,7 +80,7 @@ A new version is rehearsed first and counts only if it starts. If it does not, n
 akua open [APP]
 ```
 
-| | |
+| Part | Meaning |
 | --- | --- |
 | `APP` | Which app. Without it, the only one there is, or a list |
 | `--port N` | The port on your machine. Default: `4400` |
@@ -94,7 +94,7 @@ Prints the command that adds one Linux machine. It is valid for one hour and one
 
 ## Variables
 
-| | |
+| Variable | Meaning |
 | --- | --- |
 | `AKUA_HOME` | The folder for the key and data on your machine. Default: `~/.config/akua-cloud`. Each folder is one cloud, so with several folders you have several clouds |
 | `AKUA_BUCKET` | Linux: the bucket, `s3://NAME` |

@@ -16,4 +16,4 @@ Cloudflare has [348 cities](https://www.cloudflare.com/network/) and absorbs att
 
 ## Together with Kubernetes
 
-A cluster can be one more service on top: something you ask for, not something you begin with. That is [planned](status.md#roadmap) and worked once in an experiment. Volumes belong in the cluster, not in the base, because here any machine may go.
+A cluster can be one more service on top: something you ask for, not something you begin with. That is [planned](status.md#roadmap), and a whole cluster already ran [in an experiment](status.md#tried-in-experiments). Volumes belong in the cluster, not in the base, because here any machine may go.

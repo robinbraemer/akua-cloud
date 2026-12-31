@@ -4,7 +4,7 @@ New here? Begin with [getting started](getting-started.md). It ends with an app 
 
 ## I want to
 
-| | |
+| Task | Guide |
 | --- | --- |
 | Bring a Workers project I already have | [Deploy your project](guides/deploy.md) |
 | Try a change next to the live app | [Staging](guides/staging.md) |

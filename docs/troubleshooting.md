@@ -95,7 +95,7 @@ The first four we have seen on real machines or in tests. For the others we read
 
 ## A cloud of an older version
 
-The version of January 1, 2027, stores its data in a new format. It does not open a cloud that an older akua has made, and nothing converts one yet. **Nothing is lost:** the new version leaves the data alone, and the old one opens it again. We tried both.
+The version of January 1, 2027, stores its data in a new format. It does not open a cloud that an older akua has made, and nothing converts one yet. **Nothing is lost:** the new version leaves the data alone, and the old one opens it again. We tried both on a Mac, not yet on Linux.
 
 | Where | What you see |
 | --- | --- |

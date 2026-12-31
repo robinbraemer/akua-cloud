@@ -66,6 +66,7 @@ An order, not a promise. There are no dates.
 - One machine alone works on a Mac, several machines on Linux. The two cannot be mixed yet, and data does not move from one to the other.
 - `akua invite` does not work for a cloud on a Mac yet, although `akua` suggests it there.
 - **A machine that was part of the cloud cannot be shut out again.** [What that means](security.md#known-gaps). There is no command to remove an app either.
+- **If all machines get new addresses at the same time, they do not find each other any more.** We only know this from the code. There is no command for it yet. One that moves alone tells the others by itself.
 - While a machine is gone, `akua` takes about a second longer to answer.
 
 **Apps**

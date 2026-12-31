@@ -132,7 +132,7 @@ Most of this will not be part of akua. It will be apps: take one, change it, or 
 </picture>
 </p>
 
-[What exactly ran](docs/status.md#tried-in-experiments), and what those experiments don't show.
+[What exactly ran](docs/status.md#tried-in-experiments), and what those experiments don't show. For fourteen ideas and how each could be built, see [Build your own ...](docs/build-your-own.md)
 
 Further out: <img src="docs/images/coming.svg" alt="coming" height="18" align="absmiddle"> Kubernetes that sleeps when nobody needs it, Postgres, servers that an app rents on a busy night, and starting on your laptop and taking it out later. [Roadmap](docs/status.md#roadmap)
 

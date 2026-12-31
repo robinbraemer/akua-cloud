@@ -21,7 +21,7 @@ Each point but the last two has an automatic test that uses akua the way a perso
 
 ## Tried in experiments
 
-These things ran, but they are not in akua. The code of the experiments is not in this repository. They were small, and they show that something can be done, not that it is done.
+These things ran, but they are not in akua. The code of the experiments is not in this repository. They were small, and they show that something can be done, not that it is done. How they could become apps of your own: [Build your own ...](build-your-own.md).
 
 | | What ran | Runs | What it does not show |
 | --- | --- | --- | --- |

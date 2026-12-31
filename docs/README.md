@@ -25,6 +25,7 @@ New here? Begin with [getting started](getting-started.md). It ends with an app 
 
 - [How it works](architecture.md): the parts, a request, a failure, a deploy
 - [Security](security.md): who may do what, and the known gaps
+- [Build your own ...](build-your-own.md): fourteen ideas, the three patterns behind them, and what is hard
 - [What belongs where](comparison.md): next to Cloudflare, Kubernetes and others
 - [Status](status.md): what is tested, what is missing, what comes next
 - [What we changed in cello](cello-changes.md)

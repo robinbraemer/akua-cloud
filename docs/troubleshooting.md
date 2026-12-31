@@ -35,6 +35,7 @@ First step for anything else: type `akua`. It says what runs and what to do.
 | `Die App lässt sich nicht bauen` | wrangler could not build it | Its own message follows, at the end of a long text |
 | `command not found` inside of it, for example `esbuild` | The `build` command does not find the tools of the project | [One more word in front](guides/deploy.md#a-build-command-of-your-own) |
 | `Der Name "…" geht nicht` | Only `a` to `z`, digits and `-` | Change `name` |
+| `predecessor recovery in progress` | cello has just crashed and is putting its data in order. Your other apps are still there | Try again in a few seconds |
 | `Die neue Version startet nicht` | Your code fails while loading | The reason follows, mostly a typing mistake or an error outside of a function |
 | `load carried script "…"` | A service your app binds to is not there | Deploy that service first |
 | `In der wrangler-Datei fehlt "env"` | This environment is not in the file | Add it. [Staging](guides/staging.md) |

@@ -9,11 +9,11 @@ akua deploy my-app     # another one
 
 ## TypeScript, npm packages, or more than one file
 
-The project needs a `package.json` and its own `wrangler`. akua uses it to build, and sends nothing to Cloudflare.
+The project needs a `package.json` and its own `wrangler`. akua uses it only to build. Your app and its data do not go to Cloudflare, but wrangler sends usage data there unless you switch that off:
 
 ```sh
 bun add -d wrangler     # or npm install -D wrangler
-akua deploy
+WRANGLER_SEND_METRICS=false akua deploy
 ```
 
 One plain JavaScript file needs neither.

@@ -23,11 +23,12 @@ An invitation is a random secret, valid for one hour and one machine. The cloud 
 
 ## Where your data is
 
-- **On a single Mac:** in one folder on its disk, nowhere else.
-- **On several machines:** on their disks and, all of it, in the bucket. The provider of the bucket can read it, see [known gaps](#known-gaps).
-- **Nowhere else.** akua talks to your machines and your bucket. There is no server of ours, no account and no usage data. What your apps send out themselves is up to them.
+- **On a single Mac:** in one folder on its disk. akua makes no copy anywhere else.
+- **On several machines:** on their disks and in the bucket, where all of it ends up. The provider of the bucket can read it, see [known gaps](#known-gaps).
+- **Not with us.** akua talks to your machines and your bucket. There is no server of ours and no account, and akua itself sends no usage data. What your apps send out is up to them.
+- **One exception while you deploy:** If your project has a `package.json`, akua builds it with your own wrangler, which sends usage data to Cloudflare unless you set `WRANGLER_SEND_METRICS=false`. We read this in the documentation of wrangler and did not record the traffic.
 
-**Can everything stay in Europe, without an American company?** Your machines can be anywhere. The bucket is the hard part: Amazon and Cloudflare are American companies, and Hetzner's storage [cannot do what cello needs](https://cello.ryuzcorp.com/guides/storage). You can run an S3 server of your own, which is what we did in all our tests, with [versitygw](https://github.com/versity/versitygw). It is then one more machine to look after, and if it is out of reach, your apps stop. We have not tried a European provider. Doing without the bucket is the [next step](status.md#roadmap).
+**Can everything stay in Europe, without an American company?** Your machines can be anywhere. The bucket is the hard part: Amazon and Cloudflare are American companies, and Hetzner's storage [cannot do what cello needs](https://cello.ryuzcorp.com/guides/storage). You can run an S3 server of your own, which is what we did in our tests with several machines, with [versitygw](https://github.com/versity/versitygw). It is then one more machine to look after. If it is out of reach, your apps stop. And it holds all your data, so if its disk dies without a copy, your cloud is gone. We have not tried a European provider. Doing without the bucket is the [next step](status.md#roadmap).
 
 ## On the wire
 
@@ -43,7 +44,7 @@ Ordered by how much they should worry you.
 4. **All apps of a cloud trust each other.** They share one process. Never run code of strangers. cello [says the same](../cello/website/docs/concepts/security-boundary.md). KV, D1, R2 and queues with the same name are shared between them on purpose.
 5. **One key owns everything.** It is a file on your machine, readable by programs running as you. There is no second key, no confirmation for dangerous steps, and no recovery if it is lost. Planned: dangerous steps only with a fingerprint, and a second way on paper.
 6. **No place for secrets.** An API key in `vars` is plain text in your project and in the storage.
-7. **Errors are shown in full.** If an app throws, whoever opened it sees the whole text of the error, with any secret in it. Today only you can open your apps.
+7. **Errors are shown in full.** If an app throws, whoever opened it sees the whole text of the error, with any secret in it. Today that is you, or a program on the same machine.
 8. **No protection against somebody who deletes or restores old files in the bucket**, and no backup.
 9. **Updates are up to you.** cello contains V8, which regularly needs security fixes. Nobody tells you yet when there is one.
 10. **No protection against floods of traffic.** This matters once there is a public entrance.

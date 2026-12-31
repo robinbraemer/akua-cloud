@@ -43,7 +43,7 @@ Teams, customers, isolation, renting machines, who may enter: all of these are t
 
 A Durable Object lives on exactly one machine at a time and has its own SQLite database on the disk there. Its answer is held back until its writes are stored:
 
-- **While two or more machines run,** when another one has them on its disk.
+- **While two or more machines run,** when another one has them on its disk, or when the bucket has them.
 - **While only one Linux machine runs,** when the storage outside has them. So each write waits for a round trip. We have not measured what that costs.
 - **On a single Mac,** when they are on its disk. This includes the cache of the drive itself, which costs about 6 ms for each write one after another.
 

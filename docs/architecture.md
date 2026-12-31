@@ -77,9 +77,11 @@ A Durable Object lives on exactly one machine at a time and has its own SQLite d
 </picture>
 </p>
 
-Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. This keeps a machine that was only cut off, not dead, from writing to an object that has moved on. Two [gaps](status.md#known-limits) are known: a machine that was frozen for a while, and one whose clock is wrong.
+Every machine holds a lease and keeps renewing it. If it stops, the lease runs out after five seconds, and others may take over its objects. Each takeover is counted, and anything with an older count is refused. This keeps a machine that was only cut off, not dead, from writing to an object that has moved on. The other one does not compare clocks for this. It waits until it is proven that the owner has stopped, on the owner's own clock. One [gap](status.md#known-limits) is known: a machine whose clocks all stood still, such as a paused virtual machine, can answer with old values for a moment.
 
-The other machine first adds the writes it kept as a copy, then continues. Requests that arrive in between wait.
+The other machine first adds the writes it kept as a copy, then continues. Requests that arrive in between wait. Every copy has a checksum, and a damaged one counts like none: the next good one is taken.
+
+**What if all were off?** Then the first one back does not start at once. The newest confirmed writes may only be on the disk of another one, so it waits for that one, up to five minutes. [What you see](troubleshooting.md#after-a-failure)
 
 **Does it still accept writes when only one is left?** Yes. In [our test](status.md#measurements) orders went on after the pause. There is no second machine to hold a copy now, so each write waits until the bucket has it. That should make it slower, but we have not measured by how much. Until the other one is back, nothing else may fail.
 

@@ -8,7 +8,7 @@ Everybody is a key (Ed25519), created on the machine itself. The private part ne
 
 | Who | May |
 | --- | --- |
-| **The owner**, the machine whose key was given to the first `akua up` | everything: deploy, open, invite, look |
+| **The owner**, the machine whose key was given to the first `akua up` | everything: deploy, open, invite, look, open a closed object again |
 | **A machine of the cloud** | exchange the list of machines, forward traffic of cello. With that and the keys it holds, it can reach everything |
 | **Anybody else** | show an invitation, nothing more |
 
@@ -45,7 +45,7 @@ Ordered by how much they should worry you.
 5. **One key owns everything.** It is a file on your machine, readable by programs running as you. There is no second key, no confirmation for dangerous steps, and no recovery if it is lost. Planned: dangerous steps only with a fingerprint, and a second way on paper.
 6. **No place for secrets.** An API key in `vars` is plain text in your project and in the storage.
 7. **Errors are shown in full.** If an app throws, whoever opened it sees the whole text of the error, with any secret in it. Today that is you, or a program on the same machine.
-8. **No protection against somebody who deletes or restores old files in the bucket**, and no backup.
+8. **No protection against somebody who deletes, changes or restores files in the bucket**, and no backup. Checksums find damage, not a forgery.
 9. **Updates are up to you.** cello contains V8, which regularly needs security fixes. Nobody tells you yet when there is one.
 10. **No protection against floods of traffic.** This matters once there is a public entrance.
 

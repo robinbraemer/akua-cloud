@@ -76,6 +76,38 @@ Most of these come from the code of akua. We have not provoked every one.
 | `Diese Cloud kennt dich nicht`, `Das darf dieser Schlüssel nicht` | Your key is not that of the owner | Set `AKUA_HOME` to the folder in which you set up this cloud |
 | A machine stays in `startet` | cello does not start there | `journalctl -u akua-cello` on that machine, most often the bucket or a full disk |
 
+## After a failure
+
+| Message | What it means | What to do |
+| --- | --- | --- |
+| `… wartet auf …. Dort kann Bestätigtes liegen, das es sonst nirgends gibt` | All machines were off. One is back and does not start yet, because the disk of the other may hold the newest confirmed writes | Switch the other one on, then it goes on at once. If you cannot, do nothing: after five minutes this one starts alone |
+| `Vor … aufgegeben: Was … vor dem Ausfall zuletzt bestätigt hat, kann fehlen` | It did start alone. The last writes before the failure may be missing | Check what came in just before. The message goes away after seven days |
+| `… öffnet nicht, weil dort sonst Bestätigtes fehlen würde` | One object stays closed: no sound copy of a confirmed write of it is in reach | Switch on every machine that may have one. The object opens at the next request |
+| `Ein Objekt der App … ist zu` | There are two different copies of one of its writes, and nothing shows which one was confirmed | Decide, with the command that `akua` prints: [`akua reopen`](reference/commands.md#akua-reopen). It says first what you lose |
+| `Von … weiß gerade kein Server, dass es zu ist` | The object is not closed, or its name is not complete | Copy the whole command from `akua` |
+| `Das braucht ein Ja` | `akua reopen` ran in a script, where nobody can answer | Add `--yes`, if you are sure |
+| `Was zuletzt auf … lief, kommt nicht zurück. Nur der Rest läuft` | Bringing back the objects of that machine fails. It is tried again and again | The reason stands below it, under `Zu tun` |
+| `Der gemeinsame Speicher nimmt nichts an` | The bucket refuses writes, or does not answer | Look there, for example for a full disk or an old key. It goes on by itself |
+| `… und … erreichen sich nicht` | Both run, but the line between them is broken | Open UDP 7443 on both |
+| `Ob etwas Bestätigtes fehlt, konnte gerade kein Server sagen` | No machine could look into the bucket | Try again. If it stays, look at the bucket |
+
+The first four we have seen on real machines or in tests. For the others we read the code.
+
+## A cloud of an older version
+
+The version of January 1, 2027, stores its data in a new format. It does not open a cloud that an older akua has made, and nothing converts one yet. **Nothing is lost:** the new version leaves the data alone, and the old one opens it again. We tried both.
+
+| Where | What you see |
+| --- | --- |
+| Mac | `akua up` says `Deine Cloud startet nicht` or `ist nach 30 Sekunden noch nicht bereit`, and names the log |
+| Linux | `akua up` says `cello startet nicht` after a minute, and names `journalctl -u akua -u akua-cello` |
+| In that log | `the data in this bucket has format 2, this cello reads only format 3` |
+
+You have two ways:
+
+- **Keep the old cloud.** Use the akua you had. If you no longer have it, build the last version with the old format: `git checkout 48de794 && sh scripts/build.sh`. Then run its `akua up`.
+- **Start a new one, and deploy your apps again.** On a Mac, give it a folder of its own: `AKUA_HOME=~/.config/akua-cloud-2 akua up`. On Linux it needs fresh machines and an empty bucket. The data of the old cloud does not come along. If you need it, start the old cloud once more and let your apps give it out.
+
 ## The disk is full
 
 Nothing is confirmed while it is full. Free some space and the cloud returns by itself, with everything that was confirmed. We tried this on a Mac.

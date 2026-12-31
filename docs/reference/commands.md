@@ -1,6 +1,6 @@
 # Commands
 
-There are five, and `akua` alone. "Your machine" is the one you type on, the one with the key.
+There are six, and `akua` alone. "Your machine" is the one you type on, the one with the key.
 
 | Command | Where | What it does |
 | --- | --- | --- |
@@ -11,6 +11,7 @@ There are five, and `akua` alone. "Your machine" is the one you type on, the one
 | [`akua deploy`](#akua-deploy) | your machine | Brings an app online |
 | [`akua open`](#akua-open) | your machine | Opens an app through an encrypted connection |
 | [`akua invite`](#akua-invite) | your machine | Prints the command for one more machine |
+| [`akua reopen`](#akua-reopen) | your machine | Opens an object again that needs your decision |
 
 Every command takes `--help`. `akua --version` prints the version. The program speaks German for now, the names of commands and options are English.
 
@@ -31,10 +32,14 @@ It asks whichever machine of the cloud answers first.
 | `summary` | The first line of the text |
 | `apps` | The names of the apps |
 | `may_lose_a_server` | `true` if one machine may fail right now |
-| `servers` | For each machine `name`, `id`, `state` (`running`, `starting`, `gone`) and `gone_seconds` |
+| `servers` | For each machine `name`, `id`, `state` and `gone_seconds`. The state is `running`, `not-ready` or `gone` |
+| `servers[].awaits` | A machine that does not start yet: the other machines it waits for, because only their disks may hold confirmed writes. `seconds_left` until it starts without them, or an `error` |
+| `servers[].bucket_error` | It does not start because the bucket takes nothing from it. This is what the bucket says |
+| `servers[].runs` | `true` if it runs, but the machine that was asked cannot reach it |
+| `losses` | Confirmed writes that may be missing: `server` and `seconds_ago`, the last time for each machine. Empty if there is nothing to tell, `null` if nobody could say |
 | `todo` | What to do next. Each entry has a `text`, and a `command` or `null` |
 
-The exit code is `0` in all of these states. Look at `state`.
+The exit code is `0` in all of these states. Look at `state`. A closed object has no field of its own. It is in `summary`, and its command is in `todo`.
 
 ## `akua up`
 
@@ -91,6 +96,25 @@ It runs until you stop it with Ctrl-C. While it runs, **every** app is at `http:
 ## `akua invite`
 
 Prints the command that adds one Linux machine. It is valid for one hour and one machine. `--server ADDRESS` as with `akua deploy`. It does not work for a cloud on a Mac yet.
+
+## `akua reopen`
+
+```sh
+akua reopen OBJECT
+```
+
+| Part | Meaning |
+| --- | --- |
+| `OBJECT` | The object that is closed. `akua` prints the whole command, so copy it from there |
+| `--yes` | Does not ask. For scripts and agents, which cannot answer |
+
+**When you need it:** `akua` says that an object is closed (`ist zu`). There are two different copies of one of its last writes, both are sound, and nothing shows which of them was confirmed. Every other object and app goes on.
+
+**Why a person has to decide:** taking the wrong copy would change confirmed data without a word. akua does not guess. The object waits, on every machine and also after a restart, and nothing gets worse while it does.
+
+**What it costs:** the object opens with the state from just before that write. This write and all after it are gone from the app. `akua reopen` tells you how many there are and how old that state is, and waits for a `ja`. Something that was deleted after that moment can be back, and a facet that was deleted then is mostly back empty.
+
+The copies stay in the bucket, as `cells/OBJECT/ltx/given-up-…`. No command reads them yet. If you may need them, keep them before you clean up anything there. Only the owner of the cloud can use this command.
 
 ## Variables
 

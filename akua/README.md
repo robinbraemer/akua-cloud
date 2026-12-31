@@ -5,7 +5,7 @@ One program for every machine: those of the cloud, and the one you type on. What
 | File | What it does |
 | --- | --- |
 | `src/main.rs` | The commands |
-| `src/laptop.rs` | What you type: status, deploy, open, invite |
+| `src/laptop.rs` | What you type: status, deploy, open, invite, reopen |
 | `src/alone.rs` | A whole cloud on a Mac: starts, watches and stops cello without systemd |
 | `src/setup.rs` | `akua up` on Linux: systemd, a user, the settings, cello |
 | `src/server.rs` | Runs on every machine of the cloud, decides who may do what, takes deploys |
@@ -16,5 +16,6 @@ One program for every machine: those of the cloud, and the one you type on. What
 | `src/status.rs` | Turns facts into the report for people and agents |
 | `src/wire.rs` | The messages between your machine and the cloud |
 | `tests/story_*.rs` | One test for each thing a person wants to do |
+| `tests/stromausfall.rs` | Both machines lose power at once |
 
 Build it with `sh scripts/build.sh` in the folder above. Messages and some comments are in German for now.

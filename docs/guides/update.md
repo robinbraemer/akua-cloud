@@ -2,6 +2,8 @@
 
 cello travels inside akua, so there is one program to replace.
 
+**Is your cloud from before January 1, 2027?** Then do not update it yet. The new version cannot open its data. [What you can do](../troubleshooting.md#a-cloud-of-an-older-version)
+
 ```sh
 git pull
 sh scripts/build.sh

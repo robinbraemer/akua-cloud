@@ -1,6 +1,6 @@
 # Status and roadmap
 
-As of December 31, 2026. Nobody uses akua in production, not even us. This page says what we have tried, what we have not, and what comes next.
+As of January 1, 2027. Nobody uses akua in production, not even us. This page says what we have tried, what we have not, and what comes next.
 
 ## What works
 
@@ -52,12 +52,12 @@ An order, not a promise. There are no dates.
 
 **Data**
 
-- **If two machines go down together, confirmed writes can be missing, even if both return.** In our test 1,097 of 7,353 were gone after both had been off for 30 seconds, and `akua` said that all was well. The same can happen if both restart and cannot reach each other. In development nothing is missing any more when both return (0 of 4,963, one run). If only one returns, writes can still be missing there, but `akua` says so.
-- **If data on the disk of one machine gets damaged, confirmed writes can be missing, even though the other machine has them.** We caused it on purpose: on one of two machines we flipped a bit in the newest data of some objects, or deleted a piece of it, before it had reached the bucket, and had the objects opened again. 626 of 1,672 confirmed writes were missing, three objects could not be read, and `akua` said that all was well. This was a cello slightly newer than the one here. We have not measured this version, but it does not have the fix either, so expect the same. In development 0 of 4,517 were missing, in three runs.
-- **A Durable Object facet that an app deletes and creates again under the same name can lose writes without a word.** Seen in one test of a slightly newer cello, with an old facet that had already been saved to the bucket. A new name each time should avoid it, but we have not tried that.
-- **The clocks of all machines must be right.** With one clock 3 or 6 seconds ahead, readers got old values for a moment in 6 of 8 runs. No confirmed write was missing. This too was a slightly newer cello.
-- **A machine that was frozen for a while,** for example a paused virtual machine, can confirm a write to an object that has moved on in the meantime. If the other machine also loses its disk then, the write is gone. It can also answer with old values for a moment after it wakes up. The first is fixed in development, the second is not.
-- **None of these fixes is in this version yet.** When we switched off one machine and the data on the other was sound, no confirmed write was missing.
+- **A cloud from before January 1, 2027, does not open with this version.** The data has a new format, and nothing converts it. Your data stays as it is, and the old akua still opens it. [What to do](troubleshooting.md#a-cloud-of-an-older-version)
+- **If two machines go down and only one returns, confirmed writes can be missing.** It waits five minutes for the other one, then starts alone, and `akua` says so for a week. In our tests 2 of 9,173 and 245 of 885 were gone. What only the other one had is given up then, even if it returns later. If both return, nothing was missing any more.
+- **An object can be closed.** If every copy of a confirmed write that can be reached is damaged, its object does not open. `akua` names it and says what to switch on. If two good copies of the same write differ, you have to decide: [`akua reopen`](reference/commands.md#akua-reopen). This never came up by itself. We forged a copy to see it. If the forged copy is the only one left, cello cannot tell, and takes it.
+- **A machine that is sick, but not dead, keeps its objects.** While the disk of one machine hung for 30 seconds, requests to objects there waited just as long, in 3 of 3 runs, although the other machine was fine. With its memory full, 28 of 60 failed or took 8 seconds and more. No confirmed write was missing.
+- **A machine whose clocks all stood still,** for example a paused virtual machine, can answer with old values for a moment after it wakes up, up to 1.6 seconds in our tests. No confirmed write was missing. In a model it can be, if the other machine loses its disk in the same pause.
+- **Something you deleted can stay in the bucket.** This happens if an app deletes a facet inside `transactionSync()`. The app does not see it any more, but whoever can read the bucket does.
 - Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. It is not encrypted.
 - There is no backup command, and no way back to an earlier moment.
 
@@ -66,7 +66,7 @@ An order, not a promise. There are no dates.
 - One machine alone works on a Mac, several machines on Linux. The two cannot be mixed yet, and data does not move from one to the other.
 - `akua invite` does not work for a cloud on a Mac yet, although `akua` suggests it there.
 - **A machine that was part of the cloud cannot be shut out again.** [What that means](security.md#known-gaps). There is no command to remove an app either.
-- `akua` can still say for up to three seconds that a machine may fail when one has just gone.
+- While a machine is gone, `akua` takes about a second longer to answer.
 
 **Apps**
 
@@ -90,14 +90,20 @@ The program speaks German. Its messages and some comments in the code still have
 
 All on one Mac, so they compare things with each other and say little about machines in a data center. "Runs" says how often we repeated it.
 
+**Which version?** The code here is from the evening of December 31. Its automatic tests pass, except for those that need several machines: they have not run again. The machines in this table ran older versions. Where it matters, the row names the day. Rows without one are from December 30 or before.
+
 | Question | Result | Setup | Runs |
 | --- | --- | --- | --- |
 | How long does the first build take? | 6 min 38 s, almost 3 GB of disk | Busy Mac with 12 cores, `JOBS=2` | 1 |
 | How long from `akua up` to the first page? | 1.1 and 2.3 s | Mac, `akua` already built, sample app, nothing running before | 2 |
 | How long until a first Linux machine and its app are online? | 1.0 s | Linux machine in OrbStack, bucket next door, `akua` already there | 1 |
-| Do confirmed writes survive if both machines die at once? | **No.** 458, 297 and 342 missing, 1,097 of 7,353 together | Two machines, both off for 30 s, back at once, 4 and 15 s apart | 3 |
-| Do they survive damaged data on one machine? | **No.** 626 of 1,672 missing. 839 of 1,335 if the other machine had lost its disk too | Two machines, eight objects, five of them damaged by hand. A slightly newer cello | 1 each |
-| What if the clock of one machine is 3 or 6 s ahead? | old values for a moment in 6 of 8 runs, no confirmed write missing | Two machines. A slightly newer cello | 8 |
+| Do confirmed writes survive if both machines die at once? | 0 of 12,937 missing. Before the fix: 1,097 of 7,353 | Two machines, both off for 30 s, back at once, 4 and 15 s apart. December 31 | 3 rounds each |
+| The same, and then they cannot reach each other | 0 of 5,215 missing. Before the fix, in a similar test: 277 of 1,359 | the same, with the line between them cut. December 31 | 2, and 1 before |
+| The same, and only one returns | It starts alone after 304 s. 2 of 9,173 missing, and `akua` says that something may be | the same. Night to December 31 | 1 |
+| Do they survive damaged data on one machine? | 0 of 4,517 missing. Before the fix: 626 of 1,672 | Two machines, eight objects, five of them damaged by hand. December 31 | 3, and 1 before |
+| The same, and the other machine has lost its disk | 0 of 3,468 missing. Before the fix: 839 of 1,335 | the same | 3, and 1 before |
+| Are deleted facets gone, and new ones with the same name right? | 940 deleted, 3,842 writes confirmed, 0 wrong | Two machines, 72 facets, cello killed in the middle. December 31 | 3 |
+| What if the clock of one machine is 3 or 6 s ahead? | nobody takes over too early, no old values, no confirmed write missing. Before the fix: old values in 6 of 8 | Two machines. December 30 | 12, and 8 before |
 | Do confirmed writes survive one dead machine? | 4,563 orders confirmed, 0 missing, longest pause 6.2 s | Two machines. Orders without a pause, then network off, processes killed, virtual machine stopped | 1 |
 | The same with the changes of December 29 | 5,329 confirmed, 0 missing, longest pause 6.1 s | the same. What we changed about open work the night after is not in it | 1 |
 | The same with an earlier version | 3,771 confirmed, 0 missing, longest pause 6.0 s | the same | 1 |
@@ -111,4 +117,4 @@ All on one Mac, so they compare things with each other and say little about mach
 | How long does an object need to wake up? | median 1.4 ms, against 0.8 ms awake | Mac, cello alone, small objects | 1 |
 | Does deleting old states take anything that counts? | 0 confirmed writes missing, also with `kill -9` in the middle | Mac, cello alone, 10 objects that change their owner again and again, with a deadline of seconds instead of 30 days | 6 |
 
-What these numbers do not show: operation over a long time, a real power cut, the real 30 days and 15 minutes, many machines, large databases, high load, a bucket far away.
+What these numbers do not show: this very version on several machines, operation over a long time, a real power cut, the real 30 days and 15 minutes, many machines, large databases, high load, a bucket far away.

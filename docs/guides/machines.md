@@ -18,7 +18,7 @@ For now this is a cloud of its own. It does not take over what you started on a 
 - **Linux machines** with systemd and root. We test on ARM (arm64). x86-64 should build the same way, but nobody has tried it yet.
 - **UDP port 7443** open between them, and from the machine you type on. No other port.
 - **A bucket that can write conditionally**, with an access key for only this bucket. Amazon S3 and Cloudflare R2 can. [Backblaze B2, Hetzner and DigitalOcean Spaces cannot](https://cello.ryuzcorp.com/guides/storage), and akua refuses them. We tested with a small S3 server of our own, not with a real provider yet. **The bucket is not encrypted**, see [security](../security.md#known-gaps).
-- **A clock that is right** on each of them, for example with `systemd-timesyncd` or `chrony`. If one is seconds ahead, readers can get [old values](../status.md#known-limits).
+- **A clock that is about right** on each of them, for example with `systemd-timesyncd` or `chrony`. Alarms and invitations go by it. In [our tests](../status.md#measurements) a clock that was 6 seconds ahead did no harm to the data.
 - **akua on each of them.** Build it on one with `sh scripts/build.sh` and copy `akua/target/release/akua` to the others.
 
 ## Set it up
@@ -65,8 +65,9 @@ The new machine takes its share of the objects by itself.
 | --- | --- |
 | **One of two fails** | Nothing, or repair it. The other one continues. While it is alone, nothing else may fail, and `akua` says so |
 | **It comes back** | Nothing. It joins again |
-| **All fail at the same moment** | Switch them on again, as quickly as you can. **Confirmed writes can be missing afterwards**, even if all of them return, and `akua` does not tell you. See [known limits](../status.md#known-limits) |
-| **The data on one disk gets damaged** | **Confirmed writes can be missing**, although the other machine has them, and `akua` does not tell you. See [known limits](../status.md#known-limits) |
+| **All fail at the same moment** | Switch **all** of them on again. The first one waits up to five minutes for the others, because the newest confirmed writes may only be on their disks. If one does not return in time, the rest starts without it. Then [writes can be missing](../status.md#known-limits), and `akua` says so |
+| **The data on one disk gets damaged** | Nothing. What is damaged comes from the other machine or the bucket. Replace the disk soon |
+| **An object is closed** | `akua` names it and says what to do. [What that means](../troubleshooting.md#after-a-failure) |
 
 ## Take a machine out for good
 

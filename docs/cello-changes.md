@@ -18,7 +18,17 @@ The rule for every change: behave like Cloudflare, stay small, bring a test. The
 
 **Losses we found and fixed**
 
-These came up when we compared cello with today's [Litestream](https://github.com/benbjohnson/litestream), whose way of copying SQLite it follows, and when we tried what happens if things go wrong. We made them happen in tests, we have not met them in use.
+We made these happen in tests, we have not met them in use. The first ones came up when we took two machines down together, damaged files by hand, and set clocks wrong:
+
+- **Both machines down at once.** The first one back did not wait for the other, whose disk could hold the newest confirmed writes. In our test 1,097 of 7,353 were gone, although both returned. Now it waits, see "Restarts" below. In the last test 0 of 12,937 were missing.
+- **Both back, but without a line between them.** 277 of 1,359 were missing. Now each brings in the copy that it holds for the other one. 0 of 1,200.
+- **A damaged copy counted like a good one.** We flipped a bit or deleted a piece on one machine, and 626 of 1,672 confirmed writes were missing, although the other machine had them. Now every copy is checked, on the own disk, at the neighbour and in the bucket, and the first good one counts. 0 of 4,517.
+- **A damaged page of a large database** could reach the app as if it were right. Large databases are read page by page, and there the checksum of the whole file does not help. cello now writes one for each page again, at about a millionth of a second each.
+- **A facet that is deleted and created again under the same name.** Killed right after the deletion, all 5 old entries were back, and writes to the new facet could be dropped without a word. Now each creation is a new stream of its own. On two machines, killed in the middle of 940 deletions, all 3,842 confirmed writes of the facets were right.
+- **A machine that had been stopped for a while** could still confirm a write to an object that had moved on. In a model that loses the write if the other disk goes too. Now nothing is confirmed after the lease is over, not even with an answer from before.
+- **A clock that is wrong.** With one clock 3 or 6 seconds ahead, another machine took over too early, and readers got old values in 6 of 8 rounds. The same clock made a healthy machine stop in 3 of 3. Now nobody takes over before it is proven, on the owner's own clock, that the owner has stopped. After that, 0 of 12 and 0 of 4.
+
+The others came up when we compared cello with today's [Litestream](https://github.com/benbjohnson/litestream), whose way of copying SQLite it follows:
 
 - **Deleting old states took current ones along.** An object starts a new epoch, a folder of its own in the storage, whenever its machine restarts or it moves. With `file://` as bucket, deleting epoch 1 also deleted epochs 10 to 19, because the names begin the same. In our test 396 of 660 confirmed writes were gone. S3 is not affected. The deleting is off in cello unless you ask for it. akua does.
 - **An object that had left memory could wake up with an old file** after a crash or a power cut: 74 of 120 writes missing in one test, 132 of 400 in another. A local file now counts only if it was complete, and after a restart only if cello stopped in good order.
@@ -37,6 +47,13 @@ The power cuts were staged: we took away the files that could be missing afterwa
 - One object may have 5,000 answered requests with something still open. Past that it answers 503, so that an app with a leak does not take the memory of its neighbours.
 - After a late `ctx.abort()`, for example from a timer, the next request gets a fresh object. Before, every request after it failed.
 
+**One object in trouble does not hold up the others**
+
+- A single damaged or contradictory piece used to hold up every object of the machine that was gone. In one test a whole app stayed away. Now only that one object stays closed, and `GET /recovery` names it with the reason.
+- If two good copies of the same write differ, nobody can know which one was confirmed. cello does not guess. The object stays closed on every machine, and all copies stay in the bucket, until somebody decides with `POST /recovery/reopen`. In akua that is [`akua reopen`](reference/commands.md#akua-reopen). We only ever got there by forging a copy.
+- An object that cello resets, because the proof for a write did not come in time, uploads its last confirmed writes itself. Before, it needed the disk of the neighbour for that, and without it never opened again.
+- Files in the page cache of Linux no longer count as memory in use. Before, 25 of 80 calls got no answer within 8 seconds on a machine that had only read or written large files.
+
 **On a single machine**
 
 - A cloud of its own with a file as bucket (`file://…`). On a Mac, a write counts only once the drive itself has it, so it should survive a power cut. We have not tried a real one.
@@ -44,8 +61,20 @@ The power cuts were staged: we took away the files that could be missing afterwa
 
 **Restarts**
 
+- When all machines were down, the first one back waits for the others before it starts, because the newest confirmed writes may only be on their disks: 20 seconds in cello, 300 with akua (`CELLO_LOG_WITNESS_GRACE_S`). It starts as soon as they answer. If they do not, it starts alone and writes down that something may be missing.
+- Time in which the bucket takes nothing does not count for that, because then nobody can show that they are alive.
 - A returning node takes up its own work without waiting for its old lease.
 - A node can ask the others to keep off its objects during a planned restart.
+
+**The data has format 3**
+
+- A bundle, a file in which cello collects the newest writes of many objects, has a checksum on its table of contents. Before, one flipped bit there could give a write to the wrong object.
+- Together with the new streams for facets this changes the format. A cello that finds data of another format stops, says so and leaves the data as it is. There is no conversion. [What that means for you](status.md#known-limits)
+
+**How we check these rules**
+
+- The decisions about who may confirm, who may take over and what may be deleted stand alone, without network, disk or clock. Random tests in `cello/crates/logic/tests` and `cello/crates/ltx/tests` feed them.
+- A model runs the same code through every order of events that small cases allow, with crashes and damaged copies in between. It is not in this repository. It is checked itself: we built 53 mistakes into the code, and a test or the model found all but one, which turned out to do no harm.
 
 **Containers** (akua does not use them yet)
 

@@ -43,7 +43,7 @@ done
 
 akua=${AKUA:-akua/target/release/akua}
 if [ -x "$akua" ]; then
-  for command in up down deploy open invite; do
+  for command in up down deploy open invite reopen; do
     for option in $("$akua" $command --help | grep -oE '^ +(-., )?--[a-z-]+' | grep -oE '\--[a-z-]+$'); do
       [ "$option" = --help ] || grep -q -- "$option" docs/reference/commands.md || fail "docs/reference/commands.md: akua $command $option is missing"
     done

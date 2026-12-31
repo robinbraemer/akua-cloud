@@ -34,7 +34,7 @@ Sharks almost never bite internet cables. People trip over them all the time. So
 
 **And the data?** While two machines run, an order only counts as confirmed once both have it. If one goes, the other adds these newest orders to what is already in the bucket, and carries on. Switch the first one back on, and it joins again by itself.
 
-This was one run on two virtual machines, not a real power cut yet. If both go down at once, or a disk gets damaged, confirmed orders can still be lost today. [What happens in a failure](docs/architecture.md#a-failure) · [How we measured](docs/status.md#measurements)
+This was one run on two virtual machines, not a real power cut yet. We also took both down at once, and damaged the data on one of them. Nothing confirmed was missing, as long as both came back. [What happens in a failure](docs/architecture.md#a-failure) · [How we measured](docs/status.md#measurements)
 
 ## What you get
 
@@ -169,7 +169,7 @@ That is a whole cloud, with storage that survives a crash. akua asks for no acco
 **Before you rely on it:**
 
 - **Tested on one Mac and on virtual machines.** Never in a data center, never with different kinds of computers in one cloud.
-- **Confirmed writes can still get lost** in a few cases we know. The worst two: two machines go down together, or the data on the disk of one gets damaged. [All of them](docs/status.md#known-limits).
+- **Confirmed writes can still get lost** in a few cases we know. The worst: two machines go down together, and one never comes back. akua tells you then. [All of them](docs/status.md#known-limits).
 - **A machine that was once part of your cloud cannot be shut out.** [What that means](docs/security.md#known-gaps).
 - **Without the bucket, everything stops.** With several machines, if it is out of reach for more than about five seconds, your apps wait until it is back.
 - **The bucket is not encrypted yet.** With several machines, all your data is in there. Don't put in anything that must not leak.

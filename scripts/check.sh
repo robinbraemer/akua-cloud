@@ -3,7 +3,7 @@
 # The examples only run if akua is built (or AKUA names one). They get a cloud of their own in a throwaway folder. Mac only.
 set -u
 cd "$(dirname "$0")/.."
-bad=0
+bad=0 ran=
 fail() { echo "✗ $*"; bad=1; }
 
 # Our own pages. cello/ has its own checks.
@@ -16,6 +16,7 @@ anchors() { awk '/^ *```/ { code = !code; next } !code && /^#+ /' "$1" | sed 's/
 for page in $pages; do
   [ -f "$page" ] || continue
   for link in $( { prose "$page" | grep -oE '\]\([^) ]+\)' | sed 's/^](//; s/)$//'
+                   prose "$page" | sed -nE 's/^ *\[[^]]+\]: *<?([^ >]+).*/\1/p'
                    grep -oE '(src|srcset|href)="[^"]+"' "$page" | sed 's/^[a-z]*="//; s/"$//'; } | sort -u); do
     case $link in http://* | https://* | mailto:*) continue ;; esac
     path=${link%%#*}
@@ -26,7 +27,7 @@ for page in $pages; do
   done
 done
 
-for file in $pages $(git ls-files -co --exclude-standard examples scripts | grep -vE '\.(md|lock|svg)$|check\.sh$|sync\.sh$'); do
+for file in $pages $(git ls-files -co --exclude-standard examples scripts | grep -vE '\.(md|lock|svg)$|check\.sh$'); do
   [ -f "$file" ] || continue
   case $file in *.md) text=$(prose "$file") ;; *) text=$(cat "$file") ;; esac
   found=$(printf '%s\n' "$text" | grep -nwiE '[a-z]*(ä|ö|ü|ß)[a-z]*|und|nicht|oder|ist|wird|eine|einen|keine|für|mit|auf|das|dass' | head -3)
@@ -40,9 +41,7 @@ for folder in examples/*/; do
 done
 
 akua=${AKUA:-akua/target/release/akua}
-if [ ! -x "$akua" ]; then
-  echo "· akua is not built, so the examples did not run"
-else
+if [ -x "$akua" ]; then
   for command in up down deploy open invite; do
     for option in $("$akua" $command --help | grep -oE '^ +(-., )?--[a-z-]+' | grep -oE '\--[a-z-]+$'); do
       [ "$option" = --help ] || grep -q -- "$option" docs/reference/commands.md || fail "docs/reference/commands.md: akua $command $option is missing"
@@ -50,13 +49,14 @@ else
   done
 fi
 if [ -x "$akua" ] && [ "$(uname)" = Darwin ]; then
+  ran=1
   AKUA_HOME=$(mktemp -d)
   export AKUA_HOME
   log=$AKUA_HOME.log opened=
   trap '[ -z "$opened" ] || kill "$opened"; "$akua" down > /dev/null; rm -rf "$AKUA_HOME" "$log"' EXIT
   trap 'exit 1' INT TERM
   port=${PORT:-4480}
-  say() { curl -s -m 20 --retry 9 --retry-connrefused "$@"; }
+  say() { curl -s -m 5 --retry 9 --retry-connrefused --retry-max-time 15 "$@"; }
   expect() { [ "$2" = "$3" ] || fail "$1 answered $2 instead of $3"; }
   "$akua" up > "$log" 2>&1 || fail "akua up: $(cat "$log")"
   # The service first, the others bind to it.
@@ -70,5 +70,6 @@ if [ -x "$akua" ] && [ "$(uname)" = Darwin ]; then
   expect database "$(say "http://database.localhost:$port")" 'This service has no page. Bind to it.'
 fi
 
-[ $bad = 0 ] && echo "✓ all good"
+[ -n "$ran" ] || echo "· The examples did NOT run. They need a Mac and a built akua: sh scripts/build.sh"
+if [ $bad = 0 ]; then [ -n "$ran" ] && echo "✓ all good" || echo "✓ links and language are good"; fi
 exit $bad

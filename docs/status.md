@@ -77,6 +77,7 @@ An order, not a promise. There are no dates.
 - Common lines in a wrangler file, such as `observability`, [stop the deploy](guides/deploy.md#settings-to-take-out-first). No template of Cloudflare works without a change.
 - A `build` command in the wrangler file does not find the tools of the project [by itself](guides/deploy.md#a-build-command-of-your-own).
 - **An app that uses facets can come to a stop.** Two requests to the same object are enough: one calls another object without waiting for it, the other calls a facet and waits for a timer at the same time. After that no object of the app answers any more, in 5 of 5 runs on a Mac. Nothing stored is lost. Apps without facets are not affected, as far as we know.
+- **A request that calculates for too long can leave half a transaction behind.** If cello ends it at its CPU limit inside `transactionSync()`, the rows written so far stay, although the transaction never finished. Inside `transaction(async …)` the object no longer answers afterwards. One run each, on a Mac. The fix is being worked on.
 - **An app that runs out of memory can stop the whole machine,** and every app on it with it. A loop that keeps filling a list is enough, and so is a request with many megabytes of JSON that the app reads at once. cello starts again by itself. So limit how much an app accepts: look at `Content-Length` before you read a body. The fix is being worked on.
 - Secrets cannot be set.
 - A sleeping Durable Object gives back its JavaScript, not everything. A little memory and a few open files stay for each one.

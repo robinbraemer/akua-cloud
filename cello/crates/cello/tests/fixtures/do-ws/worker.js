@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Durable Object and WebSocket divergences fixed for Cello 0.2.9. Every route
 // answers JSON with the exact shape workerd 1.20261121.1 produces, so the
 // test asserts observable wire results, not internals.
@@ -56,6 +57,16 @@ export class Plain {
         setString: await attempt(() => s.setAlarm("tomorrow"), shape),
         setZero: await attempt(() => s.setAlarm(0), shape),
         setNaN: await attempt(() => s.setAlarm(NaN), shape),
+        setPast2189: await attempt(() => s.setAlarm(9223372036855), shape),
+        // 25 days and more do not fit 32 bits of milliseconds.
+        longWaits: await Promise.all([2 ** 31, 2 ** 32, Infinity].map(async (ms) => {
+          let fired = 0;
+          const timers = [setTimeout(() => fired++, ms), setInterval(() => fired++, ms)];
+          scheduler.wait(ms).then(() => fired++);
+          await scheduler.wait(20);
+          timers.forEach(clearTimeout);
+          return fired;
+        })),
       };
       out.after = await attempt(() => s.deleteAlarm(), shape);
       return Response.json(out);

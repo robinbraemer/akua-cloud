@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // ---- Performance ---------------------------------------------------------
 // Workerd's clock is I/O-bound: `Date.now()` and `performance.now()` both
 // read the turn's last-I/O timestamp, so neither advances while JavaScript
@@ -569,7 +570,7 @@ if (!globalThis.queueMicrotask)
   globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
 if (!globalThis.scheduler)
   globalThis.scheduler = {
-    wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
+    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 if (!globalThis.structuredClone) {
   // Module-private registry: prototype -> { serialize, brand }. There is no

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): bound the renewal lease readback to half the remaining authority (upstream #264); report lease CAS conflicts distinctly (upstream #239).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -227,6 +228,10 @@ impl StepOutput {
     // A driver that runs only the newest effect must retain every older job.
 }
 
+/// Tokio refuses a wait beyond 2^36 ms with a panic, and an application picks
+/// its alarm freely. The loop re-arms a timer that fires before its time.
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 60 * 60);
+
 pub(crate) fn drain_step_output(
     out: &mut StepOutput,
     effects: &mut FuturesUnordered<EffectFuture>,
@@ -250,7 +255,7 @@ pub(crate) fn drain_step_output(
         let delay = std::time::Duration::from_millis(
             arm.at_mono_ms.saturating_sub(crate::asyncrt::mono_ms()),
         );
-        let key = delays.insert(arm.clone(), delay);
+        let key = delays.insert(arm.clone(), delay.min(LONGEST_WAIT));
         if let Some(displaced) = timers.install(&arm, key) {
             delays.remove(&displaced);
         }

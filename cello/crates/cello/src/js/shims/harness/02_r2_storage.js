@@ -395,15 +395,17 @@ class Timeout {
   close() { this.#cancel(); return this; }
   [Symbol.toPrimitive]() { return this.#id; }
 }
+// The delay is a double, as in workerd: cut to 32 bits, a wait of 25 days or
+// more would end at once.
 globalThis.setTimeout = function setTimeout(callback, ms, ...args) {
   if (typeof callback !== "function")
     throw __invalidTimerCallback(callback);
-  return new Timeout(__timer_alloc(), callback, ms | 0, args, false);
+  return new Timeout(__timer_alloc(), callback, +ms, args, false);
 };
 globalThis.setInterval = function setInterval(callback, ms, ...args) {
   if (typeof callback !== "function")
     throw __invalidTimerCallback(callback);
-  return new Timeout(__timer_alloc(), callback, ms | 0, args, true);
+  return new Timeout(__timer_alloc(), callback, +ms, args, true);
 };
 // One id space and one cancel, because a caller can cross the two.
 const __closeTimer = (handle) => {
@@ -858,7 +860,11 @@ const __storageDate = (value, method) => {
   if (!Number.isFinite(ms))
     throw new TypeError(
       "The value cannot be converted because it is not a valid Date.");
-  return ms;
+  // Workerd keeps a date as 64-bit nanoseconds, and names these two years.
+  if (Math.abs(ms) > 9223372036854)
+    throw new TypeError("This API doesn't support dates " +
+      (ms > 0 ? "after 2189." : "before 1687."));
+  return Math.trunc(ms);
 };
 // `setAlarm` additionally requires a time strictly after the Unix epoch.
 const __alarmTime = (value) => {

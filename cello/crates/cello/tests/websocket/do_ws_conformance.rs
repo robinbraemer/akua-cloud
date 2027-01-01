@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): Durable Object and WebSocket workerd
@@ -228,6 +229,18 @@ fn durable_object_and_websocket_match_workerd() {
         "alarms.setNaN.message",
         text(&alarms, &["setNaN", "message"]),
         "The value cannot be converted because it is not a valid Date.",
+    );
+    expect(
+        &mut failures,
+        "alarms.setPast2189.message",
+        text(&alarms, &["setPast2189", "message"]),
+        "This API doesn't support dates after 2189.",
+    );
+    expect(
+        &mut failures,
+        "alarms.longWaits",
+        alarms["longWaits"].to_string(),
+        "[0,0,0]",
     );
     expect(
         &mut failures,

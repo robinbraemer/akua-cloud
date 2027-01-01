@@ -8,6 +8,7 @@ This list is generated. `M` is a changed file, `A` a new one. `.github` is left 
 
 ```
 M Cargo.lock
+M crates/cello/src/actor/effects.rs
 M crates/cello/src/actor/mod.rs
 M crates/cello/src/actor/production.rs
 M crates/cello/src/cli/invoke.rs
@@ -37,6 +38,7 @@ M crates/cello/src/js/shims/harness/02_r2_storage.js
 M crates/cello/src/js/shims/harness/03_containers_do_state.js
 M crates/cello/src/js/shims/harness/04_rpc_context.js
 M crates/cello/src/js/shims/harness/05_bindings_cron.js
+M crates/cello/src/js/shims/harness/08_globals_events.js
 M crates/cello/src/lib.rs
 M crates/cello/src/main.rs
 M crates/cello/src/main/cli.rs
@@ -67,6 +69,7 @@ M crates/cello/tests/fetch_streams/fetch_streaming_upload_conformance.rs
 M crates/cello/tests/fetch_streams/response_stream_budget_conformance.rs
 M crates/cello/tests/fixtures/abort-drain/worker.js
 M crates/cello/tests/fixtures/binding-forgery/attacker/worker.js
+M crates/cello/tests/fixtures/do-ws/worker.js
 M crates/cello/tests/fixtures/facet-reset/worker.js
 A crates/cello/tests/fixtures/open-work/index.js
 A crates/cello/tests/fixtures/open-work/wrangler.json
@@ -87,6 +90,7 @@ M crates/cello/tests/storage_services/facet_reset_conformance.rs
 M crates/cello/tests/storage_services/facet_storage_isolation.rs
 M crates/cello/tests/storage_services/main.rs
 M crates/cello/tests/virtual_clock_conformance.rs
+M crates/cello/tests/websocket/do_ws_conformance.rs
 M crates/cello/tests/websocket/main.rs
 A crates/cello/tests/websocket/ws_dial_passthrough_conformance.rs
 M crates/logic/Cargo.toml

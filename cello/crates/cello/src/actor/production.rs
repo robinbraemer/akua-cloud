@@ -119,6 +119,27 @@ impl Actor {
 mod tests {
     use super::*;
 
+    /// An application picks its alarm freely, and tokio panics on a wait beyond
+    /// 2^36 ms. That panic ended the process with every application on it.
+    #[test]
+    fn a_timer_decades_ahead_waits_in_shorter_steps() {
+        let _runtime = crate::asyncrt::shared_test_runtime().enter();
+        let mut out = StepOutput::default();
+        let mut effects = FuturesUnordered::new();
+        let mut delays = DelayQueue::new();
+        let mut slots = TimerSlots::<delay_queue::Key>::default();
+        let mut numbering = TimerSlots::<()>::default();
+        for (generation, at_mono_ms) in [(1, 1 << 37), (2, u64::MAX)] {
+            let cell = format!("far-{generation}");
+            let timer = cello_logic::Timer::CellAlarm { cell, generation };
+            out.timers.push(numbering.arm(timer, at_mono_ms, ()).0);
+        }
+        drain_step_output(&mut out, &mut effects, &mut delays, &mut slots);
+        assert_eq!(delays.len(), 2);
+        let soon = delays.peek().map(|key| delays.deadline(&key)).unwrap();
+        assert!(soon > tokio::time::Instant::now() + std::time::Duration::from_secs(86_400));
+    }
+
     #[test]
     fn order_completed_batch_delivers_bucket_proofs_highest_position_first() {
         let mut batch = vec![

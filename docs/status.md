@@ -101,7 +101,6 @@ An order, not a promise. There are no dates.
 - After a planned restart, the first write to an object uploads its database again in full.
 - After a hard crash, a Durable Object that waits for an alarm may wake up late. If nothing else calls it, that took more than 150 seconds in our tests. The alarm is not lost.
 - D1, KV and queues move with every deploy, which can repeat or interrupt a running query.
-- **A deploy that is cut off can keep cello from starting.** It only affects apps with a queue. If the deploy dies between two of its steps, a cello that starts after that stops right away, in 9 of 9 starts on a Mac, and with it every app on that machine. Deploy the app again, then it starts. We know of no data that is lost by it. If cello starts while such a deploy is still running, it can stop once too, and the next start works. The fix is being worked on.
 - An app has to be deployed after the services it binds to.
 - Functions of a service can take and return plain data, but no streams, functions or objects with methods yet.
 

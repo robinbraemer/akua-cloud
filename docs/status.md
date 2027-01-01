@@ -61,6 +61,7 @@ An order, not a promise. There are no dates.
 - **Two requests and one open `transaction(async …)`.** If a second request to the same object comes back from R2, a TCP connection or `AbortSignal.timeout()` while the transaction of the first is still open, its writes end up in that transaction. If the first one then fails, they are gone too, although the second was confirmed: 7 of 9 runs on a Mac, without any crash. After `fetch()`, KV, D1 and calls to other objects it waits as it should. We know the cause of this one and of the one above, and the fixes are on their way.
 - **A machine that is sick, but not dead, keeps its objects.** While the disk of one machine hung for 30 seconds, requests to objects there waited just as long, in 3 of 3 runs, although the other machine was fine. With its memory full, 28 of 60 failed or took 8 seconds and more. No confirmed write was missing.
 - **A machine whose clocks all stood still,** for example a paused virtual machine, can answer with old values for a moment after it wakes up, up to 1.6 seconds in our tests. No confirmed write was missing. In a model it can be, if the other machine loses its disk in the same pause.
+- **A resizable `ArrayBuffer` is stored as empty in SQL,** without an error. Copy it into a normal one first: `buffer.slice(0)`.
 - **Something you deleted can stay in the bucket.** This happens if an app deletes a facet inside `transactionSync()`. The app does not see it any more, but whoever can read the bucket does.
 - Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. It is not encrypted.
 - There is no backup command, and no way back to an earlier moment.
@@ -86,6 +87,8 @@ An order, not a promise. There are no dates.
 - **A few single calls on huge data stop the machine too.** With many millions of entries or characters, `flat()`, `split("")`, `match()` and a very large `RegExp` made cello stop: 6 of 63 calls we tried, one run each. The JavaScript engine itself gives up there, and Cloudflare's workerd stops in 11 of the same 63. Limiting how much an app accepts helps here as well.
 - **Thousands of calls at once, without waiting, can stop the machine.** An object called another one 12,000 to 20,000 times without `await` and was then stopped with `ctx.abort()`: with `fetch`, a test build of cello stopped in 1 of 2 tries. So send many calls in small groups and wait for each group.
 - **A facet that was stopped with `facets.abort()` can still send.** Its old request goes on, and its `fetch` and its calls to other objects still go out. At Cloudflare they do not.
+- **A Worker cannot hand a callback to an object.** A function, an `RpcTarget` or a stub as an argument fails with "cannot cross isolate boundaries yet". From object to object it works.
+- `unhandledrejection` events never arrive. Tools that report errors miss them.
 - `txn.rollback()` does not exist. Throw an error in the transaction instead.
 - Secrets cannot be set.
 - A sleeping Durable Object gives back its JavaScript, not everything. A little memory and a few open files stay for each one.

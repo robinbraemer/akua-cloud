@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): node:crypto scrypt; AES-KW key wrap/unwrap (upstream #295); raw EC key import/export (upstream #271).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -1899,9 +1900,10 @@ pub(super) fn op_webcrypto_random(
     let store = buffer.get_backing_store();
     let offset = view.byte_offset();
     let len = view.byte_length();
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(store[offset..offset + len].as_ptr() as *mut u8, len)
-    };
+    // The store itself derefs to an empty slice when JavaScript can resize the
+    // buffer. SAFETY: none runs before this op returns, so nothing shrinks it.
+    let bytes = &unsafe { store.as_slice_unchecked() }[offset..offset + len];
+    let bytes = unsafe { std::slice::from_raw_parts_mut(bytes.as_ptr() as *mut u8, len) };
     if getrandom::fill(bytes).is_err() {
         let message = v8::String::new(scope, "secure random generation failed").unwrap();
         let exception = v8::Exception::error(scope, message);

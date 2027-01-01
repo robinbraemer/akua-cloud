@@ -1155,6 +1155,26 @@ pub(crate) enum StopMode {
     /// Remove an image whose durability proof failed.
     Discard,
 }
+
+/// What a cell's isolates left in its database, over every try of one stop.
+/// Each isolate measures as it closes the database, and only once: a later try
+/// finds nothing open.
+#[derive(Default)]
+pub(crate) struct LeftBehind(std::sync::Mutex<Option<cello_logic::Written>>);
+
+impl LeftBehind {
+    pub(crate) fn note(&self, written: cello_logic::Written) {
+        let mut left = self.0.lock().expect("the measurement is poisoned");
+        *left = (*left).max(Some(written));
+    }
+
+    /// Unknown if no isolate closed it.
+    pub(crate) fn written(&self) -> cello_logic::Written {
+        let left = self.0.lock().expect("the measurement is poisoned");
+        left.unwrap_or(cello_logic::Written::Unknown)
+    }
+}
+
 /// One pool's isolates by state, as `/state` reports them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PoolCensus {

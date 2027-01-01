@@ -854,15 +854,7 @@ const __processGlobal = {
     rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0,
   }),
 };
-__processGlobal.exit = (code = 0) => {
-  const actorScope = __currentActorScope();
-  if (actorScope) {
-    const instance = __cell.instances[actorScope];
-    if (instance?.__celloState)
-      __stateFailBlock(instance.__celloState);
-  }
-  __process_exit(Number(code) || 0, actorScope);
-};
+__processGlobal.exit = (code = 0) => __process_exit(Number(code) || 0);
 __processGlobal.getBuiltinModule =
   (id) => __builtin_module(String(id));
 // `node:process` always resolves to this object; the user-facing `process`

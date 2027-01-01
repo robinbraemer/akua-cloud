@@ -1975,6 +1975,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         method,
         args,
         trusted,
+        mut order,
         reply,
     } = call;
     let result = async {
@@ -1997,7 +1998,15 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                             app.runtime
                                 .as_ref()
                                 .context("no cell runtime")?
-                                .rpc(scope, name, method, args, local_request_id, trusted)
+                                .rpc(
+                                    scope,
+                                    name,
+                                    method,
+                                    args,
+                                    local_request_id,
+                                    trusted,
+                                    order.take(),
+                                )
                                 .await
                         })
                         .await;
@@ -2246,6 +2255,7 @@ async fn drive_stub_release(
                 Vec::new(),
                 None,
                 true,
+                None,
             ))
             .await;
         if completed.result.map_err(local_request_error).is_ok() {
@@ -2306,6 +2316,7 @@ async fn dispatch_stub_call(app: AppHandle, call: RpcStubReq) {
         stub_id,
         operation,
         caller,
+        order,
         reply,
     } = call;
     let result = async {
@@ -2384,7 +2395,7 @@ async fn dispatch_stub_call(app: AppHandle, call: RpcStubReq) {
                         let local_request_id = local_dispatch_request_id(None);
                         let completed = app
                             .local_request(request, scope.clone(), local_request_id, "local")
-                            .run(runtime.stub_op(scope, stub_id, path, args, false))
+                            .run(runtime.stub_op(scope, stub_id, path, args, false, order))
                             .await;
                         Ok(completed.result.map_err(local_request_error)?.data)
                     }
@@ -3120,7 +3131,15 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
             };
             let completed = local
-                .run(runtime.rpc(scope, name, rpc_method, args, local_request_id, trusted))
+                .run(runtime.rpc(
+                    scope,
+                    name,
+                    rpc_method,
+                    args,
+                    local_request_id,
+                    trusted,
+                    None,
+                ))
                 .await;
             match completed.result {
                 Ok(outcome) => Ok(outcome.data),

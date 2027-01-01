@@ -1243,31 +1243,61 @@ pub(super) fn inject_routing(scope: &mut v8::PinScope, node: &str) -> Result<()>
     Ok(())
 }
 
-/// Release a cell's instance and restore its id name.
-///
-/// The isolate-side half of taking a cell in or giving it back: taking it opens
-/// the cell's storage, giving it back releases what the isolate holds and closes
-/// the database, so state cannot span two epochs.
+/// Open a cell's storage and restore its id name: the isolate-side half of
+/// taking a cell in.
 pub(super) fn adopt_cell(
     tc: &mut v8::PinScope,
     cell: &str,
-    cell_storage: Option<CellStorage<'_>>,
+    cell_storage: CellStorage<'_>,
     compat: Compat,
 ) -> Result<Option<i64>> {
-    let owned = cell_storage.is_some();
-    if let Some(cell_storage) = cell_storage {
-        storage::open_at_epoch(
-            cell,
-            cell_storage.path,
-            cell_storage.epoch,
-            cell_storage.activation,
-            cell_storage.replicated_wake,
-            cell_storage.vfs,
-            compat,
-        )
-        .context("cell storage open failed")?;
+    storage::open_at_epoch(
+        cell,
+        cell_storage.path,
+        cell_storage.epoch,
+        cell_storage.activation,
+        cell_storage.replicated_wake,
+        cell_storage.vfs,
+        compat,
+    )
+    .context("cell storage open failed")?;
+    finish_cell_adoption(tc, cell)
+}
+
+/// Give a cell back: release what the isolate holds for it and close the
+/// database, so state cannot span two epochs. After an error the database of
+/// `cell` is still open here.
+pub(super) fn release_cell(tc: &mut v8::PinScope, cell: &str) -> Result<cello_logic::Written> {
+    // Before the script cancels the timers, so that the count is right.
+    let end_open_work = |scope: &str| {
+        crate::open_work::end(
+            scope,
+            storage::get_actor_name(scope).ok().flatten().as_deref(),
+        );
+    };
+    end_open_work(cell);
+    call_cell_release(tc, cell).map_err(|_| anyhow!("release failed"))?;
+    // A facet of the root's own class lives in this isolate, and nothing
+    // else releases it: its realm and connection would outlive the root.
+    for facet in storage::embedded_facets(cell) {
+        end_open_work(&facet);
+        call_cell_release(tc, &facet).map_err(|_| anyhow!("release failed"))?;
+        storage::close(&facet);
+        crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
     }
-    finish_cell_adoption(tc, cell, owned)
+    Ok(storage::close(cell))
+}
+
+/// Call cached `__cello.__cell.release(cell)` directly instead of compiling
+/// a fresh V8 script on every cell adoption and release.
+fn call_cell_release(tc: &mut v8::PinScope, target: &str) -> Result<()> {
+    let release = event_hook(tc, |h| &h.cell_release)?;
+    let cell_obj = cell_state(tc)?;
+    let arg = v8::String::new(tc, target).unwrap();
+    release
+        .call(tc, cell_obj.into(), &[arg.into()])
+        .ok_or_else(|| anyhow!("cell release threw"))?;
+    Ok(())
 }
 
 pub(super) struct EmbeddedStartup {
@@ -1286,7 +1316,7 @@ pub(super) fn adopt_embedded_cell(
 ) -> Result<Option<i64>> {
     storage::open_embedded(cell, parent, name, &startup.path, compat)
         .context("facet storage open failed")?;
-    let alarm = finish_cell_adoption(tc, cell, true)?;
+    let alarm = finish_cell_adoption(tc, cell)?;
     let depth = parent.facet_path.len() + 1;
     // Decode in the loaded isolate and install the value directly. A JSON
     // source string flattened structured-clone types before the constructor
@@ -1319,7 +1349,7 @@ pub(super) fn adopt_embedded_cell(
     Ok(alarm)
 }
 
-fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Result<Option<i64>> {
+fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str) -> Result<Option<i64>> {
     // Every cell dispatch goes out through the host and arrives as an ordinary
     // reentrant `CellJob::Fetch`. There is no same-isolate shortcut, and there
     // will not be one.
@@ -1343,40 +1373,7 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // The release loses nothing the cell needs back: `register_actor_name`
     // persists the id name before writing it here, so the take-in below reads
     // it back.
-    // Call cached `__cello.__cell.release(cell)` directly instead of compiling
-    // a fresh V8 script on every cell adoption and release.
-    let call_cell_release = |tc: &mut v8::PinScope, target: &str| -> Result<()> {
-        let release = event_hook(tc, |h| &h.cell_release)?;
-        let cell_obj = cell_state(tc)?;
-        let arg = v8::String::new(tc, target).unwrap();
-        release
-            .call(tc, cell_obj.into(), &[arg.into()])
-            .ok_or_else(|| anyhow!("cell release threw"))?;
-        Ok(())
-    };
-    // Before the script cancels the timers, so that the count is right.
-    let end_open_work = |scope: &str| {
-        crate::open_work::end(
-            scope,
-            storage::get_actor_name(scope).ok().flatten().as_deref(),
-        );
-    };
-    if !owned {
-        end_open_work(cell);
-    }
     call_cell_release(tc, cell).map_err(|_| anyhow!("adopt failed"))?;
-    if !owned {
-        // A facet of the root's own class lives in this isolate, and nothing
-        // else releases it: its realm and connection would outlive the root.
-        for facet in storage::embedded_facets(cell) {
-            end_open_work(&facet);
-            call_cell_release(tc, &facet).map_err(|_| anyhow!("release failed"))?;
-            storage::close(&facet);
-            crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
-        }
-        storage::close(cell);
-        return Ok(None);
-    }
     let name = storage::get_actor_name(cell).context("read actor name")?;
     register_actor_name(tc, cell, name.as_deref())?;
     Ok(storage::get_alarm(cell))

@@ -210,6 +210,8 @@ pub struct RpcCallReq {
     /// stub call: the target resolves the method without the tenant RPC
     /// allowlist. Only the Queue DLQ forward sets it.
     pub trusted: bool,
+    /// Where this call sits in its caller's order for this cell.
+    pub order: Option<crate::js::CallOrder>,
     pub reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
 }
 pub(crate) static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> =
@@ -253,6 +255,9 @@ pub struct RpcStubReq {
     /// isolate drives (the retirement backstop's releases): calls with no
     /// caller fail closed, and releases carry no caller at all.
     pub caller: Option<cello_logic::isolate::HeapId>,
+    /// Where this call sits in its caller's order for the cell. A release has
+    /// no place in it.
+    pub order: Option<crate::js::CallOrder>,
     pub reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
 }
 pub(crate) static STUB_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcStubReq>> =

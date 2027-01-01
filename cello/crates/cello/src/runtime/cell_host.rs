@@ -1,9 +1,10 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): ported from meln1k/cello: report wake coverage after maintenance (e6cb9a3).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The Actor's one boundary to whichever engine runs cells.
 
-use crate::engine_api::StopMode;
+use crate::engine_api::{LeftBehind, StopMode};
 use crate::generation::GenerationId;
 use crate::runtime::RuntimeManager;
 
@@ -68,17 +69,27 @@ impl CellHost {
     /// Take a cell out of its isolate for a generation swap: close its
     /// application database and give the placement back, and touch nothing
     /// else. Ownership, the epoch, the replica, and the wake entry all stay.
-    pub(crate) async fn swap_out_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub(crate) async fn swap_out_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        left: &LeftBehind,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Engine(runtime) => runtime.swap_out_cell(cell, epoch).await,
+            Self::Engine(runtime) => runtime.swap_out_cell(cell, epoch, left).await,
         }
     }
 
     /// Tier-1 idle drop: release the cell's JS isolate while leaving its local
     /// SQLite database and LTX handle open and warm.
-    pub(crate) async fn park_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub(crate) async fn park_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        left: &LeftBehind,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Engine(runtime) => runtime.park_cell(cell, epoch).await,
+            Self::Engine(runtime) => runtime.park_cell(cell, epoch, left).await,
         }
     }
 
@@ -119,9 +130,10 @@ impl CellHost {
         cell: &str,
         epoch: u64,
         mode: StopMode,
+        left: &LeftBehind,
     ) -> anyhow::Result<()> {
         match self {
-            Self::Engine(runtime) => runtime.stop_cell(cell, epoch, mode).await,
+            Self::Engine(runtime) => runtime.stop_cell(cell, epoch, mode, left).await,
         }
     }
 

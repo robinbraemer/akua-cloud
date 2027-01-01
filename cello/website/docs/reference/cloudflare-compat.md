@@ -167,8 +167,8 @@ use. An unsupported feature that stays silent is a defect.
   it the allocation is refused with a `RangeError` (V8's
   `Array buffer allocation failed`; a budget
   message on host stores), and the isolate is condemned: it takes on no new
-  hibernatable socket, exactly as after a heap-limit hit, and serves again once
-  both limits are back under 75 percent. Cello's defaults are more generous
+  hibernatable socket, and serves again once both limits are back under 75
+  percent. Cello's defaults are more generous
   than Workerd's (128 MiB heap plus 512 MiB of buffers); lower
   `CELLO_V8_HEAP_LIMIT_MB` and `CELLO_V8_EXTERNAL_LIMIT_MB` together to
   approximate Workerd. Below 128 MB an isolate behaves the same as on

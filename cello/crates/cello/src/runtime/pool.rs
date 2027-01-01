@@ -86,6 +86,20 @@ struct TurnScheduler {
 
 struct TurnPermit<'a>(&'a TurnScheduler);
 
+/// A waiter's place in the queue. Dropped before its turn, it leaves a closed
+/// sender, which `release` skips. Dropped after `release` chose it and before
+/// it ran, it hands the turn on: nobody else would.
+struct QueuedTurn<'a>(&'a TurnScheduler, tokio::sync::oneshot::Receiver<()>);
+
+impl Drop for QueuedTurn<'_> {
+    fn drop(&mut self) {
+        self.1.close();
+        if self.1.try_recv().is_ok() {
+            self.0.release();
+        }
+    }
+}
+
 impl TurnScheduler {
     async fn acquire(&self, lane: TurnLane) -> TurnPermit<'_> {
         let receive = {
@@ -104,9 +118,8 @@ impl TurnScheduler {
             }
         };
         if let Some(receive) = receive {
-            // Cancellation leaves a closed sender in this lane. `release`
-            // skips it, so a dropped waiter cannot strand the active token.
-            let _ = receive.await;
+            let mut queued = QueuedTurn(self, receive);
+            let _ = (&mut queued.1).await;
         }
         TurnPermit(self)
     }
@@ -374,12 +387,12 @@ impl Slot {
     /// takes no new cell, and frees when its cells leave, as retirement
     /// always has; Python Workers cannot declare cells.
     pub(crate) fn condemn(&self, reason: &str) -> bool {
-        let Some(reclaim) = &self.reclaim else {
-            return false;
-        };
         if !self.retiring.swap(true, Ordering::Relaxed) {
             tracing::warn!(isolate = %self.heap_id, slot = self.id, reason, "isolate condemned");
         }
+        let Some(reclaim) = &self.reclaim else {
+            return false;
+        };
         reclaim.notify_one();
         true
     }
@@ -453,7 +466,7 @@ impl Residency {
         let slot = self.slot.clone();
         let alarm = slot
             .turn(|worker| -> Result<cello_logic::wake::AlarmSnapshot> {
-                let alarm = worker.own_cell(cell, Some(storage))?;
+                let alarm = worker.own_cell(cell, storage)?;
                 // There is no await between adoption and accounting. Cancellation
                 // before this turn drops only the reservation; afterward the
                 // residency owns both counters, including on an error unwind.
@@ -963,6 +976,7 @@ fn release_retired_heap_holds(heap: HeapId) {
                 epoch: orphan.epoch,
             },
             caller: None,
+            order: None,
             reply,
         };
         if tx.send(request).is_ok() {
@@ -995,6 +1009,73 @@ const _: fn() = || {
 mod tests {
     use super::*;
     use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
+
+    /// Every order of up to seven steps, with at most three waiters in two
+    /// lanes. A waiter can arrive, look again, or go away at any point, also
+    /// between being chosen and running. Afterwards the queue must still serve
+    /// whoever is left: a turn that nobody holds stops the whole isolate.
+    #[test]
+    fn no_order_of_arrivals_and_departures_strands_the_turn() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        type Waiting<'a> = std::pin::Pin<Box<dyn Future<Output = TurnPermit<'a>> + 'a>>;
+        enum Place<'a> {
+            Waits(Waiting<'a>),
+            Runs(#[allow(dead_code)] TurnPermit<'a>),
+        }
+        const WAITERS: usize = 3;
+        const STEPS: u32 = 7;
+        fn look(place: &mut Option<Place<'_>>) {
+            if let Some(Place::Waits(waiting)) = place {
+                if let Poll::Ready(permit) = waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    *place = Some(Place::Runs(permit));
+                }
+            }
+        }
+        let choices = 2 * WAITERS;
+        for order in 0..choices.pow(STEPS) {
+            let scheduler = TurnScheduler::default();
+            let mut places: [Option<Place<'_>>; WAITERS] = Default::default();
+            let mut left = order;
+            for _ in 0..STEPS {
+                let (who, leaves) = (left % WAITERS, (left / WAITERS) % 2 == 1);
+                left /= choices;
+                if leaves {
+                    places[who] = None;
+                } else if places[who].is_none() {
+                    let lane = TurnLane::Cell((who % 2).to_string());
+                    places[who] = Some(Place::Waits(Box::pin(scheduler.acquire(lane))));
+                }
+                look(&mut places[who]);
+                let running = places.iter().flatten();
+                let running = running.filter(|place| matches!(place, Place::Runs(_)));
+                assert!(running.count() <= 1, "two turns at once in order {order}");
+            }
+            for _ in 0..WAITERS {
+                places.iter_mut().for_each(look);
+                for place in &mut places {
+                    if matches!(place, Some(Place::Runs(_))) {
+                        *place = None;
+                    }
+                }
+            }
+            assert!(
+                places.iter().all(Option::is_none),
+                "order {order} left a waiter that no turn reaches"
+            );
+            let mut last = Some(Place::Waits(Box::pin(
+                scheduler.acquire(TurnLane::Stateless),
+            )));
+            look(&mut last);
+            assert!(
+                matches!(last, Some(Place::Runs(_))),
+                "order {order} stranded the turn"
+            );
+        }
+    }
 
     /// `node_is_shedding` is one process-wide latch, so the two reap tests
     /// must not observe each other's pressure state.

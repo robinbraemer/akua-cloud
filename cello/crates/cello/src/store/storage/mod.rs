@@ -76,6 +76,9 @@ pub struct Cells {
     sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
     sql_statement_caches: RefCell<HashMap<String, SqlStatementCache>>,
     sql_critical_errors: RefCell<HashMap<String, String>>,
+    /// Puts the application made and nothing wrote yet. Those of one turn share
+    /// a transaction. Whatever leaves the object writes them first.
+    queued_puts: RefCell<HashMap<String, Vec<(String, Vec<u8>)>>>,
     /// The schema cookie last read for a cell, and what it was read against.
     schema_cookies: RefCell<HashMap<String, SchemaCookie>>,
     /// The last row id an application statement assigned in each cell. SQLite's
@@ -112,6 +115,12 @@ struct OpenCell {
     published_position: Option<u64>,
     /// The position when the open transaction began, see [`position`].
     transaction_position: u64,
+    /// The last position named for this connection, and what SQLite had counted
+    /// then, see [`position`].
+    named_position: std::cell::Cell<Option<(u64, u64)>>,
+    /// Names the object in memory, unique in the process. A reset drops that
+    /// object and starts another over the same connection, see [`life`].
+    life: u64,
 }
 
 enum StorageBacking {
@@ -202,6 +211,13 @@ struct SchemaCookie {
 /// ordinary `SELECT`/`INSERT`/`UPDATE`/`DELETE` prepares on one cell never
 /// invalidate `SchemaCookie` on another cell.
 static SQL_PREPARES: AtomicU64 = AtomicU64::new(0);
+
+/// The position the next commit gets that anyone asks about. One count for the
+/// whole process, because an object that restarts keeps its epoch, while SQLite
+/// counts from zero again on every connection, and the old connection can live
+/// on for a moment. Whoever names a position later names a higher one, so a
+/// proof never covers writes that were named after it.
+static NEXT_POSITION: AtomicU64 = AtomicU64::new(1);
 
 /// The KV statements. One text per operation, shared by every call site, so
 /// the connection's statement cache holds one compiled statement for each
@@ -1125,6 +1141,8 @@ fn finish_open(
                 backing,
                 published_position: None,
                 transaction_position: 0,
+                named_position: std::cell::Cell::new(None),
+                life: next_life(),
             },
         )
     });
@@ -1147,12 +1165,17 @@ pub(crate) fn embedded_facets(root: &str) -> Vec<String> {
 }
 
 /// Drop `scope`'s connection (evict) so the replicator can release the
-/// file.
-pub fn close(scope: &str) {
+/// file. Answers what the handlers of this activation wrote: the next one
+/// counts from there, and names it to nobody.
+pub fn close(scope: &str) -> cello_logic::Written {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
+    // Not earlier: a cursor that nobody read to its end commits when it closes.
+    let written = written(scope);
     close_sql_statement_cache(scope);
     clear_sql_critical_error(scope);
+    // Puts that a failure kept in the queue belong to the object that ends here.
+    drop_queued_puts(scope);
     cells(|c| {
         c.schema_cookies.borrow_mut().remove(scope);
         c.app_last_row_ids.borrow_mut().remove(scope);
@@ -1168,6 +1191,19 @@ pub fn close(scope: &str) {
     alarm_redrives(|redrives| {
         redrives.borrow_mut().remove(scope);
     });
+    written
+}
+
+fn written(scope: &str) -> cello_logic::Written {
+    use cello_logic::Written;
+    match with_cell(scope, |cell| {
+        (cell.published_position, position(scope, cell))
+    }) {
+        None => Written::Unknown,
+        Some((Some(published), position)) if position > published => Written::UpTo(position),
+        // No event began here, or none wrote.
+        Some(_) => Written::Nothing,
+    }
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
@@ -1729,8 +1765,25 @@ pub(crate) fn open_embedded(
     // logical facet, so its rows move to this run's scope before
     // application code can read them.
     let transaction = connection.unchecked_transaction()?;
-    for table in ["_cf_KV", "_cf_ALARM", "_cf_METADATA"] {
-        transaction.execute(&format!("UPDATE {table} SET scope=?1"), [scope])?;
+    for (table, key) in [("_cf_KV", "k"), ("_cf_ALARM", "''"), ("_cf_METADATA", "''")] {
+        let take_over = format!("UPDATE {table} SET scope=?1");
+        let taken = transaction.execute(&take_over, [scope]);
+        let refused = taken
+            .as_ref()
+            .err()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        if refused == Some(rusqlite::ErrorCode::ConstraintViolation) {
+            // Two runs wrote here at once, which an abort on the way to the
+            // facet once allowed. The later row is the one the application saw.
+            tracing::warn!(scope, table, "rows of two runs of a facet were merged");
+            transaction.execute_batch(&format!(
+                "DELETE FROM {table} WHERE rowid NOT IN \
+                 (SELECT max(rowid) FROM {table} GROUP BY {key})"
+            ))?;
+            transaction.execute(&take_over, [scope])?;
+        } else {
+            taken?;
+        }
     }
     transaction.commit()?;
     finish_open(
@@ -1905,7 +1958,7 @@ fn has_uncommitted_write(connection: &Connection) -> bool {
 }
 
 /// The cell's committed-write position: SQLite's total completed row changes,
-/// data version, and schema cookie, monotonic for the life of the activation.
+/// data version, and schema cookie, monotonic for the life of the process.
 /// The output gate samples it around a handler to tell a write from a read.
 /// The data version detects a legacy facet image deleted through a second
 /// connection, and the cookie makes DDL-only mutations count as writes.
@@ -1914,6 +1967,7 @@ fn has_uncommitted_write(connection: &Connection) -> bool {
 /// into a "writer" whose held frames were silently lost. `None` when the scope
 /// has no open connection (a Worker with no Durable Object storage).
 pub fn write_position(scope: &str) -> anyhow::Result<Option<u64>> {
+    write_queued_puts(scope)?;
     with_cell(scope, |cell| {
         ensure_no_unfinished_write_cursor(&cell.connection)?;
         Ok(position(scope, cell))
@@ -1935,7 +1989,15 @@ fn position(scope: &str, cell: &OpenCell) -> u64 {
         return cell.transaction_position;
     }
     let changes = total_changes(&cell.connection);
-    changes + schema_and_data_version(scope, &cell.connection, changes)
+    let counted = changes + schema_and_data_version(scope, &cell.connection, changes);
+    match cell.named_position.get() {
+        Some((named_at, position)) if named_at == counted => position,
+        _ => {
+            let position = NEXT_POSITION.fetch_add(1, Ordering::Relaxed);
+            cell.named_position.set(Some((counted, position)));
+            position
+        }
+    }
 }
 
 /// A `RETURNING` cursor runs its write during the first step but holds the
@@ -2009,6 +2071,7 @@ pub struct SyncSample {
 /// The `storage.sync()` sample, or `None` when the scope has no open
 /// connection.
 pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
+    write_queued_puts(scope)?;
     dbs(|d| {
         d.borrow()
             .get(scope)
@@ -2133,7 +2196,7 @@ type SqlExec = (Vec<String>, Vec<Vec<serde_json::Value>>, u64);
 /// parameter-free input as a batch. Queries and parameterized statements still
 /// use a prepared statement so their cursor rows are returned.
 pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result<SqlExec, String> {
-    require_sql_healthy(scope)?;
+    begin_application_access(scope)?;
     let boolean_text = sql_boolean_text(scope);
     // The armed budget, read once: the rewrite below must name what this run
     // was bounded by, not whatever the knob reads when the run reports.
@@ -2190,7 +2253,7 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
 /// semicolons inside strings. Rows are stepped and discarded without crossing
 /// the V8 boundary.
 pub fn sql_ingest(scope: &str, input: &str) -> Result<(String, u64, u64), String> {
-    require_sql_healthy(scope)?;
+    begin_application_access(scope)?;
     let sql = CString::new(input).map_err(|error| error.to_string())?;
     let result = with(scope, |connection| -> anyhow::Result<_> {
         // Application SQL, exactly like `sql_exec`: the `_cf_` reservation
@@ -2647,7 +2710,7 @@ fn sql_cursor_start_values_with_deadline(
     deadline: Option<std::time::Instant>,
     timeout_ms: Option<u128>,
 ) -> Result<SqlCursorStart, String> {
-    require_sql_healthy(scope)?;
+    begin_application_access(scope)?;
     let (cached_statement, cached_query, cache_busy, reused_cached_query) =
         match take_cached_sql_statement(scope, query) {
             SqlStatementCacheLookup::Miss => (std::ptr::null_mut(), None, false, false),
@@ -3032,7 +3095,7 @@ pub fn sync_list_cursor_scope(cursor_id: u64) -> Option<String> {
 /// a statement's `meta`; the DO `SqlStorage` surface exposes neither, so this
 /// is a separate read rather than a new field on the cursor result.
 pub fn sql_write_meta(scope: &str) -> Result<(i64, u64), String> {
-    require_sql_healthy(scope)?;
+    begin_application_access(scope)?;
     with(scope, |connection| {
         Ok((connection.last_insert_rowid(), connection.changes()))
     })
@@ -3040,7 +3103,7 @@ pub fn sql_write_meta(scope: &str) -> Result<(i64, u64), String> {
 }
 
 pub fn sql_database_size(scope: &str) -> Result<u64, String> {
-    require_sql_healthy(scope)?;
+    begin_application_access(scope)?;
     with(scope, |connection| {
         without_sql_authorizer(connection, || {
             connection
@@ -5121,7 +5184,7 @@ fn d1_export_dump(
 /// into the engine. Everything a statement's `meta` needs is read here,
 /// inside the same execution, on the same connection.
 pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure> {
-    require_sql_healthy(scope).map_err(d1_error)?;
+    begin_application_access(scope).map_err(d1_error)?;
     let started = std::time::Instant::now();
     match request {
         D1Request::Prepared { sql, params, first } => {
@@ -5743,6 +5806,7 @@ pub fn transaction_control(
 }
 
 pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>> {
+    begin_application_access(scope).map_err(anyhow::Error::msg)?;
     with(scope, |c| {
         c.prepare_cached(KV_GET_SQL)?
             .query_row([scope, key], |row| Ok(stored_value(row.get_ref(0)?)))
@@ -5753,6 +5817,7 @@ pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>>
 }
 
 pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, StoredValue)>> {
+    begin_application_access(scope).map_err(anyhow::Error::msg)?;
     let mut keys = keys.to_vec();
     keys.sort();
     keys.dedup();
@@ -5783,7 +5848,7 @@ fn with_application_storage_write<T>(
     scope: &str,
     write: impl FnOnce(&mut Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    require_sql_healthy(scope).map_err(anyhow::Error::msg)?;
+    begin_application_access(scope).map_err(anyhow::Error::msg)?;
     with_mut(scope, |connection| {
         let started_in_transaction = !connection.is_autocommit();
         write(connection).inspect_err(|error| {
@@ -5845,6 +5910,38 @@ pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow
     })
 }
 
+pub(crate) fn queue_puts(scope: &str, entries: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+    if let Some(error) = sql_critical_error(scope) {
+        anyhow::bail!(error);
+    }
+    anyhow::ensure!(with_cell(scope, |_| ()).is_some(), "no db for {scope}");
+    requeue_puts(scope, entries);
+    Ok(())
+}
+
+fn requeue_puts(scope: &str, entries: Vec<(String, Vec<u8>)>) {
+    cells(|c| {
+        let mut queued = c.queued_puts.borrow_mut();
+        queued.entry(scope.to_string()).or_default().extend(entries);
+    });
+}
+
+/// A failure keeps the puts in the queue, so the promises of the puts fail too.
+pub(crate) fn write_queued_puts(scope: &str) -> anyhow::Result<()> {
+    let Some(entries) = cells(|c| c.queued_puts.borrow_mut().remove(scope)) else {
+        return Ok(());
+    };
+    let written = put_many_serialized(scope, &entries);
+    if written.is_err() {
+        requeue_puts(scope, entries);
+    }
+    written
+}
+
+pub(crate) fn drop_queued_puts(scope: &str) {
+    cells(|c| c.queued_puts.borrow_mut().remove(scope));
+}
+
 pub fn delete(scope: &str, key: &str) -> anyhow::Result<bool> {
     with_application_storage_write(scope, |c| {
         c.prepare_cached(KV_DELETE_SQL)?
@@ -5895,6 +5992,7 @@ pub fn list_stored_with_options(
     limit: Option<usize>,
     reverse: bool,
 ) -> anyhow::Result<Vec<(String, StoredValue)>> {
+    begin_application_access(scope).map_err(anyhow::Error::msg)?;
     with(scope, |c| {
         let (query, parameters) =
             list_query(scope, begin, end, start_after, prefix, limit, reverse);
@@ -5995,6 +6093,49 @@ fn store_sql_critical_error(scope: &str, error: &str) {
     }
 }
 
+/// Drop the puts the object has queued and roll back its open transaction,
+/// because the object is reset: the events it still runs end with it.
+pub(crate) fn discard_uncommitted(scope: &str) {
+    drop_queued_puts(scope);
+    let _ = transaction_control(scope, "rollback", false, "");
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            cell.life = next_life();
+        }
+    });
+}
+
+/// Which object in memory has the database of `scope`. An event takes it along
+/// when it begins. The JavaScript of an event whose object was reset can still
+/// come around in the turn of a later one, and nothing it does may reach the
+/// object that took its place.
+pub(crate) fn life(scope: &str) -> Option<u64> {
+    with_cell(scope, |cell| cell.life)
+}
+
+fn next_life() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Discard what the object has not committed, and refuse it its storage until
+/// it reopens. The host stopped its JavaScript halfway, so nothing in memory
+/// still agrees with the database.
+pub(crate) fn break_cell(scope: &str, error: &str) {
+    discard_uncommitted(scope);
+    store_sql_critical_error(scope, error);
+}
+
+/// Every object and facet with a database open in the current isolate.
+pub(crate) fn open_cells() -> Vec<String> {
+    dbs(|databases| databases.borrow().keys().cloned().collect())
+}
+
+/// Whether the object has a transaction open.
+pub(crate) fn transaction_open(scope: &str) -> bool {
+    with(scope, |connection| !connection.is_autocommit()).unwrap_or(false)
+}
+
 fn clear_sql_critical_error(scope: &str) {
     sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
     if BROKEN_SCOPES_COUNT.load(Ordering::Acquire) == 0 {
@@ -6006,11 +6147,13 @@ fn clear_sql_critical_error(scope: &str) {
     }
 }
 
-fn require_sql_healthy(scope: &str) -> Result<(), String> {
-    match sql_critical_error(scope) {
-        Some(error) => Err(error),
-        None => Ok(()),
+/// Every way of the application into its database begins here. What it put
+/// before comes first, also when it did not await it.
+fn begin_application_access(scope: &str) -> Result<(), String> {
+    if let Some(error) = sql_critical_error(scope) {
+        return Err(error);
     }
+    write_queued_puts(scope).map_err(|error| error.to_string())
 }
 
 fn record_sqlite_operation_failure(
@@ -6115,6 +6258,7 @@ pub fn sync_list_start(
     limit: Option<usize>,
     reverse: bool,
 ) -> anyhow::Result<u64> {
+    begin_application_access(scope).map_err(anyhow::Error::msg)?;
     close_sync_list_cursors(scope);
     with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"))?;
     // Give SQLite one bound per direction. With redundant range/prefix

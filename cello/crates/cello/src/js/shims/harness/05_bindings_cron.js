@@ -122,17 +122,9 @@ class DurableObjectNamespace {
     let brokenFailure = null;
     const invoke = async (operation) => {
       if (brokenFailure !== null) throw __cellHandlerReplay(brokenFailure);
-      // Whose section this call belongs to: stub completions wait like the
-      // enclosing body's timers while a deeper section is open, resolve or
-      // reject -- workerd holds the failure until the section drains too
-      // (#268).
-      const hold = __captureNestedHold();
       try {
-        const result = await operation();
-        if (hold !== undefined) await __holdNestedSections(hold);
-        return result;
+        return await operation();
       } catch (error) {
-        if (hold !== undefined) await __holdNestedSections(hold);
         const routingError = __durableObjectRoutingError(error);
         if (routingError !== null) throw routingError;
         const message = String(error && error.message || error);
@@ -164,7 +156,7 @@ class DurableObjectNamespace {
           // a cap. A null body forwards as absent, not as an empty typed
           // array: the cell's revived request must also report `body === null`
           // (#142). A held body crosses as its bytes, as before.
-          const adopted = await __subrequestBody(request, request.body === null);
+          const adopted = __subrequestBody(request, request.body === null);
           const body_ = adopted.body;
           const bodyStreamId = adopted.streamId;
           // Forward the request's headers to the cell as JSON. When they were
@@ -645,12 +637,7 @@ __cello.__dispatchStubOp = async (scope, hostId, path, args) => {
     const runCtx = rescue;
     const run = async () => {
       const cell = entry.scope;
-      if (cell !== undefined) {
-        const block = __cellBlocks.get(cell);
-        if (block !== undefined && (entry.section === null ||
-            entry.section !== block.holder))
-          await __gate_wait(cell);
-      }
+      if (cell !== undefined) await __enterFromOutside(cell, entry.section);
       const reply = await __ctxRun(runCtx,
         () => __rpcRun(async () => {
           const decoded = args === null ? null : __rpcDesArgs(args);

@@ -220,8 +220,8 @@ const __holdKey = Symbol("cello.hold");
  // time: the capture cannot know whether a section will open before the
  // work lands, so it never bails out here.
  let __openSectionCount = 0;
- const __captureNestedHold = () => {
-   const frame = __als_get();
+ const __captureNestedHold = () => __holdOf(__als_get(), __currentActorScope());
+ const __holdOf = (frame, scope) => {
    const entered = frame === undefined ? undefined : frame.get(__holdKey);
    if (entered !== undefined) return entered;
    // Frameless work resolves at completion time, when openness is known: a
@@ -229,7 +229,6 @@ const __holdKey = Symbol("cello.hold");
    // so pre-armed timers and subrequests must not bail out here. Handler
    // work runs in no body and names no section, so the wait covers every
    // open section of its state.
-  const scope = __currentActorScope();
   if (scope === "") return undefined;
   const state = __cell.instances[scope]?.__celloState;
   if (state === undefined || state === null) return undefined;
@@ -253,28 +252,36 @@ const __isNestedSection = (record, ancestor) => {
  const __maybeResolveRelease = (record) => {
    if (record.settledFlag && record.pendingFires === 0) record.resolveRelease();
  };
- const __holdNestedSections = (hold) => {
+ // The open sections that hold what `hold` names, or `undefined` for none.
+ const __sectionsAhead = (hold) => {
    // The zero path: no section is open anywhere in the isolate, so nothing
    // can be waiting. This is the completion-time fast path that keeps the
    // no-nesting fetch cheap.
-   if (__openSectionCount === 0) return Promise.resolve();
-   if (hold === undefined) return Promise.resolve();
+   if (__openSectionCount === 0) return undefined;
+   if (hold === undefined) return undefined;
    const open = hold.state === undefined ? undefined : hold.state._openNested;
-   if (open === undefined || open.size === 0) return Promise.resolve();
+   if (open === undefined || open.size === 0) return undefined;
   // A section that already settled holds nothing: work scheduled after its
   // close is orphaned the way handler-level work is, and waits for every
   // open section instead of the closed one.
   const section = hold.section !== undefined && !hold.section.settledFlag ? hold.section : undefined;
-  return (async () => {
-    for (;;) {
-      const deeper = [...open]
-        .filter(([, record]) => section === undefined ||
-          (record !== section && __isNestedSection(record, section)))
-        .map(([, record]) => record.release.then(() => {}, () => {}));
-      if (deeper.length === 0) return;
-      await Promise.all(deeper);
-    }
-  })();
+  const ahead = [...open.values()].filter((record) => section === undefined ||
+    (record !== section && __isNestedSection(record, section)));
+  return ahead.length === 0 ? undefined : ahead;
+ };
+ const __holdNestedSections = async (hold) => {
+   for (let ahead; (ahead = __sectionsAhead(hold)) !== undefined;)
+     await Promise.all(ahead.map((record) => record.release));
+ };
+// Every host operation settles through here while a section is open, see
+// `held_completion` in js/mod.rs.
+__cello.__holdCompletion = (frame, scope, value, rejected) => {
+  const hold = __holdOf(frame, scope);
+  if (__sectionsAhead(hold) === undefined) return undefined;
+  return __holdNestedSections(hold).then(() => {
+    if (rejected) throw value;
+    return value;
+  });
 };
 class Timeout {
   #id;
@@ -625,8 +632,11 @@ class SqlStorage {
       ) {
         continue;
       }
+      if (value instanceof SharedArrayBuffer) {
+        binds[index] = new Uint8Array(value);
+        continue;
+      }
       fast = false;
-      break;
     }
     if (fast) {
       return new SqlCursor(__sql_cursor_start(this.#scope, query, binds));
@@ -1004,7 +1014,9 @@ class DurableObjectStorage {
     // An admitted put can resume after its boundary flushed and ended the
     // transaction. Its promise completes without flushing a later scope.
     if (DurableObjectStorage.#transactionStatus(self)) return false;
-    if (self._state && self._state._aborted) return false;
+    // Nothing this object does is kept any more, so no call may say it was.
+    if (self._state && self._state._aborted)
+      throw new Error("The Durable Object was aborted and is no longer running.");
     if (!__dirtyPutScopes[self._scope]) return true;
     __storage_flush_pending_puts(self._scope);
     delete __dirtyPutScopes[self._scope];
@@ -1016,9 +1028,10 @@ class DurableObjectStorage {
     // this cell answers from its own storage; the argument is still
     // converted, because a typo in it must not read as "no options".
     __bindingOptions(options, "get", "DurableObjectStorage", 2, "GetOptions");
-    // Transaction operations reach SQLite before their caller can roll back.
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return;
+    // Reaches SQLite in the call itself, as in workerd: an operation nobody
+    // awaits still belongs to the transaction around it, and comes before
+    // whatever the event does next.
+    DurableObjectStorage.#flushPendingPuts(this);
     const key = Array.isArray(k) ? JSON.stringify(k) : String(k);
     return __readStoredValue(this._scope, key, () => {
       if (Array.isArray(k))
@@ -1119,8 +1132,7 @@ class DurableObjectStorage {
     // Workerd's delete names PutOptions in its refusal: the two dictionaries
     // carry the same flags (`allowUnconfirmed`).
     __bindingOptions(options, "delete", "DurableObjectStorage", 2, "PutOptions");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return;
+    DurableObjectStorage.#flushPendingPuts(this);
     if (Array.isArray(k)) {
       if (k.length === 0) return 0;
       return __storage_delete_many(this._scope, k);
@@ -1130,15 +1142,13 @@ class DurableObjectStorage {
   async list(options) {
     DurableObjectStorage.#assertTransactionActive(this, "list");
     const request = __storageListRequest(options, "list", "DurableObjectStorage");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return new Map();
+    DurableObjectStorage.#flushPendingPuts(this);
     return __unwrapStoredMap(__storage_list(
       this._scope, JSON.stringify(request), __storedSentinel));
   }
   async deleteAll() {
     DurableObjectStorage.#assertTransactionActive(this, "deleteAll");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return;
+    DurableObjectStorage.#flushPendingPuts(this);
     __storage_delete_all(this._scope, __cell.deleteAllDeletesAlarm);
     // `getCurrentBookmark` describes the storage it is called on, and starts
     // over with it: the sequence advances per call, never per write (#251).
@@ -1168,14 +1178,14 @@ class DurableObjectStorage {
     // Arguments convert before the call, so the options refusal precedes the
     // instant's validation and the alarm-handler check.
     __bindingOptions(options, "setAlarm", "DurableObjectStorage", 2, "SetAlarmOptions");
-    // Captured synchronously, before the first await: a call from the
-    // constructor runs while the instance is not registered yet, and that is
-    // exactly workerd's Initializing state, where setAlarm is allowed
-    // because the class may still produce an alarm() handler.
+    // No await comes before the write: `transactionSync` would be over by then,
+    // and could not take the alarm back. A call from the constructor runs while
+    // the instance is not registered yet, and that is exactly workerd's
+    // Initializing state, where setAlarm is allowed because the class may still
+    // produce an alarm() handler.
     const instance = __cell.instances[this._scope];
     DurableObjectStorage.#assertTransactionActive(this, "setAlarm");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return;
+    DurableObjectStorage.#flushPendingPuts(this);
     if (this._state?._facetDepth > 0)
       throw new Error("Facets currently cannot set alarms.");
     // Workerd validates the argument, then the instant, then whether the
@@ -1189,16 +1199,14 @@ class DurableObjectStorage {
   }
   async getAlarm() {
     DurableObjectStorage.#assertTransactionActive(this, "getAlarm");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return null;
+    DurableObjectStorage.#flushPendingPuts(this);
     const v = __alarm_get(this._scope);
     return v === null ? null : v;
   }
   async deleteAlarm(options) {
     __bindingOptions(options, "deleteAlarm", "DurableObjectStorage", 1, "SetAlarmOptions");
     DurableObjectStorage.#assertTransactionActive(this, "deleteAlarm");
-    if (!this._transactionControl) await Promise.resolve();
-    if (!DurableObjectStorage.#flushPendingPuts(this)) return;
+    DurableObjectStorage.#flushPendingPuts(this);
     __alarm_delete(this._scope);
   }
 
@@ -1747,6 +1755,17 @@ const __blockLeave = (scope, block, event) => {
   if (block.events.size === 0 && __cellBlocks.get(scope) === block)
     __cellBlocks.delete(scope);
 };
+// Wait until a call from outside may enter the object. What resolves the wait
+// runs in a later turn, and another block can have taken the gate by then. So
+// this looks again, and what follows it runs before any other event.
+const __enterFromOutside = async (scope, section) => {
+  for (;;) {
+    const block = __cellBlocks.get(scope);
+    if (block === undefined || (section !== null && section === block.holder))
+      return;
+    await __gate_wait(scope);
+  }
+};
 const __durableClassMeta = new WeakMap();
 let __nextFacetOwner = 1;
 // workerd's message for a method whose receiver is not what its interface
@@ -1982,7 +2001,7 @@ class DurableObjectFacets {
         const redirectState = req.redirect === "follow" ? __serviceRedirectState(req) : null;
         const fetchOnce = async (request) => {
           const headers = JSON.stringify(__cello.$$headerList(request.headers));
-          const { body, streamId, cancelUpload } = await __subrequestBody(request);
+          const { body, streamId, cancelUpload } = __subrequestBody(request);
           let response;
           try {
             const rawFacet = await __facet_fetch(
@@ -2030,7 +2049,7 @@ class DurableObjectFacets {
     record.error = reason;
     this._running.delete(name);
     const close = ([loader, className]) =>
-      __facet_abort(loader, className, this._state._scope, record.owner, name);
+      __facet_abort(loader, className, this._state._scope, record.owner, name, reason);
     // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
     // the calling event as soon as this returns. The host runs the close on
     // its own, and the facet's next run waits for it there.

@@ -477,6 +477,8 @@ pub enum Channel {
     CellRpc,
     /// An operation that changes an application R2 bucket.
     R2,
+    /// A `cache.put` or `cache.delete`, which every other request can see.
+    Cache,
     /// A connection, write, TLS upgrade, or shutdown on a raw TCP socket.
     Tcp,
     /// A leased Queue batch leaving its broker for a consumer Worker.
@@ -502,6 +504,7 @@ impl Channel {
             Channel::Service => "service",
             Channel::CellRpc => "cellrpc",
             Channel::R2 => "r2",
+            Channel::Cache => "cache",
             Channel::Tcp => "tcp",
             Channel::Queue => "queue",
             Channel::Sync => "sync",
@@ -893,17 +896,22 @@ pub enum Event {
     },
     RuntimeStopped {
         op: OpId,
+        /// What this runtime left. A swap and a park leave the database open
+        /// for the next one. Any other stop closes it on a proof, or drops it.
+        written: Written,
     },
     /// A stop returned an error after its retry deadline. The runtime is
     /// gone, the database stays open, and the cell restarts on it at the
     /// same epoch, as a generation swap does. A pending stop emits no result.
     RuntimeStopFailed {
         op: OpId,
+        written: Written,
     },
     /// The host rescued the database for new activity instead of completing
     /// the eviction. The runtime restarts through the failed-stop path.
     RuntimeStopCancelled {
         op: OpId,
+        written: Written,
     },
     /// Attempt a policy eviction without a caller result. Deterministic
     /// policy drivers use this input; the Actor uses `EvictRequested` so a
@@ -1357,6 +1365,16 @@ pub struct LocalCell {
     /// epoch. Without it a restarted node confirmed only the cells that
     /// were resident when it died and hid every hibernated one.
     pub live: bool,
+}
+
+/// How far the handlers of a runtime had written its database when that runtime
+/// closed it. Of two answers about one stop, the greater one holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Written {
+    Nothing,
+    UpTo(u64),
+    /// Nobody could look, so anything may be there.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

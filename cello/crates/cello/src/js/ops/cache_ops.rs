@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): per-node Workers Cache API ops; deployment cache scope.
@@ -27,6 +28,25 @@ fn throw_cache_type_error(scope: &mut v8::PinScope, message: &str) {
 
 fn header_pairs(json: &str) -> Option<Vec<(String, String)>> {
     serde_json::from_str(json).ok()
+}
+
+/// `__cache_gate()`: a promise that settles when the calling event may change
+/// the cache, or nothing if no object holds it back. What an object writes
+/// there is an effect like any other, and trails its commits.
+pub(super) fn op_cache_gate(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(event) = event_context(scope) else {
+        return retired_event_throw(scope);
+    };
+    let gate = egress_gate_request(&event, cello_logic::Channel::Cache);
+    if !gate.is_gated() {
+        return;
+    }
+    let id = asyncrt::enqueue(async move { await_egress_gate(gate).await.map(|()| String::new()) });
+    rv.set(promise_for(scope, id));
 }
 
 /// `__cache_put(namespace, url, method, status, headersJson, body, statusText)`:

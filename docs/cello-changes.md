@@ -51,6 +51,23 @@ The power cuts were staged: we took away the files that could be missing afterwa
 - One object may have 5,000 answered requests with something still open. Past that it answers 503, so that an app with a leak does not take the memory of its neighbours.
 - After a late `ctx.abort()`, for example from a timer, the next request gets a fresh object. Before, every request after it failed.
 
+**An object that is stopped in the middle**
+
+An object can be stopped at any moment: by `ctx.abort()`, at its CPU or memory limit, by `process.exit()`, by a new version or a restart. We let a test make up programs and stop them at random, and went through 95 combinations of reason and transaction by hand.
+
+- **An open transaction ends with the request that opened it.** Before, it stayed open. Later requests wrote into it and were confirmed, and after a crash all of that was gone.
+- **Nothing of the old object reaches the new one.** Each life of an object in memory has a number of its own. A request with an old number can neither write nor send. The same holds for a facet after `facets.abort()`.
+- **The object answers again.** Before, a stopped request could keep its place in the line, and everybody behind it waited for good.
+- **A failed transaction takes back everything,** also `delete()`, `deleteAll()` and alarms in `transactionSync()`.
+- **A `put()` without `await` counts where it stands,** so nothing is sent before it is safe.
+- **What comes back from R2, a TCP connection or a timeout** no longer ends up in the open transaction of another request.
+- **A restart waits for the last writes of an object that was just stopped.** Before, another machine could take the object over without them. A random test at the core of cello found it after 26 tries. Now it covers two machines, and 201,000 random runs were fine.
+- **An answer shows nothing that is not safe yet,** also right after the object slept or got new code.
+- **Memory that is full stops the app, not cello.** The same goes for thousands of calls that an app gives up, and for names that are used for the first time while the stack is almost full.
+- Opening a facet no longer holds up all objects of an app.
+- Calls with the same stub arrive in their order, if the object is on the same machine.
+- An app may call itself 32 levels deep. Calls next to each other no longer count.
+
 **One object in trouble does not hold up the others**
 
 - A single damaged or contradictory piece used to hold up every object of the machine that was gone. In one test a whole app stayed away. Now only that one object stays closed, and `GET /recovery` names it with the reason.

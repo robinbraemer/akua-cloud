@@ -156,7 +156,12 @@ impl State {
                     result: Err(RequestError::DurabilityUnproven),
                 }),
             },
-            (None, None) => self.trail_open_barrier(held, effects),
+            (None, None) => match self.resident_cell(request) {
+                Some((cell, epoch)) if self.cells[&cell].unproven_since_stop == Some(epoch) => {
+                    self.hold_observed(held, cell, epoch, 0, effects)
+                }
+                _ => self.trail_open_barrier(held, effects),
+            },
         }
     }
 
@@ -262,6 +267,9 @@ impl State {
             Some((proven_at, proven)) if proven_at == epoch => (epoch, proven.max(position)),
             _ => (epoch, position),
         });
+        if record.unproven_since_stop == Some(epoch) {
+            record.unproven_since_stop = None;
+        }
     }
 
     /// Open the output gate for a local write: hold its output until the
@@ -626,8 +634,8 @@ pub fn covers(proven: Option<(Epoch, u64)>, epoch: Epoch, observed: u64) -> bool
 mod tests {
     use super::covers;
 
-    /// Positions start over with every residency. Each one also starts with no
-    /// proof on record, so no order of events shows this rule on its own.
+    /// Each residency starts with no proof on record, so no order of events
+    /// shows this rule on its own.
     #[test]
     fn a_proof_covers_its_own_epoch_only() {
         let proven = Some((4, 7));

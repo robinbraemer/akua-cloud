@@ -30,7 +30,7 @@ pub use cello_cache as worker_cache;
 pub(crate) use cello_security::wasm_builtins;
 
 use crate::asyncrt;
-pub(crate) use crate::engine_api::StopMode;
+pub(crate) use crate::engine_api::{LeftBehind, StopMode};
 use crate::generation::{Generation, GenerationId};
 use crate::js::{self, CellJob, CellStorage, HttpResponse, Worker, WorkerConfig};
 
@@ -1325,7 +1325,9 @@ impl RuntimeManager {
                     // A normal stop releases the replica before returning.
                     // Keep it registered until the final capture proves the
                     // stopped database position present in the bucket.
-                    runtime.swap_out_cell(&cell.id, cell.epoch).await?;
+                    // The final capture below proves whatever it left.
+                    let left = LeftBehind::default();
+                    runtime.swap_out_cell(&cell.id, cell.epoch, &left).await?;
                     for facet in runtime.facets.stopping(&cell.id, cell.epoch) {
                         replication.close_for_reload(&facet, cell.epoch).await?;
                         runtime.facets.stopped(&cell.id, cell.epoch, &facet);
@@ -1352,7 +1354,12 @@ impl RuntimeManager {
     /// core starts the cell again on the current generation as soon as it
     /// hears the stop. A cell already gone is not an error: the swap and an
     /// eviction can race, and the eviction's stop did this work.
-    pub async fn swap_out_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub(crate) async fn swap_out_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        left: &LeftBehind,
+    ) -> anyhow::Result<()> {
         // The isolates to release, taken by reference rather than by handle.
         // A release that fails can leave this cell's database open in that
         // realm, and the handle owns both the residency that keeps the realm
@@ -1387,7 +1394,8 @@ impl RuntimeManager {
                 if let Some(error) = crate::engine_api::injected_swap_release_failure() {
                     return Err(error);
                 }
-                worker.own_cell(cell, None)
+                left.note(worker.release_cell(cell)?);
+                anyhow::Ok(())
             })
             .await
             .with_context(|| format!("release {cell} from its isolate for a generation swap"))?;
@@ -1428,7 +1436,12 @@ impl RuntimeManager {
     /// isolate to free V8 memory while keeping its local SQLite database and
     /// LTX replication handle open and warm. Uses the priority cell turn so
     /// parking never stalls behind stateless Worker turns.
-    pub async fn park_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub(crate) async fn park_cell(
+        &self,
+        cell: &str,
+        epoch: u64,
+        left: &LeftBehind,
+    ) -> anyhow::Result<()> {
         let slots: Vec<Arc<crate::pool::Slot>> = {
             let cells = self.cells.lock().expect("cell registry poisoned");
             [&cells.starting, &cells.published]
@@ -1444,9 +1457,12 @@ impl RuntimeManager {
             }
         }
         for slot in slots {
-            slot.turn_cell(cell, |worker| worker.own_cell(cell, None))
-                .await
-                .with_context(|| format!("release {cell} from its isolate for idle park"))?;
+            slot.turn_cell(cell, |worker| {
+                left.note(worker.release_cell(cell)?);
+                anyhow::Ok(())
+            })
+            .await
+            .with_context(|| format!("release {cell} from its isolate for idle park"))?;
             crate::js::release_root_facets(cell, epoch, crate::js::RootRelease::Swap).await;
         }
         Self::retire_local_hibernatable_sockets(cell);
@@ -1640,6 +1656,7 @@ impl RuntimeManager {
         cell: &str,
         epoch: u64,
         mode: StopMode,
+        left: &LeftBehind,
     ) -> anyhow::Result<()> {
         // No facet opens once the stop begins; the facet loop below stops
         // the streams this answers again, with any that opened before.
@@ -1691,11 +1708,12 @@ impl RuntimeManager {
             // follows the turns already admitted for this cell, and it does
             // not wait behind every stateless turn queued on the isolate. On
             // a loaded node that queue held a handoff batch for minutes.
-            let _ = handle
+            let closed = handle
                 .residency
                 .slot()
-                .turn_cell(cell, |worker| worker.own_cell(cell, None))
+                .turn_cell(cell, |worker| worker.release_cell(cell))
                 .await;
+            left.note(closed.unwrap_or(cello_logic::Written::Unknown));
             // Dropping the handle drops its residency, which is what gives
             // the isolate its place back — and what lets `retire` reclaim
             // the isolate once no cell is left in it.
@@ -2167,6 +2185,7 @@ impl RuntimeManager {
         .map(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn rpc(
         &self,
         cell: String,
@@ -2175,6 +2194,7 @@ impl RuntimeManager {
         args: js::RpcData,
         request_id: Option<js::RequestId>,
         trusted: bool,
+        order: Option<js::CallOrder>,
     ) -> anyhow::Result<js::RpcOutcome> {
         if !crate::open_work::admits(&cell, name.as_deref()) {
             return Err(anyhow!(js::CellOverloaded));
@@ -2187,6 +2207,7 @@ impl RuntimeManager {
             method,
             args,
             trusted,
+            order,
             reply,
         };
         self.cell_event(&cell, job, receive, "cell isolate dropped RPC result")
@@ -2204,6 +2225,7 @@ impl RuntimeManager {
         path: Vec<String>,
         args: Option<js::RpcData>,
         release: bool,
+        order: Option<js::CallOrder>,
     ) -> anyhow::Result<js::RpcOutcome> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::StubOp {
@@ -2212,6 +2234,7 @@ impl RuntimeManager {
             path,
             args,
             release,
+            order,
             reply,
         };
         self.cell_event(&cell, job, receive, "cell isolate dropped stub result")
@@ -4067,6 +4090,26 @@ impl Drop for CellAbortGuard {
         js::cell_abort_unwait(&self.cell, self.id);
     }
 }
+/// Run the next turn of an event, or fail the event when its cell aborted while
+/// the turn waited for the isolate. The abort sends its signal from inside the
+/// isolate, so a turn that looks here cannot miss it.
+fn turn_unless_aborted(
+    worker: &mut js::Worker,
+    entry: &mut js::InFlight,
+    abort: &mut Option<tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>>,
+    turn: impl FnOnce(&mut js::Worker, &mut js::InFlight) -> Vec<js::Op>,
+) -> (Vec<js::Op>, Vec<(String, cello_logic::wake::AlarmSnapshot)>) {
+    let aborted = abort.as_mut().and_then(|abort| abort.try_recv().ok());
+    let started = match aborted {
+        Some(handler) => {
+            *abort = None;
+            let error = anyhow::Error::new(crate::engine_api::CellAbort(handler));
+            worker.turn_fail_aborted(entry, error)
+        }
+        None => turn(worker, entry),
+    };
+    (started, worker.take_alarm_moves())
+}
 async fn drive_cell_inner(
     affiliation: crate::pool::Affiliation,
     mut job: CellJob,
@@ -4103,6 +4146,7 @@ async fn drive_cell_inner(
     if let Some(order) = order.as_mut() {
         order.wait().await;
     }
+    let self_calls = order.as_ref().map_or(0, js::CallOrder::self_calls);
     // Join the dispatching Worker's trace when there is one — the root
     // already made the sampling decision — else decide a fresh root.
     // The seed is captured before the job moves, recorded once the entry
@@ -4157,6 +4201,12 @@ async fn drive_cell_inner(
         _ => None,
     };
     let mut facet_root = None;
+    // A block failure aborts the cell while begun-but-suspended events wait
+    // in plain JavaScript, their continuations discarded with the terminated
+    // isolate. Fail such a drive with the abort's value instead of hanging.
+    // Registered inside the turn that begins the event: the next turn can run
+    // on another thread before this one continues, and abort the cell.
+    let mut abort = None;
     let (begun, started, moves) = loop {
         let mut waiting = None;
         let taken = slot
@@ -4167,8 +4217,9 @@ async fn drive_cell_inner(
                     pending = Some(job);
                     return None;
                 }
-                let (begun, started) = worker.turn_begin_cell(job, trace);
+                let (begun, started) = worker.turn_begin_cell(job, trace, self_calls);
                 facet_root = begun.is_some().then(|| worker.facet_root(&scope)).flatten();
+                abort = begun.is_some().then(|| CellAbortGuard::listen(&scope));
                 Some((begun, started, worker.take_alarm_moves()))
             })
             .await;
@@ -4219,11 +4270,6 @@ async fn drive_cell_inner(
         abort_ops(&mut ops, &mut entry);
     }
 
-    // A block failure aborts the cell while begun-but-suspended events wait
-    // in plain JavaScript, their continuations discarded with the terminated
-    // isolate. Fail such a drive with the abort's value instead of hanging:
-    // registration is synchronous after the begin above, so no abort can
-    // land between beginning and registering.
     enum Next {
         Wake(Wake),
         Aborted(Option<crate::engine_api::CellHandlerError>),
@@ -4232,10 +4278,7 @@ async fn drive_cell_inner(
     }
     // Resolves when the object leaves memory. None until the handler settled.
     let mut released = None;
-    let mut _abort_guard: Option<CellAbortGuard> = None;
-    let mut abort_rx: Option<tokio::sync::oneshot::Receiver<crate::engine_api::CellHandlerError>> =
-        None;
-    let mut abort_closed = false;
+    let (_abort_guard, mut abort_rx) = abort.unzip();
     // The exit take runs at the top of every pass, not only at the bottom of
     // one. A cell event can retire inside the turn that answered it — the
     // reply is released before `turn_begin_cell` or `turn_deliver` returns —
@@ -4276,11 +4319,6 @@ async fn drive_cell_inner(
             }
             break;
         }
-        if !abort_closed && abort_rx.is_none() {
-            let (guard, receiver) = CellAbortGuard::listen(&scope);
-            _abort_guard = Some(guard);
-            abort_rx = Some(receiver);
-        }
         if let Some(ended) =
             entry.begin_open_work(|| facet_root.clone().unwrap_or_else(|| scope.clone()))
         {
@@ -4303,22 +4341,23 @@ async fn drive_cell_inner(
             }
         };
         let next = match abort_rx.as_mut() {
-            Some(rx) if !abort_closed => asyncrt::select_biased! {
+            Some(rx) => asyncrt::select_biased! {
                 "an aborted cell fails its suspended drives before they observe anything else";
-                abort = &mut *rx => {
-                    abort_closed = true;
-                    Next::Aborted(abort.ok())
-                }
+                abort = &mut *rx => Next::Aborted(abort.ok()),
                 next = wake => next,
             },
-            _ => wake.await,
+            None => wake.await,
         };
+        if matches!(next, Next::Aborted(_)) {
+            abort_rx = None;
+        }
         let (started, moves) = match next {
             Next::Wake(wake) => match wake {
                 Wake::Op(op, result) => {
                     slot.turn(|worker| {
-                        let started = worker.turn_deliver(&mut entry, op, result);
-                        (started, worker.take_alarm_moves())
+                        turn_unless_aborted(worker, &mut entry, &mut abort_rx, |worker, entry| {
+                            worker.turn_deliver(entry, op, result)
+                        })
                     })
                     .await
                 }
@@ -4337,12 +4376,18 @@ async fn drive_cell_inner(
                 Wake::Cancelled { shutdown } => {
                     let cancelled = slot
                         .turn(|worker| {
-                            let started = if shutdown {
-                                worker.turn_cancel_for_shutdown(&mut entry)
-                            } else {
-                                worker.turn_cancel(&mut entry)
-                            };
-                            (started, worker.take_alarm_moves())
+                            turn_unless_aborted(
+                                worker,
+                                &mut entry,
+                                &mut abort_rx,
+                                |worker, entry| {
+                                    if shutdown {
+                                        worker.turn_cancel_for_shutdown(entry)
+                                    } else {
+                                        worker.turn_cancel(entry)
+                                    }
+                                },
+                            )
                         })
                         .await;
                     entry.cancel_gated_reply();
@@ -4376,15 +4421,17 @@ async fn drive_cell_inner(
                 }
                 Wake::PendingEventIdle => {
                     slot.turn(|worker| {
-                        let started = worker.turn_cancel_pending_events(&mut entry);
-                        (started, worker.take_alarm_moves())
+                        turn_unless_aborted(worker, &mut entry, &mut abort_rx, |worker, entry| {
+                            worker.turn_cancel_pending_events(entry)
+                        })
                     })
                     .await
                 }
                 Wake::Poll => {
                     slot.turn(|worker| {
-                        let started = worker.turn_poll(&mut entry);
-                        (started, worker.take_alarm_moves())
+                        turn_unless_aborted(worker, &mut entry, &mut abort_rx, |worker, entry| {
+                            worker.turn_poll(entry)
+                        })
                     })
                     .await
                 }
@@ -4453,8 +4500,8 @@ async fn drive_cell_inner(
         span.parent_remote = parent.map(|_| false);
         crate::telemetry::record(span);
     }
-    if entry.abandon_input_gates() {
-        slot.turn(|worker| worker.turn_retire_input_gate_context(&entry))
+    if entry.owns_input_gates() || entry.abandon_input_gates() {
+        slot.turn(|worker| worker.turn_retire_input_gates(&entry))
             .await;
     }
     entry.abandon();

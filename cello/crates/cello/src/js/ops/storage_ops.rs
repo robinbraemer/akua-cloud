@@ -176,7 +176,9 @@ pub(super) fn op_storage_queue_put_serialized(
         throw_storage_error(scope, "put", "serialized row must be bytes");
         return;
     };
-    queue_serialized_puts(scope, cell, vec![(key, bytes)]);
+    if let Err(error) = storage::queue_puts(&cell, vec![(key, bytes)]) {
+        throw_storage_error(scope, "put", error);
+    }
 }
 
 pub(super) fn actor_runtime_state(scope: &mut v8::PinScope) -> Arc<ActorRuntimeState> {
@@ -184,16 +186,6 @@ pub(super) fn actor_runtime_state(scope: &mut v8::PinScope) -> Arc<ActorRuntimeS
         .get_slot::<Arc<ActorRuntimeState>>()
         .expect("actor runtime state slot")
         .clone()
-}
-
-fn queue_serialized_puts(scope: &mut v8::PinScope, cell: String, entries: Vec<(String, Vec<u8>)>) {
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .entry(cell)
-        .or_default()
-        .extend(entries);
 }
 
 pub(super) fn op_storage_queue_put(
@@ -209,7 +201,9 @@ pub(super) fn op_storage_queue_put(
     let Some(value) = serialize_storage_value(scope, args.get(2)) else {
         return;
     };
-    queue_serialized_puts(scope, cell, vec![(key, value)]);
+    if let Err(error) = storage::queue_puts(&cell, vec![(key, value)]) {
+        throw_storage_error(scope, "put", error);
+    }
 }
 
 pub(super) fn op_storage_queue_put_many(
@@ -245,7 +239,9 @@ pub(super) fn op_storage_queue_put_many(
         };
         serialized.push((key.to_rust_string_lossy(scope), value));
     }
-    queue_serialized_puts(scope, cell, serialized);
+    if let Err(error) = storage::queue_puts(&cell, serialized) {
+        throw_storage_error(scope, "put", error);
+    }
 }
 
 pub(super) fn op_storage_flush_pending_puts(
@@ -257,22 +253,17 @@ pub(super) fn op_storage_flush_pending_puts(
     let Ok(cell) = own_cell_storage(scope, "put", cell) else {
         return;
     };
-    if let Err(error) = flush_pending_puts(scope, &cell) {
+    if let Err(error) = flush_pending_puts(&cell) {
         throw_storage_error(scope, "put", error);
     }
 }
 
-fn flush_pending_puts(scope: &mut v8::PinScope, cell: &str) -> Result<(), String> {
-    let entries = actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(cell)
-        .unwrap_or_default();
-    if entries.is_empty() {
-        return Ok(());
-    }
-    storage::put_many_serialized(cell, &entries).map_err(|error| error.to_string())
+/// A put that failed here fails for good: its promise rejects with this error.
+fn flush_pending_puts(cell: &str) -> Result<(), String> {
+    storage::write_queued_puts(cell).map_err(|error| {
+        storage::drop_queued_puts(cell);
+        error.to_string()
+    })
 }
 
 /// `storage.sync()`: resolve once every write the cell committed before the
@@ -406,11 +397,7 @@ pub(super) fn op_storage_cancel_pending_puts(
     let Ok(cell) = own_cell_storage(scope, "put", cell) else {
         return;
     };
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
+    storage::drop_queued_puts(&cell);
 }
 
 /// `__storage_drop_pending_puts(cell)`: the retire path's cancel
@@ -423,34 +410,7 @@ pub(super) fn op_storage_drop_pending_puts(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
-}
-
-/// `__storage_drop_pending_puts_own()`: the abort/reset paths' cancel
-/// (`#resetAfterConcurrencyFailure`, `abort`). The scope is derived from
-/// the executing cell host-side and no argument is trusted, so a mutated
-/// `ctx._scope` cannot drop another cell's buffered writes (H6). Only the
-/// harness calls this. Stateless events have no queue to drop.
-pub(super) fn op_storage_drop_pending_puts_own(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let Some(context) = super::event_context(scope) else {
-        return;
-    };
-    let Some(frame) = super::current_cell_event(&context) else {
-        return;
-    };
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&frame.storage);
+    storage::drop_queued_puts(&cell);
 }
 
 /// `__actor_reset(cell, error)`: the abort/reset paths when `cell` is not the
@@ -487,11 +447,7 @@ pub(super) fn op_actor_reset(
     if resetting != Some(true) {
         return;
     }
-    actor_runtime_state(scope)
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
+    storage::discard_uncommitted(&cell);
     let handler = super::rejection_value(scope, args.get(1));
     super::signal_cell_abort(&cell, &handler);
     if let Some(reset) = crate::host_channels::CELL_RESET.get() {
@@ -630,10 +586,10 @@ pub(super) fn op_sql_cursor_start(
                     );
                 }
                 let store = ab.get_backing_store();
-                let mut bytes = Vec::with_capacity(store.byte_length());
-                for cell in &store[..] {
-                    bytes.push(cell.get());
-                }
+                // The store itself derefs to an empty slice when JavaScript can
+                // resize the buffer. SAFETY: none runs during the copy.
+                let bytes = unsafe { store.as_slice_unchecked() };
+                let bytes = bytes.iter().map(std::cell::Cell::get).collect();
                 out.push(rusqlite::types::Value::Blob(bytes));
             } else {
                 return loader_throw(scope, "sql: unsupported direct bind value");
@@ -1048,7 +1004,7 @@ pub(super) fn op_storage_transaction_control(
     // the parent, and before COMMIT/ROLLBACK it belongs to the ending scope.
     // Clearing the cell queue on rollback would also discard parent writes;
     // flushing after rollback would commit the canceled writes outside it.
-    let result = flush_pending_puts(scope, &cell)
+    let result = flush_pending_puts(&cell)
         .and_then(|()| storage::transaction_control(&cell, &action, nested, &savepoint));
     if let Some(timing_started) = timing_started {
         tracing::debug!(

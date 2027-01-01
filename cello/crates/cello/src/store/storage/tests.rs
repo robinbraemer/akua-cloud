@@ -1942,6 +1942,56 @@ mod legacy_import_tests {
             );
         }
     }
+    /// A facet whose database two runs wrote at once opens again, with the rows
+    /// that the application saw last.
+    #[test]
+    fn a_facet_with_the_rows_of_two_runs_opens_again() {
+        let (_root_dir, root_path) = temp_db("root.sqlite3");
+        let root = Connection::open(&root_path).expect("open root");
+        schema(&root).expect("the root's tables");
+        let (_dir, path) = temp_db("facet.sqlite3");
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let parent = StorageIdentity {
+            root_path: root_path.to_str().expect("utf-8").to_string(),
+            root_scope: "Root:test".to_string(),
+            facet_path: vec![],
+            epoch: 1,
+            activation: 1,
+            root_position: 0,
+            root_observed: None,
+        };
+        let open = |run: &str| {
+            let compat = crate::engine_api::Compat::default();
+            open_embedded(run, &parent, "child", &path, compat).expect("the facet opens");
+        };
+        open("new");
+        let connection = Connection::open(&path).expect("open the facet's file");
+        connection
+            .execute_batch(
+                "INSERT INTO _cf_KV VALUES('old','both','1'),('old','old','1'),('new','both','2'),('new','new','2');
+                 INSERT INTO _cf_ALARM(scope,at_ms) VALUES('old',1),('new',2);
+                 INSERT OR REPLACE INTO _cf_METADATA VALUES('old','1'),('new','2');",
+            )
+            .expect("the rows of both runs");
+        open("next");
+        let left = |sql: &str| -> String {
+            let left = connection.query_row(sql, [], |row| row.get(0));
+            left.expect("the rows left")
+        };
+        let kv =
+            "SELECT group_concat(k || v) FROM (SELECT * FROM _cf_KV WHERE scope='next' ORDER BY k)";
+        assert_eq!(left(kv), "both2,new2,old1");
+        assert_eq!(
+            left("SELECT group_concat(scope || at_ms) FROM _cf_ALARM"),
+            "next2"
+        );
+        assert_eq!(
+            left("SELECT group_concat(scope || actor_name) FROM _cf_METADATA"),
+            "next2"
+        );
+    }
+
     /// Concurrent first-opens of one facet file leave no entry behind: an
     /// opener that finishes while a peer still holds the lock must skip the
     /// removal, and the last opener drops it.
@@ -2784,6 +2834,8 @@ mod position_tests {
         /// One of two events that overlap starts anew.
         Start(usize),
         Put(u8),
+        /// `put()` that nobody awaits yet.
+        QueuePut(u8),
         PutMany(u8),
         Delete(u8),
         Sql(&'static str),
@@ -2794,6 +2846,15 @@ mod position_tests {
         Begin,
         Commit,
         Rollback,
+        /// The object starts again in the same epoch, as after an abort, a
+        /// deploy or a nap: a new connection to the same file. A proof asked for
+        /// before that can arrive after it.
+        Restart,
+        /// The object closes for good, and a cursor may still be open.
+        End(bool),
+        /// The connection from before the restart still lives, writes, and is
+        /// proven.
+        OldWrites,
         /// Something one of the two events sends.
         Output(usize, Output),
     }
@@ -2858,6 +2919,7 @@ mod position_tests {
         let step = prop_oneof![
             1 => (0..2usize).prop_map(Step::Start),
             3 => (0..3u8).prop_map(Step::Put),
+            2 => (0..3u8).prop_map(Step::QueuePut),
             1 => (0..3u8).prop_map(Step::PutMany),
             1 => (0..3u8).prop_map(Step::Delete),
             3 => sql.prop_map(Step::Sql),
@@ -2870,6 +2932,9 @@ mod position_tests {
             3 => Just(Step::Begin),
             2 => Just(Step::Commit),
             1 => Just(Step::Rollback),
+            1 => Just(Step::Restart),
+            1 => any::<bool>().prop_map(Step::End),
+            1 => Just(Step::OldWrites),
             6 => (0..2usize, output).prop_map(|(event, output)| Step::Output(event, output)),
         ];
         prop::collection::vec(step, 1..40)
@@ -2888,6 +2953,7 @@ mod position_tests {
         written: u32,
         proven: Option<(u64, u64)>,
         durable: String,
+        old: Option<OpenCell>,
     }
 
     impl Object {
@@ -2906,6 +2972,7 @@ mod position_tests {
                 written: 0,
                 proven: None,
                 durable: String::new(),
+                old: None,
             };
             // What opening the object writes itself promises nothing to anyone.
             object.durable = object.committed();
@@ -2970,6 +3037,77 @@ mod position_tests {
             };
         }
 
+        /// The last proof arrives right after the restart. What no proof holds
+        /// by then is the core's to remember: it asks for one before the new
+        /// connection's first output.
+        fn restart(&mut self) {
+            let (scope, path) = (self.db.scope.clone(), self.db.path());
+            if self.open == 0 {
+                self.output(0, Output::Sync);
+            }
+            if self.in_transaction() {
+                transaction_control(&scope, "rollback", false, "").expect("rollback");
+            }
+            // An open statement would keep the connection busy, so they go first.
+            close_sql_cursors(&scope);
+            close_sql_statement_cache(&scope);
+            self.old = dbs(|dbs| dbs.borrow_mut().remove(&scope));
+            close(&scope);
+            assert!(!self.queued(), "a put of the object that ended is left");
+            open(&scope, path.to_str().expect("utf-8 path")).expect("reopen");
+            self.open = 0;
+            self.durable = self.committed();
+            self.starts = [event_start_position(&scope); 2];
+        }
+
+        /// The isolate closes the object, and the next one opens it. A proof
+        /// comes between the two only if the answer of `close` asks for one.
+        fn end(&mut self, cursor: bool) {
+            let (scope, path) = (self.db.scope.clone(), self.db.path());
+            if cursor {
+                // Nobody reads it to its end. The table can be gone.
+                let sql = "INSERT OR REPLACE INTO u VALUES (1), (2) RETURNING v";
+                let _ = sql_cursor_start(&scope, sql, &[]);
+            }
+            let written = close(&scope);
+            let waits = match written {
+                cello_logic::Written::Nothing => false,
+                cello_logic::Written::UpTo(position) => {
+                    !cello_logic::covers(self.proven, EPOCH, position)
+                }
+                cello_logic::Written::Unknown => panic!("the object was open"),
+            };
+            let committed = self.committed();
+            assert!(
+                waits || self.durable == committed,
+                "{written:?} hides what the object left"
+            );
+            open(&scope, path.to_str().expect("utf-8 path")).expect("reopen");
+            (self.open, self.old) = (0, None);
+            self.durable = self.committed();
+            self.starts = [event_start_position(&scope); 2];
+        }
+
+        fn old_writes(&mut self) {
+            if self.in_transaction() {
+                return; // It would wait for the lock.
+            }
+            let Some(old) = &self.old else { return };
+            // The table can be gone.
+            let _ = old
+                .connection
+                .execute("INSERT INTO u VALUES (?)", [-i64::from(self.written)]);
+            // It lives in another isolate, which keeps its own schema cookie.
+            let position = position("old", old);
+            self.durable = self.committed();
+            let proven = self.proven.map_or(0, |(_, proven)| proven);
+            self.proven = Some((EPOCH, proven.max(position)));
+        }
+
+        fn queued(&self) -> bool {
+            cells(|c| c.queued_puts.borrow().contains_key(&self.db.scope))
+        }
+
         fn in_transaction(&self) -> bool {
             let sample = sync_sample(&self.db.scope).expect("sample");
             sample.expect("open").in_transaction
@@ -2983,6 +3121,9 @@ mod position_tests {
             match step {
                 Step::Start(event) => self.starts[*event] = event_start_position(&scope),
                 Step::Put(key) => drop(put_serialized(&scope, &key.to_string(), &value)),
+                Step::QueuePut(key) => {
+                    queue_puts(&scope, vec![(key.to_string(), value.to_vec())]).expect("queue");
+                }
                 Step::PutMany(count) => {
                     let entry = |key: u8| (key.to_string(), value.to_vec());
                     let _ =
@@ -3002,6 +3143,9 @@ mod position_tests {
                 Step::Commit if self.open > 0 => self.control("commit"),
                 Step::Rollback if self.open > 0 => self.control("rollback"),
                 Step::Begin | Step::Commit | Step::Rollback => {}
+                Step::Restart => self.restart(),
+                Step::End(cursor) => self.end(*cursor),
+                Step::OldWrites => self.old_writes(),
                 Step::Output(event, output) => self.output(*event, *output),
             }
         }
@@ -3030,6 +3174,10 @@ mod position_tests {
                     }
                 }
             };
+            assert!(
+                !self.queued(),
+                "{output:?} leaves before a put that came first is written"
+            );
             let committed = self.committed();
             // The core: a covered position is released, any other one waits for
             // a proof, and a proof holds what is committed when it is made.
@@ -3098,6 +3246,34 @@ mod position_tests {
         ]);
     }
 
+    /// SQLite commits the rows of a `RETURNING` cursor when the cursor ends.
+    #[test]
+    fn a_cursor_nobody_read_to_its_end_counts_when_the_object_closes() {
+        run(&[Step::Output(0, Output::Sync), Step::End(true)]);
+    }
+
+    #[test]
+    fn a_late_proof_covers_nothing_written_after_a_restart() {
+        run(&[
+            Step::PutMany(3),
+            Step::Output(0, Output::Any),
+            Step::Restart,
+            Step::Put(0),
+            Step::Output(0, Output::Any),
+        ]);
+    }
+
+    #[test]
+    fn a_proof_of_the_old_connection_covers_nothing_the_new_one_wrote() {
+        run(&[
+            Step::Restart,
+            Step::OldWrites,
+            Step::OldWrites,
+            Step::Put(0),
+            Step::Output(0, Output::Any),
+        ]);
+    }
+
     /// The savepoint begins a transaction here, and not the one around it.
     #[test]
     fn a_savepoint_after_sqlite_ended_the_transaction_begins_anew() {
@@ -3122,6 +3298,69 @@ mod position_tests {
         #[test]
         fn nothing_leaves_before_what_is_committed_is_durable(steps in steps()) {
             run(&steps);
+        }
+    }
+}
+
+#[cfg(test)]
+mod broken_cell_tests {
+    use super::*;
+
+    /// A queue that takes a put no one can write says yes to it, and the object
+    /// that starts next would find it there.
+    #[test]
+    fn a_stopped_object_takes_no_put() {
+        let db = super::d1_test_db::TestDb::open("stopped");
+        let put = || queue_puts(&db.scope, vec![("late".to_string(), b"1".to_vec())]);
+        let before = life(&db.scope);
+        put().expect("queue");
+        break_cell(&db.scope, "stopped");
+        assert!(put().is_err());
+        assert_ne!(life(&db.scope), before);
+        let path = db.path();
+        close(&db.scope);
+        assert!(put().is_err());
+        open(&db.scope, path.to_str().expect("utf-8 path")).expect("reopen");
+        assert!(get_stored(&db.scope, "late").expect("get").is_none());
+    }
+
+    /// A put that failed stays queued, so that its promise fails too. The
+    /// object that starts next must not write it.
+    #[test]
+    fn a_queued_put_ends_with_its_object() {
+        let db = super::d1_test_db::TestDb::open("queued");
+        queue_puts(&db.scope, vec![("queued".to_string(), b"1".to_vec())]).expect("queue");
+        let path = db.path();
+        close(&db.scope);
+        open(&db.scope, path.to_str().expect("utf-8 path")).expect("reopen");
+        assert!(get_stored(&db.scope, "queued").expect("get").is_none());
+    }
+
+    /// The host stopped the object's JavaScript halfway. Nothing it had not
+    /// committed may come back, and nothing else may use the database until the
+    /// object starts again.
+    #[test]
+    fn a_broken_object_keeps_only_what_it_committed() {
+        let db = super::d1_test_db::TestDb::open("broken");
+        put_serialized(&db.scope, "committed", b"1").expect("put");
+        for in_transaction in [false, true] {
+            if in_transaction {
+                transaction_control(&db.scope, "start", false, "").expect("start");
+                put_serialized(&db.scope, "half", b"1").expect("put");
+            }
+            queue_puts(&db.scope, vec![("queued".to_string(), b"1".to_vec())]).expect("queue");
+            break_cell(&db.scope, "stopped");
+            assert!(!transaction_open(&db.scope));
+            let refused = put_serialized(&db.scope, "after", b"1").expect_err("refused");
+            assert!(refused.to_string().contains("stopped"), "{refused}");
+            let path = db.path();
+            close(&db.scope);
+            open(&db.scope, path.to_str().expect("utf-8 path")).expect("reopen");
+            let found: Vec<bool> = ["committed", "half", "queued", "after"]
+                .iter()
+                .map(|key| get_stored(&db.scope, key).expect("get").is_some())
+                .collect();
+            assert_eq!(found, [true, false, false, false]);
         }
     }
 }

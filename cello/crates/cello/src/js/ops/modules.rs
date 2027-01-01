@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): loader external stubs from the union of main + sibling imports (upstream #304); node:process eager global (upstream #296); node:url lazy module (upstream #280).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -914,9 +915,18 @@ fn lazy_global_getter(
     let group = &LAZY_GLOBALS[index as usize];
     let code = v8_strings::source(scope, group.source);
     let arguments = internal_arguments(scope);
-    let exports =
-        super::bootstrap::run_internal_script_lazy_cached(scope, group.names[0], code, &arguments)
-            .unwrap();
+    // This runs wherever the app first reads the name: with its stack all but
+    // full, or after it replaced a built-in the script uses. A throw leaves the
+    // accessor in place, so the next read tries again.
+    let exports = match super::bootstrap::run_internal_script_lazy_cached(
+        scope,
+        group.names[0],
+        code,
+        &arguments,
+    ) {
+        Ok(exports) => exports,
+        Err(error) => return throw_error(scope, &format!("{error:#}")),
+    };
     let exports: v8::Local<v8::Object> = exports.try_into().unwrap();
     // The group's other names are still lazy; define them now or reading one
     // would compile the same script again. Not this one — V8 asserts the

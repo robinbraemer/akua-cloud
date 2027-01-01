@@ -378,17 +378,14 @@ class Container {
 const __blockLimitMs = __test_wait_enabled() ? __test_block_limit_ms() : 30_000;
 // The state's parts the runtime reaches from outside the class. A static
 // private method cannot be named outside the class and a static block is the
-// one place that may hand it out, so these three closures are the runtime's
+// one place that may hand it out, so these two closures are the runtime's
 // whole view: the prototype and the class object publish none of them (#256).
 let __stateReady;
 let __stateSocket;
-let __stateFailBlock;
 class DurableObjectState {
   static {
     __stateReady = (state) => state.#ready();
     __stateSocket = (state, id) => state.#socket(id);
-    __stateFailBlock = (state, error) =>
-      state.#resetAfterConcurrencyFailure(error);
   }
   constructor(scope) {
     // The host's own fields stay off reflection, and the six workerd exposes
@@ -888,14 +885,10 @@ class DurableObjectState {
     this._aborted = true;
     this.#reconcileOpenSections(error);
     this.facets._abortAll(error);
-    // Drop this scope's queued puts, not the executing cell's: under a
-    // stub-mediated caller the executing cell is the caller, whose puts
-    // must survive. The host verifies this scope is a resetting cell of
-    // this isolate before dropping.
-    if (__currentActorScope() === this._scope)
-      __storage_drop_pending_puts_own();
-    else
-      __actor_reset(this._scope, error);
+    // Under a stub-mediated caller the executing cell is the caller, and
+    // `__actor_fail` below is not for it. The host verifies that this scope is
+    // a resetting cell of this isolate before it resets it.
+    if (__currentActorScope() !== this._scope) __actor_reset(this._scope, error);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celloState === this)
       delete __cell.instances[this._scope];
@@ -927,14 +920,10 @@ class DurableObjectState {
       ? "Application called abort() to reset Durable Object."
       : String(reason);
     const error = reason instanceof Error ? reason : new Error(message);
-    // Drop this scope's queued puts, not the executing cell's: under a
-    // stub-mediated caller the executing cell is the caller, whose puts
-    // must survive. The host verifies this scope is a resetting cell of
-    // this isolate before it resets it.
-    if (__currentActorScope() === this._scope)
-      __storage_drop_pending_puts_own();
-    else
-      __actor_reset(this._scope, error);
+    // Under a stub-mediated caller the executing cell is the caller, and
+    // `__actor_abort` below is not for it. The host verifies that this scope is
+    // a resetting cell of this isolate before it resets it.
+    if (__currentActorScope() !== this._scope) __actor_reset(this._scope, error);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celloState === this)
       delete __cell.instances[this._scope];
@@ -1578,7 +1567,7 @@ __cello.__makeLoader = () => {
           // The loaded worker rebuilds a `Headers` from these pairs, so a
           // repeat and its casing survive the isolate boundary.
           const headers = JSON.stringify(__cello.$$headerList(request.headers));
-          const { body, streamId, cancelUpload } = await __subrequestBody(request);
+          const { body, streamId, cancelUpload } = __subrequestBody(request);
           const loaded = __loader_fetch(
             id, request.url, request.method, body, headers, streamId, entrypoint,
             propsSc === undefined ? new Uint8Array() : propsSc,
@@ -1661,6 +1650,7 @@ __cello.__makeLoader = () => {
   // The load promise is the shared lifetime, retained by stubs, entrypoints,
   // classes, and running facets. Finalizing only the original stub can evict
   // a Worker that one of its derived capabilities still uses.
+  const loadedIds = new __primWeakMap();
   const finalizer = new FinalizationRegistry(({ id, name, ref }) => {
     if (ref !== undefined && byName.get(name) === ref) byName.delete(name);
     if (id !== undefined) __loader_drop(id);
@@ -1669,7 +1659,10 @@ __cello.__makeLoader = () => {
     // Register before settlement, so failed loads also release their names.
     const held = { id: undefined, name, ref };
     finalizer.register(loadPromise, held, loadPromise);
-    loadPromise.then(({ id }) => { held.id = id; }, () => {});
+    loadPromise.then(({ id }) => {
+      held.id = id;
+      __weakSet(loadedIds, loadPromise, id);
+    }, () => {});
     return loadPromise;
   };
   const makeStub = (loadPromise, name, ref) => {
@@ -1878,6 +1871,11 @@ __cello.__makeLoader = () => {
     get(name, getCode) {
       let ref = byName.get(name);
       let loadPromise = ref?.deref();
+      const id = loadPromise && __weakGet(loadedIds, loadPromise);
+      if (id !== undefined && __loader_full(id)) {
+        __loader_drop(id);
+        loadPromise = undefined;
+      }
       if (loadPromise === undefined) {
         loadPromise = loadFrom(getCode);
         ref = new WeakRef(loadPromise);
@@ -1893,6 +1891,9 @@ __cello.__makeLoader = () => {
 // interface's `fetch` and `connect` live on `ServiceStub.prototype` and read
 // it, so both stub kinds share one implementation surface (#259).
 const __serviceStubFetchers = new __primWeakMap();
+// How many calls to this Worker itself the running call is nested in. The host
+// knows this key and takes the count into the objects a call reaches.
+const __selfCallsKey = "cello.selfCalls";
 const __makeServiceBinding = __cello.__makeServiceBinding =
   (script, entrypoint = null, propsSc = undefined) => {
   const target = {
@@ -1951,10 +1952,13 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       if (script === __cell.script && entrypoint === null &&
           typeof __cell.selfFetch === "function") {
         __charge_subrequest();
-        if (__cell.svcDepth >= 8)
+        // The depth rides the call's own frame. A count for the isolate would
+        // add up calls that run side by side and are nested in nothing.
+        const depth = __als_get()?.get(__selfCallsKey) ?? 0;
+        // As many Workers as one request may invoke on Cloudflare.
+        if (depth >= 32)
           throw new Error(
-            "Service binding recursion limit exceeded (8)");
-        __cell.svcDepth = (__cell.svcDepth || 0) + 1;
+            "Service binding recursion limit exceeded (32)");
         const ctx = __beginEvent();
         // The sub-dispatch runs under the caller's context, so stubs and
         // streams its handler revives register into the live invocation
@@ -1964,13 +1968,14 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
         const callerCtx = __ctxNow();
         try {
           return __wrapServiceResponse(
-            await __ctxRun(callerCtx,
-              () => __cell.selfFetch(
+            await __ctxRun(callerCtx, () => {
+              __als_get().set(__selfCallsKey, depth + 1);
+              return __cell.selfFetch(
                 new Request(request, { redirect: "manual", [__INCOMING]: true }),
-                __cell.env, ctx)),
+                __cell.env, ctx);
+            }),
             request.url);
         } finally {
-          __cell.svcDepth--;
           __endEvent();
         }
       }
@@ -1980,7 +1985,7 @@ const __makeServiceBinding = __cello.__makeServiceBinding =
       const headers = JSON.stringify(__cello.$$headerList(request.headers));
       // Cross-isolate calls carry exact bytes. A host-backed stream transfers
       // its one source to the target, and another stream uses the byte fallback.
-      const { body, streamId, cancelUpload } = await __subrequestBody(request);
+      const { body, streamId, cancelUpload } = __subrequestBody(request);
       let r;
       try {
         const rawSvc = await (signal

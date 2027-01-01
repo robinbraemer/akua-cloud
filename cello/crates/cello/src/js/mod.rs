@@ -215,6 +215,9 @@ pub struct CallOrder {
     cell: String,
     seq: u64,
     delivered: bool,
+    /// How many calls of the Worker to itself the caller is nested in. It
+    /// rides here because every call of a script to an object has an order.
+    self_calls: u32,
 }
 
 /// What a call hands to the one behind it.
@@ -238,13 +241,36 @@ impl CallOrder {
     /// what *it* was waiting for. `Err` is the chain ahead going away
     /// entirely, which is nothing left to wait for.
     pub async fn wait(&mut self) {
-        let mut ahead = self.ahead.take();
-        while let Some(place) = ahead {
-            ahead = match place.await {
+        // The place ahead stays here while this waits for it. A call that dies
+        // waiting hands it on, and the call behind does not go too early.
+        while let Some(ahead) = &mut self.ahead {
+            self.ahead = match ahead.await {
                 Ok(Place(forward)) => forward.map(|boxed| *boxed),
                 Err(_) => None,
             };
         }
+    }
+
+    /// Take the place ahead, past every call that died and handed its own on.
+    ///
+    /// A loop for the same reason as `wait`: places that only hold each other
+    /// drop inside each other, and a caller can leave enough of them behind to
+    /// overflow the stack.
+    fn take_ahead(&mut self) -> Option<tokio::sync::oneshot::Receiver<Place>> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let mut ahead = self.ahead.take();
+        while let Some(place) = &mut ahead {
+            ahead = match place.try_recv() {
+                Ok(Place(forward)) => forward.map(|boxed| *boxed),
+                Err(TryRecvError::Closed) => None,
+                Err(TryRecvError::Empty) => break,
+            };
+        }
+        ahead
+    }
+
+    pub(crate) fn self_calls(&self) -> u32 {
+        self.self_calls
     }
 
     /// This call has been delivered; the one behind it may go.
@@ -267,8 +293,9 @@ impl Drop for CallOrder {
             chains.tails.remove(&self.cell);
         }
         drop(chains);
+        let ahead = self.take_ahead();
         if let Some(release) = self.release.take() {
-            let forward = (!self.delivered).then(|| self.ahead.take()).flatten();
+            let forward = ahead.filter(|_| !self.delivered);
             let _ = release.send(Place(forward.map(Box::new)));
         }
     }
@@ -304,7 +331,68 @@ pub fn enter_call_order(caller: Arc<IoContext>, cell: &str) -> CallOrder {
         cell: cell.to_string(),
         seq,
         delivered: false,
+        self_calls: 0,
     }
+}
+
+/// Call this where the script's call reaches the host and nowhere later: it is
+/// the last point that still runs in the order the script made the calls. The
+/// chain belongs to the entry whose code is running, so a continuation resumed
+/// in a foreign checkpoint keeps its own caller's order rather than joining the
+/// turn owner's. A retired event has no chain to join, so an adopted call takes
+/// its place in the adopter's chain instead: concurrent calls to the same stub
+/// from one adopted continuation then share the adopter's order and cannot
+/// enter out of order. Sequential legs are unaffected, as a live origin keeps
+/// its own chain.
+fn call_order(scope: &mut v8::PinScope, cell: &str) -> Option<CallOrder> {
+    let caller = match reaction_or_current_context(scope) {
+        Some(caller) => caller,
+        None => {
+            let dead = reaction_continuation_id(scope)?;
+            let adopter = turn_owner()?;
+            live_ambient_adoption_for(dead, &adopter)?;
+            adopter
+        }
+    };
+    let mut order = enter_call_order(caller, cell);
+    order.self_calls = self_calls(scope);
+    Some(order)
+}
+
+/// The harness keeps the count in its async-context frame under this key, and
+/// refuses a call past its limit (`__makeServiceBinding`). A frame ends at the
+/// isolate's boundary, so the host takes the count across a call to an object.
+/// A Worker and an object that call each other would never end otherwise.
+const SELF_CALLS: &str = "cello.selfCalls";
+
+fn self_calls(scope: &mut v8::PinScope) -> u32 {
+    let Ok(frame) = v8::Local::<v8::Map>::try_from(cped_frame(scope)) else {
+        return 0;
+    };
+    let key = v8::String::new(scope, SELF_CALLS).expect("a short string");
+    frame
+        .get(scope, key.into())
+        .and_then(|count| count.uint32_value(scope))
+        .unwrap_or(0)
+}
+
+/// Begin the event of a call that is nested in `count` calls of the Worker to
+/// itself. The caller restores the returned slot.
+fn install_self_calls<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    count: u32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if count == 0 {
+        return None;
+    }
+    let previous = scope.get_continuation_preserved_embedder_data();
+    let frame = v8::Map::new(scope);
+    let key = v8::String::new(scope, SELF_CALLS).expect("a short string");
+    let count = v8::Integer::new_from_unsigned(scope, count);
+    frame.set(scope, key.into(), count.into());
+    let (trace, io_context) = (cped_trace(scope), cped_io_context(scope));
+    set_cped(scope, frame.into(), trace, io_context);
+    Some(previous)
 }
 
 pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) {
@@ -687,6 +775,8 @@ pub enum CellJob {
         /// A harness host op built this call: `__dispatchRpc` resolves the
         /// method without the tenant allowlist. A stub call never sets it.
         trusted: bool,
+        /// As on `Fetch`.
+        order: Option<CallOrder>,
         reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
     },
     /// One operation on a cross-isolate RPC stub owned by `scope`: a
@@ -702,6 +792,8 @@ pub enum CellJob {
         /// Ignored for a release.
         args: Option<RpcData>,
         release: bool,
+        /// As on `Fetch`.
+        order: Option<CallOrder>,
         reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
     },
     WsOpen {
@@ -786,7 +878,9 @@ impl CellJob {
     /// wait on it and then release the call behind it.
     pub fn take_order(&mut self) -> Option<CallOrder> {
         match self {
-            CellJob::Fetch { order, .. } => order.take(),
+            CellJob::Fetch { order, .. }
+            | CellJob::Rpc { order, .. }
+            | CellJob::StubOp { order, .. } => order.take(),
             _ => None,
         }
     }
@@ -1130,13 +1224,17 @@ impl EgressGate {
 /// resolves names a retired event. Its work may still resume, adopted by a
 /// live event of its own cell (see `live_ambient_adoption_for`); borrowing
 /// any other ambient would charge a foreign request for work it never did.
+///
+/// Every op that reaches storage or leaves the object asks here for its event,
+/// so this is where an event ends whose object was reset under it.
 fn event_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     match current_reaction_or_untracked_io_context(scope) {
         Some(context) => Some(context),
         // The continuation's event retired. Its work may still resume, but
-        // only adopted by a live event of its own cell (see below).
+        // only adopted by a live event of its own object (see below).
         None => adopt_live_ambient(scope),
     }
+    .filter(|context| !current_cell_event(context).is_some_and(|frame| frame.outlived()))
 }
 
 /// Fail an op whose calling event already retired. Its token resolved to
@@ -1146,7 +1244,7 @@ fn retired_event_throw(scope: &mut v8::PinScope) {
     loader_throw(scope, "the event that issued this operation already ended");
 }
 
-/// The cell scope a retired continuation belonged to, by continuation id.
+/// The object a retired continuation belonged to, by continuation id.
 ///
 /// A continuation that belongs to a cell may resume after its initiating
 /// event returns only when woken by a live event of that same cell (a later
@@ -1157,70 +1255,71 @@ fn retired_event_throw(scope: &mut v8::PinScope) {
 /// means no adoption: stateless events record nothing, evicted ids fail
 /// loudly instead of charging whoever happens to run the turn, and the map
 /// is bounded so a busy cell cannot grow it without limit.
-static RETIRED_CELL_SCOPES: LazyLock<Mutex<BTreeMap<u64, String>>> =
+static RETIRED_CELL_OBJECTS: LazyLock<Mutex<BTreeMap<u64, CellObject>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-/// How many retired cell scopes survive for later adoption. Ids are
+/// How many retired objects survive for later adoption. Ids are
 /// process-wide monotonic, so evicting the smallest drops the oldest; a
 /// continuation woken past that horizon fails like any other orphan.
-const RETIRED_CELL_SCOPE_CAP: usize = 8192;
+const RETIRED_CELL_OBJECT_CAP: usize = 8192;
 
-/// Record the cell scope a tracked context ran its event under. Called once
+/// Record the object a tracked context ran its event in. Called once
 /// from `IoContext::drop`, after which the token no longer resolves and
-/// this is the only record of which cell the continuation belonged to.
-fn record_retired_cell_scope(id: u64, scope: String) {
-    let mut scopes = RETIRED_CELL_SCOPES.lock().unwrap();
-    scopes.insert(id, scope);
-    while scopes.len() > RETIRED_CELL_SCOPE_CAP {
-        scopes.pop_first();
+/// this is the only record of which object the continuation belonged to.
+fn record_retired_cell_object(id: u64, object: CellObject) {
+    let mut objects = RETIRED_CELL_OBJECTS.lock().unwrap();
+    objects.insert(id, object);
+    while objects.len() > RETIRED_CELL_OBJECT_CAP {
+        objects.pop_first();
     }
 }
 
-/// The cell scope a retired continuation belonged to, if it ran a cell event
+/// The object a retired continuation belonged to, if it ran a cell event
 /// recently enough to still be recorded.
-fn retired_cell_scope(id: u64) -> Option<String> {
-    RETIRED_CELL_SCOPES.lock().unwrap().get(&id).cloned()
+fn retired_cell_object(id: u64) -> Option<CellObject> {
+    RETIRED_CELL_OBJECTS.lock().unwrap().get(&id).cloned()
 }
 
 /// Whether a dead continuation's work may resume under this ambient event.
 ///
-/// Adoption needs the tombstoned cell to match the ambient event's live
-/// cell (exact scope equality — a facet scope is not its root, and one
-/// cell never adopts another's work). The returned context is the adopting
+/// Adoption needs the tombstoned object to match the ambient event's live
+/// one (exact scope equality — a facet scope is not its root, and one
+/// cell never adopts another's work, nor an object that of the one a reset
+/// dropped). The returned context is the adopting
 /// live event: the caller charges its budget, samples its gate, and
 /// enqueues under its driver, so the work retires and cancels with the
 /// adopter. Everything else keeps the existing loud failure.
 fn live_ambient_adoption_for(dead: u64, ambient: &Arc<IoContext>) -> Option<Arc<IoContext>> {
-    adopt_same_cell(&retired_cell_scope(dead)?, ambient)
+    adopt_same_object(&retired_cell_object(dead)?, ambient)
 }
 
-/// The live cell an ambient event runs, if it can still take work: its
+/// The live object an ambient event runs in, if it can still take work: its
 /// mailbox is open and it runs a cell event at all. A closed mailbox
 /// means retirement already took the event's last handoff, so nothing
 /// adopted here would ever be polled.
-fn live_ambient_cell(ambient: &Arc<IoContext>) -> Option<String> {
+fn live_ambient_object(ambient: &Arc<IoContext>) -> Option<CellObject> {
     if !ambient.accepts_handed_ops() {
         return None;
     }
-    current_cell_event(ambient).map(|frame| frame.storage)
+    current_cell_event(ambient).map(|frame| frame.object())
 }
 
-/// Whether code that ran for `origin_cell` may act in `driver`'s turn: the
-/// driver is a live event of that same cell. Workerd runs every event of one
+/// Whether code that ran for `origin` may act in `driver`'s turn: the
+/// driver is a live event of that same object. Workerd runs every event of one
 /// instance in one context, so an instance's ended event's work is the
 /// instance's -- and a facet's work is its facet's, never its root's (exact
 /// scope equality). One predicate for all three places that ask: adoption of
 /// a retired continuation's operations, a block's gate acquisition, and a
 /// nested block riding one (`gate_parties`, `op_gate_may_ride`).
-fn rides_live_cell(origin_cell: &str, driver: &Arc<IoContext>) -> bool {
-    live_ambient_cell(driver).as_deref() == Some(origin_cell)
+fn rides_live_object(origin: &CellObject, driver: &Arc<IoContext>) -> bool {
+    live_ambient_object(driver).as_ref() == Some(origin)
 }
 
-/// Adopt `origin_cell`'s work into a live same-cell ambient event.
+/// Adopt `origin`'s work into a live ambient event of the same object.
 /// Exact scope equality, and only into a live ambient: cross-cell work
 /// and genuinely orphaned continuations keep the loud failure.
-fn adopt_same_cell(origin_cell: &str, ambient: &Arc<IoContext>) -> Option<Arc<IoContext>> {
-    rides_live_cell(origin_cell, ambient).then(|| ambient.clone())
+fn adopt_same_object(origin: &CellObject, ambient: &Arc<IoContext>) -> Option<Arc<IoContext>> {
+    rides_live_object(origin, ambient).then(|| ambient.clone())
 }
 
 /// Adopt a retired continuation into the live ambient turn, if the turn
@@ -1248,6 +1347,13 @@ fn adopt_live_ambient(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
 mod live_ambient_adoption_tests {
     use super::*;
 
+    fn object(cell: &str, life: u64) -> CellObject {
+        CellObject {
+            cell: cell.to_string(),
+            life: Some(life),
+        }
+    }
+
     fn cell_context(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> (u64, Arc<IoContext>) {
         let context = IoContext::tracked(runtime_state);
         let id = context
@@ -1255,6 +1361,7 @@ mod live_ambient_adoption_tests {
             .expect("a tracked context has an id");
         context.egress.lock().unwrap().push(EgressFrame {
             storage: scope.to_string(),
+            life: Some(1),
             before: 0,
             root: None,
         });
@@ -1267,8 +1374,8 @@ mod live_ambient_adoption_tests {
         let (dead, origin) = cell_context(&runtime_state, "cells:v1:test:adopt");
         drop(origin);
         assert_eq!(
-            retired_cell_scope(dead).as_deref(),
-            Some("cells:v1:test:adopt")
+            retired_cell_object(dead),
+            Some(object("cells:v1:test:adopt", 1))
         );
         let (_, ambient) = cell_context(&runtime_state, "cells:v1:test:adopt");
         assert!(live_ambient_adoption_for(dead, &ambient).is_some());
@@ -1279,25 +1386,36 @@ mod live_ambient_adoption_tests {
     /// forged or orphaned reaction cannot borrow the gate of a cell it
     /// never ran for.
     #[test]
-    fn rides_live_cell_refuses_another_cell_and_stateless_drivers() {
+    fn rides_live_object_refuses_another_object_and_stateless_drivers() {
         let runtime_state = Arc::new(ActorRuntimeState::default());
         let (_, own) = cell_context(&runtime_state, "cells:v1:test:cell-a");
         let (_, other) = cell_context(&runtime_state, "cells:v1:test:cell-b");
-        assert!(rides_live_cell("cells:v1:test:cell-a", &own));
-        assert!(!rides_live_cell("cells:v1:test:cell-b", &own));
-        assert!(!rides_live_cell("cells:v1:test:cell-a", &other));
+        assert!(rides_live_object(&object("cells:v1:test:cell-a", 1), &own));
+        assert!(!rides_live_object(&object("cells:v1:test:cell-b", 1), &own));
+        assert!(!rides_live_object(
+            &object("cells:v1:test:cell-a", 1),
+            &other
+        ));
+        // The object that a reset dropped is not the one that runs now.
+        assert!(!rides_live_object(&object("cells:v1:test:cell-a", 0), &own));
         // A facet is its own scope, never its root's.
-        assert!(!rides_live_cell(
-            "cells:v1:test:cell-a",
+        assert!(!rides_live_object(
+            &object("cells:v1:test:cell-a", 1),
             &cell_context(&runtime_state, "cells:v1:test:cell-a:child").1
         ));
         // A stateless driver runs no cell, so it rides nothing.
         let bare = IoContext::tracked(&runtime_state);
-        assert!(!rides_live_cell("cells:v1:test:cell-a", &bare));
+        assert!(!rides_live_object(
+            &object("cells:v1:test:cell-a", 1),
+            &bare
+        ));
         // A retired driver's closed mailbox refuses as well.
         let (_, retired) = cell_context(&runtime_state, "cells:v1:test:cell-a");
         let _ = retired.close_handed_ops();
-        assert!(!rides_live_cell("cells:v1:test:cell-a", &retired));
+        assert!(!rides_live_object(
+            &object("cells:v1:test:cell-a", 1),
+            &retired
+        ));
     }
 
     #[test]
@@ -1321,18 +1439,44 @@ mod live_ambient_adoption_tests {
     }
 }
 
+/// One object in memory: its cell, and which of the cell's objects it is. Work
+/// that an event left behind belongs to the object, and ends with it.
+#[derive(Clone, Debug, PartialEq)]
+struct CellObject {
+    cell: String,
+    life: Option<u64>,
+}
+
 /// What one cell event's outbound effects gate against.
 #[derive(Clone)]
 struct EgressFrame {
     /// The scope whose connection records this event's writes: the cell for an
     /// ordinary event, and the facet for an event of an embedded facet.
     storage: String,
+    /// The object in memory that the event began in, see `storage::life`.
+    life: Option<u64>,
     /// The committed-write position of `storage` when the event started.
     before: u64,
     /// The root cell's gate, when `storage` names an embedded facet. Kept
     /// beside the scope it stores under, so an effect cannot take one without
     /// the other and charge a facet's egress to the facet.
     root: Option<storage::RootGate>,
+}
+
+impl EgressFrame {
+    fn object(&self) -> CellObject {
+        CellObject {
+            cell: self.storage.clone(),
+            life: self.life,
+        }
+    }
+
+    /// Whether this event's own object is gone: a reset put another one in its
+    /// place, or its database closed, as that of a facet does when the parent
+    /// aborts it.
+    fn outlived(&self) -> bool {
+        storage::life(&self.storage) != self.life
+    }
 }
 
 /// The frame of the running event, if a cell event is running at all.
@@ -1348,6 +1492,9 @@ fn egress_gate_request(context: &IoContext, channel: cello_logic::Channel) -> Eg
     let Some(frame) = current_cell_event(context) else {
         return EgressGate::NoCell;
     };
+    if frame.outlived() {
+        return EgressGate::Unpersisted(ACTOR_RESET_ERROR.to_string());
+    }
     let (cell, before) = (frame.storage, frame.before);
     let (wrote, observed) = match gate_positions(&cell, Some(before)) {
         Ok(positions) => positions,
@@ -1695,9 +1842,9 @@ fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<GateWake>>> {
 /// ever completes, and no later turn runs its microtasks. Failing it here
 /// answers its caller the way workerd answers it, with the value the block
 /// threw, instead of hanging. Registration covers the whole drive, taken
-/// synchronously after the event begins with no await before it, so an
-/// abort cannot land between beginning and registering; an abort that lands
-/// before the begin makes the event fresh, and it never registers for it.
+/// inside the turn that begins the event, so an abort cannot land between
+/// beginning and registering; an abort that lands before the begin makes the
+/// event fresh, and it never registers for it.
 type CellAbortWake = tokio::sync::oneshot::Sender<crate::engine_api::CellHandlerError>;
 /// Drives registered to be failed when their cell aborts, by cell.
 type CellAbortWaiters = Mutex<HashMap<String, Vec<(u64, CellAbortWake)>>>;
@@ -1742,6 +1889,13 @@ fn signal_cell_abort(cell: &str, handler: &crate::engine_api::CellHandlerError) 
     for (_, wake) in waiters.into_iter().flatten() {
         let _ = wake.send(handler.clone());
     }
+}
+
+/// End everything a facet still runs. Its database closes later, on a task of
+/// its own, and its JavaScript could come around until then.
+fn end_facet(facet: &str, reason: &crate::engine_api::CellHandlerError) {
+    storage::discard_uncommitted(facet);
+    signal_cell_abort(facet, reason);
 }
 
 /// Take a ticket to be woken when `cell`'s gate opens, or `None` if it is
@@ -1869,7 +2023,22 @@ fn release_cell_gate(cell: &str, event: cello_logic::gate::EventId, outcome: Res
 /// cell incarnation from leaving process-wide state for a later one.
 fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, cello_logic::gate::EventId)> {
     let claims = context.retire_input_gates();
-    for (cell, event) in &claims {
+    abandon_input_gate_claims(&claims);
+    claims
+}
+
+/// Whether the event running under `context` is the one that shut `cell`'s gate.
+fn holds_cell_gate(cell: &str, context: &IoContext) -> bool {
+    let id = context.continuation_id();
+    let gates = cell_gates().lock().unwrap();
+    id.is_some()
+        && gates
+            .get(cell)
+            .is_some_and(|gate| !gate.gate.is_open() && gate.holder == id)
+}
+
+fn abandon_input_gate_claims(claims: &[(String, cello_logic::gate::EventId)]) {
+    for (cell, event) in claims {
         let (abandoned, origin) = {
             let mut gates = cell_gates().lock().unwrap();
             let (abandoned, origin) = gates
@@ -1887,7 +2056,6 @@ fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, cello_logic:
             wake_gate_waiters(cell, Err(ABANDONED_INPUT_GATE.to_string()));
         }
     }
-    claims
 }
 
 /// JS promise resolvers awaiting an async op, keyed by the op's id.
@@ -1905,7 +2073,20 @@ fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, cello_logic:
 /// counter (`asyncrt::NEXT_ID`) and an id names exactly one resolver. But that
 /// makes an id-allocation bug into cross-isolate handle confusion, where this
 /// makes it a miss.
-type PromiseMap = HashMap<u64, v8::Global<v8::PromiseResolver>>;
+type PromiseMap = HashMap<u64, PendingPromise>;
+
+struct PendingPromise {
+    resolver: v8::Global<v8::PromiseResolver>,
+    origin: Option<PromiseOrigin>,
+}
+
+/// Which work an operation belongs to: the async-context frame it started in,
+/// and the object whose event started it. `None` for the operations the input
+/// gate itself is made of.
+struct PromiseOrigin {
+    frame: v8::Global<v8::Value>,
+    cell: String,
+}
 
 /// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
 /// as [`promises`]: the turn that observes a cancellation need not be on the
@@ -1917,12 +2098,39 @@ fn cancelled_requests() -> &'static Mutex<HashSet<RequestId>> {
     CANCELLED_REQUESTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseResolver>) {
-    actor_runtime_state(scope)
-        .promises
-        .lock()
-        .unwrap()
-        .insert(id, r);
+fn promise_origin(scope: &mut v8::PinScope) -> Option<PromiseOrigin> {
+    let context = event_context(scope)?;
+    let cell = current_cell_event(&context)?.storage;
+    let frame = cped_frame(scope);
+    let frame = v8::Global::new(scope, frame);
+    Some(PromiseOrigin { frame, cell })
+}
+
+/// What an operation brings back does not enter the object while it is in a
+/// critical section that the operation does not belong to. Otherwise what the
+/// continuation writes joins a `transaction()` of another request, and a
+/// rollback there discards it after its own request was answered. Workerd does
+/// the same in `IoContext::awaitIo`.
+///
+/// Returns what to resolve the promise with, which can be a promise that
+/// settles when the section ends. `None`: nothing holds the result.
+fn held_completion<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    origin: Option<PromiseOrigin>,
+    value: v8::Local<'s, v8::Value>,
+    rejected: bool,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let origin = origin?;
+    if GATE_ENGAGEMENTS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let function = internal_function(scope, "__holdCompletion").ok()?;
+    let frame = v8::Local::new(scope, &origin.frame);
+    let cell = v8::String::new(scope, &origin.cell)?;
+    let rejected = v8::Boolean::new(scope, rejected);
+    let recv = v8::undefined(scope).into();
+    let held = function.call(scope, recv, &[frame, cell.into(), value, rejected.into()])?;
+    held.is_promise().then_some(held)
 }
 
 /// Host op errors carrying this prefix become a JavaScript `TypeError` whose
@@ -1931,39 +2139,52 @@ pub(crate) const FETCH_TYPE_ERROR_MARKER: &str = "CELLO_FETCH_TYPE_ERROR:";
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
-    let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
-        Some(g) => g,
+    let pending = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
+        Some(pending) => pending,
         None => return,
     };
-    let r = v8::Local::new(tc, g);
-    match res {
-        Ok(asyncrt::OpOut::Str(v)) => {
-            let s = v8::String::new(tc, &v).unwrap();
-            r.resolve(tc, s.into());
-        }
+    let r = v8::Local::new(tc, pending.resolver);
+    // A teardown settled this op: the resolver is already removed above, so the
+    // promise stays pending and no JavaScript runs. The retiring entry drops it
+    // with the isolate.
+    let Some(outcome) = op_value(tc, res) else {
+        return;
+    };
+    let (value, rejected) = match outcome {
+        Ok(value) => (value, false),
+        Err(error) => (error, true),
+    };
+    match held_completion(tc, pending.origin, value, rejected) {
+        Some(held) => r.resolve(tc, held),
+        None if rejected => r.reject(tc, value),
+        None => r.resolve(tc, value),
+    };
+}
+
+/// The value an operation's promise settles with, or the reason it rejects
+/// with. `None` leaves it pending.
+fn op_value<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    res: Result<asyncrt::OpOut, String>,
+) -> Option<Result<v8::Local<'s, v8::Value>, v8::Local<'s, v8::Value>>> {
+    Some(match res {
+        Ok(asyncrt::OpOut::Str(v)) => Ok(v8::String::new(tc, &v).unwrap().into()),
         Ok(asyncrt::OpOut::Bytes(b)) => match bytes_value(tc, b) {
-            Ok(v) => {
-                r.resolve(tc, v);
-            }
+            Ok(v) => Ok(v),
             Err(refusal) => {
                 // The bytes cannot be presented, so the promise must not
                 // resolve with a value the guest would have to guess at: the
                 // reader gets the `RangeError` V8 would have raised for a
                 // refused allocation. Scheduling it and then rejecting is the
                 // one V8 operation left; nothing runs after it.
-                let exception = host_store_error(tc, &refusal);
-                r.reject(tc, exception);
+                Err(host_store_error(tc, &refusal))
             }
         },
         Ok(asyncrt::OpOut::HttpResponse(resp)) => {
             let body_val = if resp.stream_id.is_none() {
                 match bytes_value(tc, resp.body) {
                     Ok(v) => Some(v),
-                    Err(refusal) => {
-                        let exception = host_store_error(tc, &refusal);
-                        r.reject(tc, exception);
-                        return;
-                    }
+                    Err(refusal) => return Some(Err(host_store_error(tc, &refusal))),
                 }
             } else {
                 None
@@ -1999,19 +2220,14 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
                     }
                 }
             }
-            r.resolve(tc, obj.into());
+            Ok(obj.into())
         }
-        Ok(asyncrt::OpOut::Dropped) => {
-            // A teardown settled this op: the resolver is already removed
-            // above, so the promise stays pending and no JavaScript runs.
-            // The retiring entry drops it with the isolate.
-        }
+        Ok(asyncrt::OpOut::Dropped) => return None,
         Err(e) => {
             let s = v8::String::new(tc, &e).unwrap();
-            let ex = v8::Exception::error(tc, s);
-            r.reject(tc, ex);
+            Err(v8::Exception::error(tc, s))
         }
-    }
+    })
 }
 
 /// The backing-store budget of the isolate this scope belongs to.
@@ -3379,10 +3595,9 @@ impl WorkerIsolate {
             }
         }
         state.excessively_exceeded.store(false, Ordering::Relaxed);
+        state.lost.store(false, Ordering::Relaxed);
         state.external.clear_exceeded();
-        let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
-        locker.remove_near_heap_limit_callback(near_heap_limit, state.limit);
-        locker.add_near_heap_limit_callback(near_heap_limit, data);
+        rearm_heap_limit(locker, &state);
         tracing::info!(
             event = "isolate_heap_recovered",
             limit_bytes = state.limit,
@@ -3432,7 +3647,12 @@ impl std::ops::DerefMut for Worker {
 }
 
 const DEFAULT_V8_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
-const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
+/// How far `near_heap_limit` lets the heap grow past the limit while the
+/// JavaScript that filled it unwinds. Builtins like `JSON.parse` do not look
+/// for the termination before they return, so the reserve has to hold the whole
+/// result of one call. It is address space, not memory: only what V8 really
+/// allocates counts.
+const V8_HEAP_EMERGENCY_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Share of the heap limit past which an isolate takes on no more retained
 /// state. It sits below the near-limit callback on purpose: this refuses one
@@ -3455,6 +3675,11 @@ const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
 
 struct HeapLimitState {
     excessively_exceeded: AtomicBool,
+    /// `stop` ended JavaScript here, and no turn has answered for it yet.
+    stopped: AtomicBool,
+    /// The heap was still full after the request that filled it had ended and
+    /// its garbage was gone. Nothing may run here any more.
+    lost: AtomicBool,
     /// Backing-store memory this isolate's ArrayBuffer allocator handed out
     /// plus the host's own stores, and the ceiling both enforce. A refused
     /// host store, an allocation larger than the whole cap, and a turn that
@@ -3466,7 +3691,19 @@ struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// What the callback needs to stop the running JavaScript.
+    isolate: v8::IsolateHandle,
+    runtime: Arc<ActorRuntimeState>,
+    raw: RawIsolate,
 }
+
+/// The isolate for its own heap-limit callback, which V8 hands none.
+struct RawIsolate(v8::UnsafeRawIsolatePtr);
+
+// SAFETY: only `near_heap_limit` reads it, and V8 calls that on the thread that
+// runs the isolate, while it lives.
+unsafe impl Send for RawIsolate {}
+unsafe impl Sync for RawIsolate {}
 
 impl HeapLimitState {
     /// Whether either memory guard has condemned this isolate: a heap-limit
@@ -3474,6 +3711,22 @@ impl HeapLimitState {
     /// recovery share.
     fn condemned(&self) -> bool {
         self.excessively_exceeded.load(Ordering::Relaxed) || self.external.exceeded()
+    }
+
+    /// Stop whatever JavaScript the isolate runs, or the next it starts.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.runtime
+            .termination
+            .lock()
+            .expect("termination lock poisoned")
+            .get_or_insert_with(|| ExecutionTermination {
+                error: "Worker exceeded memory limit.".to_string(),
+                actor_scope: None,
+                context_id: None,
+                handler: None,
+            });
+        self.isolate.terminate_execution();
     }
 
     /// Whether either guard still reads over its recovery share: the heap
@@ -3505,9 +3758,6 @@ impl HeapLimitState {
 fn admission_refusal_forced(_state: &HeapLimitState) -> bool {
     false
 }
-
-type SerializedPut = (String, Vec<u8>);
-type PendingPuts = HashMap<String, Vec<SerializedPut>>;
 
 /// One Fetcher route transferred from a Worker Loader parent into its child.
 /// The generation and the complete target travel together, so a loaded Worker
@@ -3542,7 +3792,6 @@ struct DoLiftEntry {
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
-    pending_puts: std::sync::Mutex<PendingPuts>,
     /// In-progress stub lifts: token -> host-checked table. The check and
     /// the table both live here, so tenant JS can neither append entries
     /// (H1) nor split the check from the record (H2); the envelope tag is
@@ -3631,6 +3880,10 @@ fn event_hook<'s>(
 /// The return value is the sample that an alarm turn must use for its due
 /// comparison, so the host and JavaScript observe one event time.
 fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
+    // The heap limit or the CPU watchdog can stop the isolate after the last
+    // turn had already looked for it. That stop would hit the hook below, and
+    // it belongs to no event of this turn.
+    let _ = take_execution_termination(scope);
     let timestamp_ms = unix_now_ms();
     let hook = event_hook(scope, |hooks| &hooks.advance_io_time)
         .expect("the isolate clock hook is installed");
@@ -3638,6 +3891,11 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
     let recv = v8::undefined(scope).into();
     hook.call(scope, recv, &[timestamp.into()])
         .expect("the isolate clock hook cannot throw");
+    if let Some(heap) = scope.get_slot::<Arc<HeapLimitState>>() {
+        if heap.lost.load(Ordering::Relaxed) {
+            heap.stop();
+        }
+    }
     timestamp_ms
 }
 
@@ -3663,8 +3921,86 @@ struct ExecutionTermination {
     handler: Option<crate::engine_api::CellHandlerError>,
 }
 
-fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), String> {
-    entry.context.finish_cpu_turn()
+/// Reset a Durable Object whose JavaScript the host stopped halfway: what it
+/// had not committed is gone, every event it still runs fails with `error`, and
+/// the actor restarts it, so the next request meets a fresh object. A facet
+/// takes its root with it, because only the root can be restarted.
+fn reset_cell(cell: &str, error: &str) {
+    storage::break_cell(cell, error);
+    announce_reset(cell, error);
+}
+
+/// Tell every event of a broken object, and the host, which makes a new one. The
+/// host also cancels what the object runs. So this comes when the turn of the
+/// event that broke it is over, or that event reports a disconnect, not its error.
+fn announce_reset(cell: &str, error: &str) {
+    let failure = crate::engine_api::CellHandlerError {
+        kind: crate::engine_api::CellHandlerKind::Error,
+        name: "Error".to_string(),
+        message: error.to_string(),
+        value: None,
+    };
+    signal_cell_abort(cell, &failure);
+    let root = storage::embedded_root_gate(cell).map_or_else(|| cell.to_string(), |root| root.cell);
+    if root != cell {
+        signal_cell_abort(&root, &failure);
+    }
+    if let Some(reset) = crate::host_channels::CELL_RESET.get() {
+        reset(root);
+    }
+}
+
+/// Take back the reserve `near_heap_limit` granted. V8 keeps a limit above what
+/// is still in use.
+fn rearm_heap_limit(isolate: &mut v8::Isolate, state: &Arc<HeapLimitState>) {
+    let data = Arc::as_ptr(state) as *mut HeapLimitState as *mut std::ffi::c_void;
+    isolate.remove_near_heap_limit_callback(near_heap_limit, state.limit);
+    isolate.add_near_heap_limit_callback(near_heap_limit, data);
+}
+
+/// Reset every object in an isolate that reached its heap limit, and give the
+/// isolate no new work. Its objects share one heap, so none of them can be
+/// told apart from the one that filled it. workerd does the same.
+fn reset_isolate(scope: &mut v8::PinScope, heap: &Arc<HeapLimitState>) {
+    if !heap.lost.load(Ordering::Relaxed) {
+        // The other requests in this isolate may finish if there is room for
+        // them. V8 counts garbage as in use, so it has to go first.
+        scope.low_memory_notification();
+        rearm_heap_limit(scope, heap);
+        let full = heap_share(scope, heap.limit) >= HEAP_RECOVERY_SHARE;
+        heap.lost.store(full, Ordering::Relaxed);
+    }
+    for cell in storage::open_cells() {
+        reset_cell(&cell, ACTOR_MEMORY_LIMIT_ERROR);
+    }
+    if let Some(slot) = crate::pool::current_slot() {
+        slot.condemn("the isolate reached its heap limit");
+    }
+}
+
+/// The texts Cloudflare answers with. Callers that retry match on them.
+const ACTOR_MEMORY_LIMIT_ERROR: &str =
+    "Durable Object's isolate exceeded its memory limit and was reset.";
+const ACTOR_CPU_LIMIT_ERROR: &str = "Durable Object exceeded its CPU time limit and was reset.";
+const ACTOR_RESET_ERROR: &str = "Durable Object was reset while this event was running.";
+const ACTOR_UNFINISHED_TRANSACTION_ERROR: &str =
+    "Durable Object was reset because an event ended inside a storage transaction.";
+
+/// Close the CPU account of a turn. An overrun counts as a termination, also
+/// when the JavaScript returned by itself, so that one place handles both.
+fn finish_cpu_turn(tc: &mut v8::PinScope, context: &IoContext) -> Result<(), String> {
+    context.finish_cpu_turn().inspect_err(|error| {
+        actor_runtime_state(tc)
+            .termination
+            .lock()
+            .expect("termination lock poisoned")
+            .get_or_insert_with(|| ExecutionTermination {
+                error: error.clone(),
+                actor_scope: None,
+                context_id: None,
+                handler: None,
+            });
+    })
 }
 
 /// A backstop for JavaScript that never returns to the host's exact CPU
@@ -3892,7 +4228,16 @@ fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) 
 
 fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoContext) {
     context.force_retire_cross_entry_gates();
-    let _ = abandon_context_input_gates(context);
+    let claims = context.retire_input_gates();
+    // A transaction runs behind its event's input gate. An event that leaves
+    // while it holds the gate never finishes one that is still open, and the
+    // next event would write into it. So it ends before the gate opens.
+    for (cell, _) in &claims {
+        if holds_cell_gate(cell, context) && storage::transaction_open(cell) {
+            reset_cell(cell, ACTOR_UNFINISHED_TRANSACTION_ERROR);
+        }
+    }
+    abandon_input_gate_claims(&claims);
     let context_id = context.continuation_id().unwrap_or_default();
     retire_input_gate_js_context(scope, context_id);
 }
@@ -3950,7 +4295,39 @@ fn take_execution_termination_in_context(
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
-    if let Some(termination) = termination {
+    // The heap belongs to the isolate, so its limit outranks whatever else
+    // stopped this turn.
+    let full_heap = scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .filter(|heap| heap.stopped.swap(false, Ordering::Relaxed))
+        .cloned();
+    if let Some(heap) = &full_heap {
+        reset_isolate(scope, heap);
+    }
+    if let Some(mut termination) = termination {
+        // An object does not survive being stopped by its CPU limit. It can sit
+        // halfway through a transaction or a change to its own memory, and
+        // workerd resets it for that reason.
+        // An event that calls `process.exit()` names itself, and in no object it
+        // stops alone.
+        if termination.actor_scope.is_none() && termination.context_id.is_none() {
+            let stopped = match context {
+                Some(context) => current_cell_event(context),
+                None => current_cell_event(&current_context()),
+            };
+            if let Some(frame) = stopped {
+                if full_heap.is_none() {
+                    reset_cell(&frame.storage, ACTOR_CPU_LIMIT_ERROR);
+                }
+                termination.actor_scope = Some(frame.storage);
+            }
+        }
+        if let (Some(cell), Some(error)) = (
+            termination.actor_scope.as_deref(),
+            termination.error.strip_prefix(PROCESS_EXIT_MARK),
+        ) {
+            announce_reset(cell, error);
+        }
         if termination.actor_scope.is_some() {
             if let Some(context_id) = termination.context_id {
                 if let Some(context) = state
@@ -3997,16 +4374,24 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // V8 also counts `ArrayBuffer` memory and calls for it alone. That has its
+    // own budget, which refuses the allocation instead.
+    // SAFETY: V8 calls this on the isolate's own thread, see `RawIsolate`.
+    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(state.raw.0) };
+    if heap_share(&mut isolate, state.limit) < HEAP_RECOVERY_SHARE {
+        return current_heap_limit
+            .saturating_add(16 * 1024 * 1024)
+            .max(state.limit.saturating_mul(2));
+    }
+    // Stop the JavaScript that fills the heap. An application that goes on
+    // allocating would otherwise use up every extension, and V8 then ends the
+    // process with all other applications in it.
+    state.stop();
     // V8 fatally aborts the process if a near-limit callback does not extend
-    // the limit. This reserve lets JS observe condemnation and unwind.
-    //
-    // The extension must also cover one allocation as large as the limit
-    // itself: flattening a 128 MiB cons string asks V8 for a single 128 MiB
-    // block, and V8 re-invokes this callback across last-resort GC rounds
-    // only unreliably (under parallel load it often stops after one round
-    // and aborts the process). Doubling the original limit makes the first
-    // invocation sufficient on its own; `recover_heap` and `Drop` still
-    // restore the original limit, so nothing else changes.
+    // the limit. V8 re-invokes this callback across last-resort GC rounds only
+    // unreliably (under parallel load it often stops after one round and aborts
+    // the process), so the first invocation must suffice on its own.
+    // `recover_heap` and `Drop` restore the original limit.
     current_heap_limit
         .saturating_add(V8_HEAP_EMERGENCY_BYTES)
         .max(state.limit.saturating_mul(2))
@@ -5149,6 +5534,13 @@ impl InFlight {
         !abandon_context_input_gates(&self.context).is_empty()
     }
 
+    /// Whether this event holds or waits for a gate. Its driver gives the gate
+    /// back inside a turn then, because a transaction can still be open behind
+    /// it.
+    pub(crate) fn owns_input_gates(&self) -> bool {
+        !self.context.input_gates.lock().unwrap().held.is_empty()
+    }
+
     /// Take the ops another turn enqueued for this event, and record them as
     /// this event's own so that `deliver` and `abandon` treat them alike.
     pub(crate) fn take_handed_ops(&mut self) -> Vec<Op> {
@@ -5868,16 +6260,9 @@ impl Worker {
 
     /// Retire input-gate work for an event that cannot run JavaScript again.
     ///
-    /// The host claims are taken before the isolate lock because the caller
-    /// already owns this slot. A newly woken event can queue for the slot, but
-    /// it cannot enter the isolate until the stale actor state is removed.
+    /// The caller owns this slot. A newly woken event can queue for it, but it
+    /// cannot enter the isolate until the stale actor state is removed.
     pub(crate) fn turn_retire_input_gates(&mut self, entry: &InFlight) {
-        entry.context.force_retire_cross_entry_gates();
-        let _ = abandon_context_input_gates(&entry.context);
-        self.turn_retire_input_gate_context(entry);
-    }
-
-    pub(crate) fn turn_retire_input_gate_context(&mut self, entry: &InFlight) {
         let Some(inner) = self.inner.as_mut() else {
             return;
         };
@@ -5886,8 +6271,7 @@ impl Worker {
         let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
-        let context_id = entry.context.continuation_id().unwrap_or_default();
-        retire_input_gate_js_context(cs, context_id);
+        finish_retired_input_gate_context(cs, &entry.context);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -5966,7 +6350,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight, arm_watchdog: bool) 
     // Name the turn owner while its tail runs: the checkpoints below run
     // foreign reactions whose ops the adoption check attributes here.
     let _turn_owner = TurnOwnerGuard::enter(entry.context.clone());
-    if let Err(error) = finish_cpu_turn(tc, entry) {
+    if let Err(error) = finish_cpu_turn(tc, &entry.context) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
         entry.fail_in_turn(error);
@@ -5991,7 +6375,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight, arm_watchdog: bool) 
             tc.perform_microtask_checkpoint();
         }
     }
-    if let Err(error) = finish_cpu_turn(tc, entry) {
+    if let Err(error) = finish_cpu_turn(tc, &entry.context) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
         entry.fail_in_turn(error);
@@ -6064,29 +6448,28 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
             let unpollable = owner_context
                 .as_ref()
                 .is_none_or(|context| !context.accepts_handed_ops());
-            let origin_cell = match &owner_context {
-                Some(context) => current_cell_event(context).map(|frame| frame.storage),
-                None => retired_cell_scope(owner),
+            let origin = match &owner_context {
+                Some(context) => current_cell_event(context).map(|frame| frame.object()),
+                None => retired_cell_object(owner),
             };
             let adopted = unpollable
-                && origin_cell
-                    .as_deref()
-                    .is_some_and(|cell| adopt_same_cell(cell, &entry.context).is_some());
+                && origin
+                    .as_ref()
+                    .is_some_and(|object| adopt_same_object(object, &entry.context).is_some());
             if !adopted {
                 // The mailbox can close between the sample above and the
                 // push below (the owner driver retires on another thread
                 // with no lock held across the two steps). A refused
                 // handoff re-runs the same-cell check against the already
-                // resolved origin cell: a live same-cell ambient takes the
+                // resolved origin: a live ambient of its object takes the
                 // op locally, anything else keeps the loud refusal. The
                 // window stays bounded — either way the op settles loudly.
                 match entry.hand_op(owner, id, future, lifetime) {
                     Ok(()) => continue,
                     Err((future, lifetime)) => {
-                        if origin_cell
-                            .as_deref()
-                            .is_some_and(|cell| adopt_same_cell(cell, &entry.context).is_some())
-                        {
+                        if origin.as_ref().is_some_and(|object| {
+                            adopt_same_object(object, &entry.context).is_some()
+                        }) {
                             // Adopted through the TOCTOU re-check: the owner
                             // retired between the sample and the push, so this
                             // live same-cell event drives the op — and the
@@ -6817,6 +7200,7 @@ fn start_cell_event<'s>(
     // ends with the event, so there is nothing to pop it before.
     context.egress.lock().unwrap().push(EgressFrame {
         storage: scope.to_string(),
+        life: storage::life(scope),
         before: writes_before.unwrap_or(0),
         // A facet event stores here and gates on the cell that owns the root
         // database. Read once, with the position, so no later effect can take
@@ -6878,7 +7262,7 @@ fn start_cell_event<'s>(
             // A V8 termination has a concrete stored cause. The dispatcher
             // wrapper can only report that its call returned no value, so do
             // not replace process.exit or actor-abort with that generic seam.
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = finish_cpu_turn(tc, &context).err().map(anyhow::Error::msg);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -7036,6 +7420,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             method,
             args,
             trusted,
+            order: _,
             reply,
         } => {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
@@ -7069,6 +7454,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             path,
             args,
             release,
+            order: _,
             reply,
         } => {
             // No actor-name registration: a stub op never creates the
@@ -7798,12 +8184,6 @@ impl Worker {
         // registry leaves it empty, as V8 does without a callback.
         isolate.set_host_initialize_import_meta_object_callback(initialize_import_meta);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
-        let heap_limit_state = Arc::new(HeapLimitState {
-            excessively_exceeded: AtomicBool::new(false),
-            external: backing_stores,
-            limit: original_heap_limit,
-            last_gc_nudge: Mutex::new(None),
-        });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
             egress: config.egress.clone(),
@@ -7812,6 +8192,18 @@ impl Worker {
             script_name: script_name.to_string(),
             cache_scope: config.cache_scope.clone(),
             ..Default::default()
+        });
+        let heap_limit_state = Arc::new(HeapLimitState {
+            excessively_exceeded: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            external: backing_stores,
+            limit: original_heap_limit,
+            last_gc_nudge: Mutex::new(None),
+            isolate: isolate.thread_safe_handle(),
+            runtime: runtime_state.clone(),
+            // SAFETY: see `RawIsolate`.
+            raw: RawIsolate(unsafe { isolate.as_raw_isolate_ptr() }),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
@@ -8152,58 +8544,72 @@ impl Worker {
     /// Restore an idFromName() actor's human-readable identity before its
     /// constructor runs. The host calls this on activation and before a named
     /// request is dispatched.
-    /// Take a cell into this isolate or give it back.
+    /// Take a cell into this isolate.
     ///
-    /// Taking it opens the cell's SQLite -- which the isolate owns, not the
-    /// caller -- and restores the persisted id name. Giving it back releases
-    /// what the isolate holds for the residency and closes the database, so
-    /// state cannot span two epochs.
+    /// Opens the cell's SQLite -- which the isolate owns, not the caller --
+    /// and restores the persisted id name.
     ///
     /// Dispatch does not depend on this: every cell call goes out through the
     /// host whichever isolate hosts the target.
     pub fn own_cell(
         &mut self,
         cell: &str,
-        storage: Option<CellStorage<'_>>,
+        storage: CellStorage<'_>,
     ) -> Result<cello_logic::wake::AlarmSnapshot> {
-        let releasing = storage.is_none();
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
-        let alarm = {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        // As in `advance_io_time`: a stop nobody took must not fail this.
+        let _ = take_execution_termination(tc);
+        let alarm = adopt_cell(tc, cell, storage, compat)?;
+        // The source identity belongs to this installed SQLite turn. Reading
+        // it from the pool after this guard drops reaches no cell connection.
+        Ok(observe_alarm(cell, alarm))
+    }
+
+    /// Give a cell back: release what the isolate holds for the residency and
+    /// close the database, so state cannot span two epochs. Answers what its
+    /// handlers wrote. After an error the database is still open here.
+    pub fn release_cell(&mut self, cell: &str) -> Result<cello_logic::Written> {
+        let written = {
             let (mut locker, _cells) = self.lock();
             v8::scope!(let hs, &mut *locker);
             let realm = self.realm(hs);
             let context = realm.context;
             let cs = &mut v8::ContextScope::new(hs, context);
             let tc = std::pin::pin!(v8::TryCatch::new(cs));
-            let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
-            // The source identity belongs to this installed SQLite turn. Reading
-            // it from the pool after this guard drops reaches no cell connection.
-            observe_alarm(cell, alarm)
+            let tc = &mut tc.init();
+            // As in `advance_io_time`: a stop nobody took must not fail this.
+            let _ = take_execution_termination(tc);
+            release_cell(tc, cell)?
         };
-        if releasing {
-            // Releasing a cell drops its JS instance from `__cell.instances`,
-            // but V8 may retain its pages indefinitely in a shared isolate that
-            // still houses other cells. Rate-limit notifications so batch
-            // evictions reclaim memory without stalling every single drop.
-            const RELEASE_GC_COOLDOWN: Duration = Duration::from_secs(2);
-            let should_gc = self
-                .inner
-                .as_ref()
-                .and_then(|inner| inner.last_release_gc)
-                .is_none_or(|last| last.elapsed() >= RELEASE_GC_COOLDOWN);
-            if should_gc {
-                if let Some(inner) = self.inner.as_mut() {
-                    inner.last_release_gc = Some(Instant::now());
-                }
-                let (mut locker, _cells) = self.lock();
-                if crate::ownership_store::node_is_shedding() {
-                    locker.low_memory_notification();
-                } else {
-                    locker.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
-                }
+        // Releasing a cell drops its JS instance from `__cell.instances`,
+        // but V8 may retain its pages indefinitely in a shared isolate that
+        // still houses other cells. Rate-limit notifications so batch
+        // evictions reclaim memory without stalling every single drop.
+        const RELEASE_GC_COOLDOWN: Duration = Duration::from_secs(2);
+        let should_gc = self
+            .inner
+            .as_ref()
+            .and_then(|inner| inner.last_release_gc)
+            .is_none_or(|last| last.elapsed() >= RELEASE_GC_COOLDOWN);
+        if should_gc {
+            if let Some(inner) = self.inner.as_mut() {
+                inner.last_release_gc = Some(Instant::now());
+            }
+            let (mut locker, _cells) = self.lock();
+            if crate::ownership_store::node_is_shedding() {
+                locker.low_memory_notification();
+            } else {
+                locker.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
             }
         }
-        Ok(alarm)
+        Ok(written)
     }
 
     /// Collect objects left by cell adoption after an isolate becomes full.
@@ -8273,7 +8679,6 @@ impl Worker {
         root: &str,
         facet_path: &[String],
     ) -> (Vec<String>, Result<()>) {
-        let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
@@ -8285,7 +8690,7 @@ impl Worker {
         closed.push(cell.to_string());
         let mut outcome = Ok(());
         for scope in &closed {
-            if let Err(error) = adopt_cell(tc, scope, None, compat) {
+            if let Err(error) = release_cell(tc, scope) {
                 outcome = outcome.and(Err(error));
             }
         }
@@ -8329,6 +8734,7 @@ impl Worker {
         &mut self,
         job: CellJob,
         trace: Option<crate::telemetry::TraceContext>,
+        self_calls: u32,
     ) -> (Option<InFlight>, Vec<Op>) {
         let Some(inner) = self.inner.as_mut() else {
             return (None, Vec::new());
@@ -8343,6 +8749,22 @@ impl Worker {
         let tc = &mut tc.init();
 
         let event_time = advance_io_time(tc);
+        // An event begins only behind an open gate, and no transaction outlives
+        // the gate it runs behind. So this one has no owner left who could
+        // commit it, and a write into it would be acknowledged and then lost.
+        // Every exit of an event is supposed to have rolled it back.
+        if storage::transaction_open(job.scope()) {
+            tracing::error!(scope = job.scope(), "an event left its transaction open");
+            reset_cell(job.scope(), ACTOR_UNFINISHED_TRANSACTION_ERROR);
+            job.fail(anyhow!(ACTOR_UNFINISHED_TRANSACTION_ERROR));
+            return (None, Vec::new());
+        }
+        // The object was stopped while this event waited for the isolate. What is
+        // left of it in memory answers nobody, and the next one is not here yet.
+        if let Some(error) = storage::sql_critical_error(job.scope()) {
+            job.fail(anyhow!(error));
+            return (None, Vec::new());
+        }
         let previous = install_trace(tc, trace.as_ref());
         let cpu_watchdog = inner.cpu_watchdog(
             inner.initial_cpu_budget(),
@@ -8351,7 +8773,11 @@ impl Worker {
                 .resource_limits
                 .and_then(|limits| limits.cpu_ms),
         );
+        let outside = install_self_calls(tc, self_calls);
         let begun = begin_cell(tc, job, event_time);
+        if let Some(outside) = outside {
+            tc.set_continuation_preserved_embedder_data(outside);
+        }
         let out = match begun {
             Begun::Running(mut entry) => {
                 entry.trace = trace;
@@ -8401,6 +8827,18 @@ impl Worker {
         entry.fail_in_turn(error);
         entry.background = None;
         entry.abandon();
+        // An abort can come from another isolate, which has no hand on the
+        // connection here. A transaction behind this event's gate is its own.
+        if let Some(scope) = &entry.scope {
+            if holds_cell_gate(scope, &entry.context) {
+                storage::discard_uncommitted(scope);
+            }
+        }
+        // The event can hold the input gate, from a critical section of the
+        // object that is gone. Nothing of it runs again to open the gate, and
+        // it cannot retire while it holds one, so the next event would wait
+        // for it forever.
+        finish_retired_input_gate_context(tc, &entry.context);
         restore_trace(tc, previous);
         restore_io_context(tc, previous_io_context);
         Vec::new()
@@ -8909,7 +9347,6 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_sync" => storage_ops::op_storage_sync,
         "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
         "__storage_drop_pending_puts" => storage_ops::op_storage_drop_pending_puts,
-        "__storage_drop_pending_puts_own" => storage_ops::op_storage_drop_pending_puts_own,
         "__actor_reset" => storage_ops::op_actor_reset,
         "__actor_abort" => op_actor_abort,
         "__actor_fail" => op_actor_fail,
@@ -8922,6 +9359,7 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_sync_list_start" => storage_ops::op_storage_sync_list_start,
         "__storage_sync_list_next" => storage_ops::op_storage_sync_list_next,
         "__storage_delete_all" => storage_ops::op_storage_delete_all,
+        "__cache_gate" => cache_ops::op_cache_gate,
         "__cache_put" => cache_ops::op_cache_put,
         "__cache_match" => cache_ops::op_cache_match,
         "__cache_delete" => cache_ops::op_cache_delete,
@@ -8942,6 +9380,7 @@ ops! { OP_NAMES, install_op_functions,
         "__loader_load" => op_loader_load,
         "__loader_fetch" => op_loader_fetch,
         "__loader_rpc" => op_loader_rpc,
+        "__loader_full" => op_loader_full,
         "__loader_drop" => op_loader_drop,
         "__facet_fetch" => op_facet_fetch,
         "__facet_rpc" => op_facet_rpc,
@@ -9141,9 +9580,29 @@ fn op_kv_blob(
 
 /// Create a JS promise for an async op `id` and return it to JS.
 fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
+    let origin = promise_origin(scope);
+    store_promise(scope, id, origin)
+}
+
+/// The promise of an operation that the input gate does not hold, because the
+/// gate or the harness's own timer waits for it.
+fn ungated_promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
+    store_promise(scope, id, None)
+}
+
+fn store_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    id: u64,
+    origin: Option<PromiseOrigin>,
+) -> v8::Local<'s, v8::Value> {
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
-    promise_store(scope, id, v8::Global::new(scope, resolver));
+    let resolver = v8::Global::new(scope, resolver);
+    actor_runtime_state(scope)
+        .promises
+        .lock()
+        .unwrap()
+        .insert(id, PendingPromise { resolver, origin });
     promise.into()
 }
 
@@ -9616,6 +10075,20 @@ fn take_owned_loader(id: u64, owner: &LoaderOwner) -> Option<LoaderEntry> {
     } else {
         None
     }
+}
+
+/// `__loader_full(id)`: whether the loaded Worker's isolate reached its heap
+/// limit and takes no more requests. No pool replaces it, so its loader does.
+fn op_loader_full(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let full = owned_loader_state(scope, id).is_some_and(
+        |state| matches!(&*state.borrow(), LoaderState::Ready(slot) if slot.is_retiring()),
+    );
+    rv.set(v8::Boolean::new(scope, full).into());
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
@@ -10429,6 +10902,7 @@ struct FacetStart {
     id_sc: Vec<u8>,
     props_sc: Vec<u8>,
     parent: storage::StorageIdentity,
+    call: FacetCall,
 }
 
 /// A facet ready for one call, with what its reply must wait for.
@@ -10688,7 +11162,7 @@ pub(crate) async fn release_root_facets(root: &str, epoch: u64, release: RootRel
     };
     // A nested facet records after its parent, so it closes first.
     for RecordedFacet { slot, scope, .. } in open.into_iter().rev() {
-        if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
+        if let Err(error) = slot.turn(|worker| worker.release_cell(&scope)).await {
             tracing::warn!(root, epoch, facet = %scope, %error, "a facet did not close with its root");
         }
         ws_close_facet(&scope, "the parent Durable Object was released");
@@ -10770,9 +11244,7 @@ fn facet_parent(
 /// failed has already been logged, and leaves nothing to wait for; one that
 /// hangs must not wedge the facet, so the wait is bounded.
 async fn facet_closed(root: &str, names: &[String]) {
-    let closing = facet_closes()
-        .get(&(root.to_string(), names.to_vec()))
-        .cloned();
+    let closing = facet_runs().closing(&(root.to_string(), names.to_vec()));
     if let Some(close) = closing {
         if crate::asyncrt::timeout(FACET_CLOSE_WAIT, close_ended(close))
             .await
@@ -10808,32 +11280,43 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
         &start.owner,
         &start.name,
     );
-    let opening = slot
-        .turn(|worker| {
-            if let Some(pending) = &pending {
-                pending.record(&slot, &scope, &names)?;
-            }
-            worker
-                .own_embedded_cell(
-                    &scope,
-                    &start.parent,
-                    &start.name,
-                    start.id_sc,
-                    start.props_sc,
-                    file,
-                )
-                .map_err(|error| format!("{error:#}"))
+    // Its own task: the event that polls this op also takes turns in this
+    // isolate. Queued behind a place that only it can move, it would stop every
+    // event in the isolate for good.
+    asyncrt::spawn(async move {
+        let opening = slot
+            .turn(|worker| {
+                if let Err(reason) = start.call.may_open() {
+                    return Ok(Err(reason));
+                }
+                if let Some(pending) = &pending {
+                    pending.record(&slot, &scope, &names)?;
+                }
+                worker
+                    .own_embedded_cell(
+                        &scope,
+                        &start.parent,
+                        &start.name,
+                        start.id_sc,
+                        start.props_sc,
+                        file,
+                    )
+                    .map(Ok)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("worker loader facet: {error}"))??;
+        Ok(LoadedFacet {
+            slot,
+            scope,
+            root: start.parent.root_scope,
+            stream,
+            epoch,
+            opening,
         })
-        .await
-        .map_err(|error| format!("worker loader facet: {error}"))?;
-    Ok(LoadedFacet {
-        slot,
-        scope,
-        root: start.parent.root_scope,
-        stream,
-        epoch,
-        opening,
     })
+    .await
+    .map_err(|error| format!("worker loader facet: {error}"))?
 }
 
 fn op_facet_rpc(
@@ -10862,6 +11345,8 @@ fn op_facet_rpc(
         Ok(found) => found,
         Err(error) => return loader_throw(scope, &error),
     };
+    let call = FacetCall::start(&parent, &name);
+    let order = call_order(scope, &format!("{parent_scope}/{name}"));
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let async_id = asyncrt::enqueue(async move {
@@ -10875,6 +11360,7 @@ fn op_facet_rpc(
                 id_sc,
                 props_sc,
                 parent,
+                call,
             },
         )
         .await?;
@@ -10886,6 +11372,7 @@ fn op_facet_rpc(
             method,
             args: RpcData::V8(call_args.into()),
             trusted: false,
+            order,
             reply,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
@@ -10966,6 +11453,8 @@ fn op_facet_fetch(
         Ok(found) => found,
         Err(error) => return loader_throw(scope, &error),
     };
+    let call = FacetCall::start(&parent, &name);
+    let order = call_order(scope, &format!("{parent_scope}/{name}"));
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
@@ -10980,6 +11469,7 @@ fn op_facet_fetch(
                 id_sc,
                 props_sc,
                 parent,
+                call,
             },
         )
         .await?;
@@ -10993,7 +11483,7 @@ fn op_facet_fetch(
             body,
             headers,
             reply,
-            order: None,
+            order,
             operator_ingress: false,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
@@ -11027,14 +11517,33 @@ fn op_facet_fetch(
     rv.set(promise_for(scope, async_id));
 }
 
-/// A facet's database: its root and its path below it.
-type FacetKey = (String, Vec<String>);
-/// The close of an aborted facet run; `None` until it ends.
-type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+static FACET_RUNS: LazyLock<Mutex<FacetRuns>> = LazyLock::new(Mutex::default);
 
-/// The facet closes still running, by the database each one releases. The
-/// next run of a facet opens its database only once its close has ended.
-static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> = LazyLock::new(Mutex::default);
+fn facet_runs() -> std::sync::MutexGuard<'static, FacetRuns> {
+    FACET_RUNS.lock().expect("facet runs poisoned")
+}
+
+/// A call on its way to its facet. Made in the turn of the call, so an abort on
+/// the next line already finds it.
+struct FacetCall(u64);
+
+impl FacetCall {
+    fn start(parent: &storage::StorageIdentity, name: &str) -> Self {
+        let mut path = parent.facet_path.clone();
+        path.push(name.to_string());
+        Self(facet_runs().start((parent.root_scope.clone(), path)))
+    }
+
+    fn may_open(&self) -> Result<(), String> {
+        facet_runs().may_open(self.0)
+    }
+}
+
+impl Drop for FacetCall {
+    fn drop(&mut self) {
+        facet_runs().arrived(self.0);
+    }
+}
 
 /// How long a facet's next run waits for an aborted run's close before
 /// opening anyway. The close is a turn on the facet's isolate; a close that
@@ -11042,7 +11551,7 @@ static FACET_CLOSES: LazyLock<Mutex<HashMap<FacetKey, FacetClose>>> = LazyLock::
 /// the facet.
 const FACET_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Removes a close from [`FACET_CLOSES`] when its task ends, however it
+/// Removes a close from [`FACET_RUNS`] when its task ends, however it
 /// ends: a dropped or panicking task must not leave a later run of the facet
 /// waiting on a close that can no longer report.
 struct FacetCloseRegistration {
@@ -11052,18 +11561,8 @@ struct FacetCloseRegistration {
 
 impl Drop for FacetCloseRegistration {
     fn drop(&mut self) {
-        let mut closes = facet_closes();
-        if closes
-            .get(&self.key)
-            .is_some_and(|close| close.same_channel(&self.channel))
-        {
-            closes.remove(&self.key);
-        }
+        facet_runs().closed(&self.key, &self.channel);
     }
-}
-
-fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
-    FACET_CLOSES.lock().expect("facet closes poisoned")
 }
 
 async fn close_ended(mut close: FacetClose) -> Result<(), String> {
@@ -11073,7 +11572,9 @@ async fn close_ended(mut close: FacetClose) -> Result<(), String> {
     }
 }
 
-/// `__facet_abort(loader, className, parentScope, owner, name)`.
+/// `__facet_abort(loader, className, parentScope, owner, name, reason)`.
+///
+/// The facet's events end here, before the parent's next line.
 ///
 /// The close runs on a task of its own, not as an op of the calling event:
 /// `ctx.abort()` terminates that event, and `ctx.facets.abort()` lets it end,
@@ -11103,6 +11604,14 @@ fn op_facet_abort(
             (parent.root_scope, parent.epoch, path)
         });
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
+    let reason = rejection_value(scope, args.get(5));
+    let reason_text = reason.to_string();
+    if let Some((root, _, path)) = &root {
+        for below in storage::embedded_facets_below(root, path) {
+            end_facet(&below, &reason);
+        }
+    }
+    end_facet(&facet_scope, &reason);
     let key = root
         .as_ref()
         .map(|(root, _, path)| (root.clone(), path.clone()));
@@ -11118,7 +11627,8 @@ fn op_facet_abort(
             None => Vec::new(),
         };
         for RecordedFacet { slot, scope, .. } in below {
-            if let Err(error) = slot.turn(|worker| worker.own_cell(&scope, None)).await {
+            signal_cell_abort(&scope, &reason);
+            if let Err(error) = slot.turn(|worker| worker.release_cell(&scope)).await {
                 tracing::warn!(facet = %scope, %error, "a facet did not close with its parent");
             }
             ws_close_facet(&scope, ABORTED);
@@ -11130,7 +11640,7 @@ fn op_facet_abort(
             }
             None => {
                 let outcome = slot
-                    .turn(|worker| worker.own_cell(&facet_scope, None))
+                    .turn(|worker| worker.release_cell(&facet_scope))
                     .await
                     .map(|_| ());
                 (vec![facet_scope.clone()], outcome)
@@ -11139,6 +11649,7 @@ fn op_facet_abort(
         // Close the sockets whether or not the close turn succeeded: no
         // later event can reach a facet that its parent aborted.
         for scope in &closed {
+            signal_cell_abort(scope, &reason);
             ws_close_facet(scope, ABORTED);
         }
         if let (true, Some((root, epoch, _))) = (recorded, &root) {
@@ -11147,8 +11658,9 @@ fn op_facet_abort(
         outcome.map_err(|error| format!("abort facet: {error}"))
     };
     let (ended, closing) = tokio::sync::watch::channel(None);
+    let mut earlier = None;
     let registered = key.map(|key| {
-        facet_closes().insert(key.clone(), closing.clone());
+        earlier = facet_runs().abort(&key, closing.clone(), &reason_text);
         // Created beside the insert, so every path out of the task removes
         // the entry.
         FacetCloseRegistration {
@@ -11162,6 +11674,9 @@ fn op_facet_abort(
         let outcome = close.await;
         if let Err(error) = &outcome {
             tracing::warn!(%error, "an aborted facet did not close");
+        }
+        if let Some(earlier) = earlier {
+            let _ = close_ended(earlier).await;
         }
         let _ = ended.send(Some(outcome));
     })
@@ -11375,23 +11890,7 @@ fn op_do_call_impl(
         None => RequestBodyGuard::of(&body),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    // Taken here and nowhere later: this is the last point that still runs
-    // in the order the script made the calls. The chain belongs to the entry
-    // whose code is running, so a continuation resumed in a foreign
-    // checkpoint keeps its own caller's order rather than joining the turn
-    // owner's. A retired event has no chain to join, so an adopted call
-    // takes its place in the adopter's chain instead: concurrent fetches
-    // to the same stub from one adopted continuation then share the
-    // adopter's order and cannot enter out of order. Sequential legs are
-    // unaffected — a live origin keeps its own chain as before.
-    let order = reaction_or_current_context(scope)
-        .map(|caller| enter_call_order(caller, &cell))
-        .or_else(|| {
-            let dead = reaction_continuation_id(scope)?;
-            let adopter = turn_owner()?;
-            live_ambient_adoption_for(dead, &adopter)?;
-            Some(enter_call_order(adopter, &cell))
-        });
+    let order = call_order(scope, &cell);
     // Every host op needs an internal cancellation channel. A caller without
     // an AbortSignal cannot cancel from JavaScript, but its enclosing Worker
     // can still disappear and drop this op before routing completes.
@@ -12049,12 +12548,14 @@ fn enqueue_cell_rpc(
         }
     }
     let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
+    let order = call_order(scope, &cell);
     let request = RpcCallReq {
         scope: cell,
         name,
         method,
         args,
         trusted,
+        order,
         reply: tx,
     };
     let cancel_rx = make_op_cancel(token);
@@ -12119,11 +12620,13 @@ fn op_stub_call(
     }
     let gate = egress_gate_request(&event, cello_logic::Channel::CellRpc);
     let caller = crate::pool::current_slot().map(|slot| slot.heap_id());
+    let order = call_order(scope, &cell);
     let request = RpcStubReq {
         scope: cell,
         stub_id,
         operation: StubOperation::Call { path, args },
         caller,
+        order,
         reply: tx,
     };
     // An io-context op: a floating stub op (a stream cancel, close, or
@@ -12209,6 +12712,7 @@ fn op_stub_release(
         stub_id,
         operation: StubOperation::Release { epoch },
         caller: None,
+        order: None,
         reply: tx,
     };
     // An io-context op: a release is always fire-and-forget (disposal
@@ -13444,7 +13948,7 @@ fn op_timer(
         0 => asyncrt::enqueue(wait),
         since_ms => asyncrt::enqueue_interval(since_ms, wait),
     };
-    let p = promise_for(scope, id);
+    let p = ungated_promise_for(scope, id);
     rv.set(p);
 }
 
@@ -13521,13 +14025,13 @@ fn gate_parties(scope: &mut v8::PinScope) -> Option<(Arc<IoContext>, Option<Cros
         Some(context) => match context.claim_cross_entry_gate() {
             Some(claim) => Some((owner, Some(claim))),
             None => {
-                let origin = current_cell_event(&context)?.storage;
-                rides_live_cell(&origin, &owner).then_some((owner, None))
+                let origin = current_cell_event(&context)?.object();
+                rides_live_object(&origin, &owner).then_some((owner, None))
             }
         },
         None => {
             let dead = reaction_continuation_id(scope)?;
-            rides_live_cell(&retired_cell_scope(dead)?, &owner).then_some((owner, None))
+            rides_live_object(&retired_cell_object(dead)?, &owner).then_some((owner, None))
         }
     }
 }
@@ -13552,10 +14056,10 @@ fn op_gate_may_ride(
             Arc::ptr_eq(&context, &driver)
                 || context.accepts_cross_entry_gates()
                 || current_cell_event(&context)
-                    .is_some_and(|frame| rides_live_cell(&frame.storage, &driver))
+                    .is_some_and(|frame| rides_live_object(&frame.object(), &driver))
         }
         None => reaction_continuation_id(scope).is_some_and(|dead| {
-            retired_cell_scope(dead).is_some_and(|origin| rides_live_cell(&origin, &driver))
+            retired_cell_object(dead).is_some_and(|origin| rides_live_object(&origin, &driver))
         }),
     });
     rv.set(v8::Boolean::new(scope, may).into());
@@ -13704,7 +14208,7 @@ fn op_gate_acquire(
             return;
         }
     };
-    let promise = promise_for(scope, id);
+    let promise = ungated_promise_for(scope, id);
     return_gate_acquisition(scope, rv, event, owner, promise);
 }
 
@@ -13739,7 +14243,7 @@ fn op_gate_wait(
             }
         }
     });
-    rv.set(promise_for(scope, id));
+    rv.set(ungated_promise_for(scope, id));
 }
 
 /// Whether the deferred start of a nested `blockConcurrencyWhile` is
@@ -13772,7 +14276,7 @@ fn op_block_turn(
         return;
     }
     let id = asyncrt::enqueue(async move { Ok(String::new()) });
-    rv.set(promise_for(scope, id));
+    rv.set(ungated_promise_for(scope, id));
 }
 
 /// `__gate_release(scope, event, owner)` — the block is over. The next
@@ -14104,6 +14608,9 @@ mod container;
 mod crypto;
 #[path = "ops/crypto_modern.rs"]
 mod crypto_modern;
+#[path = "ops/facet_runs.rs"]
+mod facet_runs;
+use facet_runs::{FacetClose, FacetKey, FacetRuns};
 #[path = "ops/html_rewriter.rs"]
 mod html_rewriter;
 #[path = "ops/tcp.rs"]
@@ -14130,11 +14637,8 @@ fn op_actor_abort(
     let cell = frame.storage;
     let reason = args.get(1).to_rust_string_lossy(scope);
     let state = actor_runtime_state(scope);
-    state
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
+    // The termination below also skips the `catch` of an open transaction.
+    storage::discard_uncommitted(&cell);
     // Fail drives suspended on this cell with the abort's reason, as the
     // block-failure path does: the termination below discards their queued
     // continuations, so they would otherwise never answer (#284 review).
@@ -14186,18 +14690,11 @@ fn op_actor_fail(
     let cell = frame.storage;
     let handler = rejection_value(scope, args.get(1));
     let state = actor_runtime_state(scope);
-    state
-        .pending_puts
-        .lock()
-        .expect("pending puts lock poisoned")
-        .remove(&cell);
     // The event dies below, so the transaction's own catch -- the code that
     // would roll its still-open savepoint back -- never runs. Roll it back
     // host-side first: a block that fails over an open transaction must
     // still reset the object, and its uncommitted writes with it (#271 P1).
-    // A cell with no open savepoint answers `ROLLBACK` with a no-op, so the
-    // common path is unchanged.
-    let _ = crate::storage::transaction_control(&cell, "rollback", false, "");
+    storage::discard_uncommitted(&cell);
     // Fail drives suspended on this cell's previous incarnation — a held
     // sleep whose continuation the termination below discards — with the
     // same value, the way workerd answers them, instead of hanging.
@@ -14211,40 +14708,36 @@ fn op_actor_fail(
     scope.terminate_execution();
 }
 
+/// Starts the error of an event that `process.exit()` stopped. The harness
+/// strips it.
+const PROCESS_EXIT_MARK: &str = "__CELLO_PROCESS_EXIT__:";
+
 fn op_process_exit(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let code = args.get(0).integer_value(scope).unwrap_or(0);
-    let Some(context) = current_reaction_or_untracked_io_context(scope) else {
+    // An event that has answered still runs what it left to `waitUntil`. Code
+    // at the top level of a module belongs to no event.
+    let Some(context) = event_context(scope).filter(|context| context.continuation_id().is_some())
+    else {
         tracing::warn!(
             code,
             "process.exit called without an active request; ignoring"
         );
         return;
     };
-    if context.depth() == 0 {
-        tracing::warn!(
-            code,
-            "process.exit called without an active request; ignoring"
-        );
-        return;
-    }
     // The exiting actor is the executing cell, never a JS-passed scope.
-    let actor_scope = event_context(scope)
-        .and_then(|event| current_cell_event(&event))
-        .map(|frame| frame.storage);
+    let actor_scope = current_cell_event(&context).map(|frame| frame.storage);
     let state = actor_runtime_state(scope);
+    // The text workerd answers with.
+    let error = format!("The Node.js process.exit({code}) API was called. Canceling the request.");
     if let Some(actor_scope) = actor_scope.as_deref() {
-        state
-            .pending_puts
-            .lock()
-            .expect("pending puts lock poisoned")
-            .remove(actor_scope);
+        storage::break_cell(actor_scope, &error);
     }
     *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("__CELLO_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
+        error: format!("{PROCESS_EXIT_MARK}{error}"),
         actor_scope,
         context_id: context.continuation_id(),
         handler: None,
@@ -16101,25 +16594,20 @@ impl Drop for IoContext {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(claim))),
             );
         }
-        // The token stops resolving here, so leave the cell scope behind
+        // The token stops resolving here, so leave the object behind
         // for a continuation the next event of this cell may still wake.
         // Only a context that ran a cell event records one; a stateless
         // event has no scope to adopt into. The frame is read before
         // anything is recorded so the two locks are never nested: adoption
         // takes them in the opposite order but nests neither.
-        let retired_scope = self
-            .egress
-            .lock()
-            .unwrap()
-            .last()
-            .map(|frame| frame.storage.clone());
+        let retired_object = self.egress.lock().unwrap().last().map(EgressFrame::object);
         if let Some((id, runtime_state)) = &self.continuation {
             // Record before removing: a checkpoint racing this drop must see
             // the tombstone as soon as the token stops resolving. Brief
             // overlap with a still-resolving token is safe — event_context
             // prefers the live context and only adopts on a miss.
-            if let Some(scope) = retired_scope {
-                record_retired_cell_scope(*id, scope);
+            if let Some(object) = retired_object {
+                record_retired_cell_object(*id, object);
             }
             if let Some(runtime_state) = runtime_state.upgrade() {
                 runtime_state.io_contexts.lock().unwrap().remove(id);
@@ -17162,7 +17650,7 @@ use bootstrap::{
     install_event_hooks, install_harness, install_harness_scripts,
     install_performance_observer_property, install_prelude, populate_cf_exports,
     populate_loader_process_env, populate_process_env, register_class, register_entrypoints,
-    validate_workflow_classes, EmbeddedStartup,
+    release_cell, validate_workflow_classes, EmbeddedStartup,
 };
 pub(crate) use modules::clear_module_code_cache;
 use modules::{
@@ -17680,6 +18168,570 @@ mod vfs_cap_tests {
         assert_eq!(vfs.stat("/tmp/a"), Some((4, 3)));
         assert_eq!(vfs.stat("/tmp"), Some((2, 0)));
         assert_eq!(vfs.stat("/"), Some((1, 0)));
+    }
+}
+
+#[cfg(test)]
+mod call_order_tests {
+    use super::{enter_call_order, CallOrder, IoContext};
+    use futures_util::FutureExt as _;
+    use proptest::prelude::*;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    /// A caller can leave a long row of calls behind, which die in any order.
+    /// What they hand on to each other must not nest: dropping it overflowed
+    /// the stack and took every app of the server along.
+    #[test]
+    fn a_long_row_of_dead_calls_fits_on_the_stack() {
+        let drop_all = |order: fn(usize) -> usize| {
+            let caller = IoContext::new();
+            let mut row: Vec<Option<CallOrder>> = (0..LEN)
+                .map(|_| Some(enter_call_order(caller.clone(), "cell")))
+                .collect();
+            for index in (0..LEN).map(order) {
+                drop(row[index].take().expect("each dies once"));
+            }
+        };
+        const LEN: usize = 1 << 16;
+        let test = move || {
+            drop_all(|index| index);
+            drop_all(|index| LEN - 1 - index);
+            // An odd factor visits each index once.
+            drop_all(|index| index * 40_503 % LEN);
+            // The last one dies last, behind a row that died back to front.
+            drop_all(|index| (2 * LEN - 2 - index) % LEN);
+        };
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(test)
+            .expect("spawn")
+            .join()
+            .expect("the row fits");
+    }
+
+    type Waiting = Pin<Box<dyn Future<Output = CallOrder>>>;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        /// Calls wait, are delivered, and die in any order. None is delivered
+        /// before a living call ahead of it, and each living one has its turn.
+        #[test]
+        fn no_call_overtakes_a_living_one(
+            calls in 2..8_usize,
+            steps in prop::collection::vec((any::<prop::sample::Index>(), 0..4_u8), 0..40),
+        ) {
+            let caller = IoContext::new();
+            let mut row: Vec<Option<Waiting>> = (0..calls)
+                .map(|_| {
+                    let mut order = enter_call_order(caller.clone(), "cell");
+                    let waiting: Waiting = Box::pin(async move {
+                        order.wait().await;
+                        order
+                    });
+                    Some(waiting)
+                })
+                .collect();
+            let steps = steps
+                .into_iter()
+                .map(|(index, kind)| (index.index(calls), kind == 0))
+                // Afterwards each gets its turn, the last one first.
+                .chain((0..calls).flat_map(|_| (0..calls).rev().map(|index| (index, false))));
+            for (index, dies) in steps {
+                if dies {
+                    row[index] = None;
+                    continue;
+                }
+                let Some(waiting) = row[index].as_mut() else {
+                    continue;
+                };
+                let Some(mut order) = waiting.now_or_never() else {
+                    continue;
+                };
+                prop_assert!(row[..index].iter().all(Option::is_none), "{index} overtook");
+                order.delivered();
+                row[index] = None;
+            }
+            prop_assert!(row.iter().all(Option::is_none), "a call never had its turn");
+        }
+    }
+}
+
+#[cfg(test)]
+mod orphaned_transaction_tests {
+    use crate::js::{
+        cell_gate_wait, storage, CellJob, CellStorage, Compat, HttpResponse, InFlight, Op,
+        RequestBody, ResourceLimits, Worker, WorkerConfig, WorkerConfigOptions,
+        ACTOR_UNFINISHED_TRANSACTION_ERROR,
+    };
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    type Answer = tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>;
+
+    /// A worker that owns one object whose class has `handler`, its scope, and where
+    /// it stores.
+    fn worker_with(handler: &str) -> (Worker, String, tempfile::TempDir) {
+        worker_with_limits(handler, None)
+    }
+
+    fn worker_with_limits(
+        handler: &str,
+        invocation_limits: Option<ResourceLimits>,
+    ) -> (Worker, String, tempfile::TempDir) {
+        let mut worker = Worker::load_config(Arc::new(WorkerConfig::new(WorkerConfigOptions {
+            src: format!(
+                "import {{ RpcStub }} from 'cloudflare:workers';
+                    export class Store {{ constructor(ctx) {{ this.ctx = ctx; }} {handler} }}
+                    export default {{ fetch() {{}} }};"
+            ),
+            script_name: "orphaned-transaction".to_string(),
+            do_classes: vec!["Store".to_string()],
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            artifacts_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            ai_binding: None,
+            send_email_bindings: Vec::new(),
+            version_metadata: None,
+            oidc_tokens: Vec::new(),
+            federated_credentials: Vec::new(),
+            version: String::new(),
+            invocation_limits,
+            vars: Vec::new(),
+            node: String::new(),
+            modules: Vec::new(),
+            compat: Compat::default(),
+        })))
+        .expect("load worker");
+        // Input gates and aborts belong to the process, not to one worker.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let scope = format!("Store:{:064x}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = tempfile::tempdir().expect("temp dir");
+        own(&mut worker, &scope, &dir, 1);
+        (worker, scope, dir)
+    }
+
+    /// Give the worker the object as it is on disk.
+    fn own(worker: &mut Worker, scope: &str, dir: &tempfile::TempDir, activation: u64) {
+        own_at(worker, scope, dir, "cell.sqlite3", activation);
+    }
+
+    fn own_at(
+        worker: &mut Worker,
+        scope: &str,
+        dir: &tempfile::TempDir,
+        file: &str,
+        activation: u64,
+    ) {
+        let path = dir.path().join(file);
+        let storage = CellStorage {
+            path: path.to_str().expect("utf-8 path"),
+            epoch: 1,
+            activation,
+            replicated_wake: false,
+            vfs: None,
+        };
+        worker.own_cell(scope, storage).expect("own cell");
+    }
+
+    fn fetch(scope: &str) -> (CellJob, Answer) {
+        fetch_url(scope, "http://test/")
+    }
+
+    fn fetch_url(scope: &str, url: &str) -> (CellJob, Answer) {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Fetch {
+            request_id: None,
+            scope: scope.to_string(),
+            name: None,
+            url: url.to_string(),
+            method: "GET".to_string(),
+            body: RequestBody::Bytes(bytes::Bytes::new()),
+            headers: Vec::new(),
+            reply,
+            order: None,
+            operator_ingress: false,
+        };
+        (job, receive)
+    }
+
+    /// Every exit of an event rolls its transaction back. Should one ever not,
+    /// the next event must not write into it: nobody is left to commit it.
+    #[test]
+    fn an_event_does_not_begin_in_the_transaction_of_another() {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        let test = || {
+            let (mut worker, scope, _dir) = worker_with("fetch() { return new Response('ran'); }");
+            let open = |worker: &mut Worker| {
+                let _locked = worker.lock();
+                storage::transaction_open(&scope)
+            };
+            {
+                let _locked = worker.lock();
+                storage::transaction_control(&scope, "start", false, "").expect("start");
+            }
+            assert!(open(&mut worker));
+            let (job, mut receive) = fetch(&scope);
+            let (entry, started) = worker.turn_begin_cell(job, None, 0);
+            assert!(entry.is_none() && started.is_empty(), "the event began");
+            let error = match receive.try_recv().expect("an answer") {
+                Ok(_) => panic!("the event ran"),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(error, ACTOR_UNFINISHED_TRANSACTION_ERROR);
+            assert!(!open(&mut worker));
+        };
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    /// An event that waited for the isolate while its object was stopped must
+    /// not run in what is left of it: nothing it does there is kept.
+    #[test]
+    fn an_event_does_not_begin_in_an_object_that_was_stopped() {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        let test = || {
+            let (mut worker, scope, _dir) = worker_with("fetch() { return new Response('ran'); }");
+            {
+                let _locked = worker.lock();
+                storage::break_cell(&scope, "stopped");
+            }
+            let (job, mut receive) = fetch(&scope);
+            let (entry, started) = worker.turn_begin_cell(job, None, 0);
+            assert!(entry.is_none() && started.is_empty(), "the event began");
+            let answer = receive.try_recv().expect("an answer");
+            assert_eq!(answer.err().expect("an error").to_string(), "stopped");
+        };
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    /// The JavaScript of an event whose object was reset can wake in the turn
+    /// of a later event. What it writes there must not reach the new object.
+    #[test]
+    fn an_event_of_the_object_before_a_reset_writes_nothing() {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        let test = || {
+            let (mut worker, scope, _dir) = worker_with(
+                "async fetch() {
+                    if (globalThis.wake === undefined) {
+                        await new Promise((resolve) => (globalThis.wake = resolve));
+                        this.ctx.storage.put('late', 1);
+                        return new Response();
+                    }
+                    this.ctx.storage.put('new', 1);
+                    globalThis.wake();
+                    await new Promise(() => {});
+                }",
+            );
+            let (job, _old) = fetch(&scope);
+            let mut old = worker.turn_begin_cell(job, None, 0).0.expect("it waits");
+            {
+                let _locked = worker.lock();
+                storage::discard_uncommitted(&scope);
+            }
+            worker.turn_fail_aborted(&mut old, anyhow::anyhow!("reset"));
+            drop(old);
+            let (job, _new) = fetch(&scope);
+            let _new_event = worker.turn_begin_cell(job, None, 0).0.expect("it waits");
+            let _locked = worker.lock();
+            let stored = |key| storage::get_stored(&scope, key).expect("get").is_some();
+            assert!(stored("new"));
+            assert!(!stored("late"), "an event of the old object wrote");
+        };
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    /// The abort of an object fails the event that holds its input gate. Were
+    /// the gate to stay shut, every later event of the object would wait for it.
+    #[test]
+    fn an_aborted_event_gives_its_input_gate_back() {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        let test = || {
+            let (mut worker, scope, _dir) = worker_with(
+                "fetch() { return this.ctx.storage.transaction(() => new Promise(() => {})); }",
+            );
+            let (job, _receive) = fetch(&scope);
+            let (entry, _started) = worker.turn_begin_cell(job, None, 0);
+            let mut entry = entry.expect("the event waits in its transaction");
+            assert!(cell_gate_wait(&scope).is_some(), "the gate is open");
+            worker.turn_fail_aborted(&mut entry, anyhow::anyhow!("aborted"));
+            assert!(cell_gate_wait(&scope).is_none(), "the gate stayed shut");
+            assert!(entry.finished());
+        };
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    /// Sets an alarm, then stands in a transaction whose nested one rolls back.
+    /// `stop` names the step at which the CPU limit stops it, 0 for none.
+    const INTERRUPTED: &str = "
+        alarm() {}
+        async fetch(request) {
+            const { storage } = this.ctx;
+            const url = new URL(request.url);
+            if (url.pathname === '/delete') {
+                await storage.deleteAlarm();
+                return new Response('deleted');
+            }
+            const stop = Number(url.searchParams.get('stop'));
+            let steps = 0;
+            const step = () => {
+                if (++steps === stop) for (;;) {}
+            };
+            const later = async () => {
+                step();
+                await new Promise((resolve) => setTimeout(resolve, 1));
+                step();
+            };
+            await storage.setAlarm(4e12);
+            await later();
+            await storage.transaction(async () => {
+                await later();
+                await storage.transaction(async () => {
+                    await later();
+                    storage.setAlarm(5e12);
+                    await later();
+                    throw new Error('roll back');
+                }).catch(() => step());
+                await later();
+                storage.sql.exec('CREATE TABLE t (a)');
+                await later();
+                if (url.pathname === '/throw') throw new Error('roll back');
+            }).catch(() => step());
+            await later();
+            return new Response(String(steps));
+        }";
+
+    /// One event of the object, and what it waits for.
+    struct Event {
+        entry: InFlight,
+        ops: FuturesUnordered<
+            futures_util::future::BoxFuture<'static, (u64, Result<crate::asyncrt::OpOut, String>)>,
+        >,
+    }
+
+    impl Event {
+        fn begin(worker: &mut Worker, job: CellJob) -> Option<Self> {
+            let (entry, started) = worker.turn_begin_cell(job, None, 0);
+            let mut event = Event {
+                entry: entry?,
+                ops: FuturesUnordered::new(),
+            };
+            event.adopt(started);
+            Some(event)
+        }
+
+        fn adopt(&mut self, started: Vec<Op>) {
+            for (id, future) in started {
+                self.ops.push(Box::pin(async move { (id, future.await) }));
+            }
+            if self.entry.finished() {
+                self.ops.clear();
+                self.entry.abandon();
+            }
+        }
+
+        /// Run the next turn.
+        fn turn(&mut self, worker: &mut Worker) {
+            let handed = self.entry.take_handed_ops();
+            self.adopt(handed);
+            let next = crate::asyncrt::shared_test_runtime().block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(20), self.ops.next())
+                    .await
+                    .expect("the event hangs")
+            });
+            let started = match next {
+                Some((op, result)) => worker.turn_deliver(&mut self.entry, op, result),
+                None => worker.turn_poll(&mut self.entry),
+            };
+            self.adopt(started);
+        }
+    }
+
+    fn body(answer: anyhow::Result<HttpResponse>) -> anyhow::Result<String> {
+        Ok(String::from_utf8_lossy(&answer?.body).into_owned())
+    }
+
+    /// Let `/delete` arrive after turn `arrival` of an event that is stopped at
+    /// `stop`. Returns the turn after which it ran, unless the other was done
+    /// before, and the answer of that other.
+    fn interrupt(path: &str, stop: usize, arrival: usize) -> (Option<usize>, Option<String>) {
+        let what = format!("{path}, stopped at {stop}, second event after turn {arrival}");
+        let limits = ResourceLimits {
+            cpu_ms: (stop > 0).then_some(60),
+            sub_requests: None,
+        };
+        let (mut worker, scope, dir) = worker_with_limits(INTERRUPTED, Some(limits));
+        let (job, mut answer) = fetch_url(&scope, &format!("http://test{path}?stop={stop}"));
+        let mut first = Event::begin(&mut worker, job).expect("it waits");
+        let mut began = None;
+        for turn in 0.. {
+            let (open, broken) = {
+                let _locked = worker.lock();
+                (
+                    storage::transaction_open(&scope),
+                    storage::sql_critical_error(&scope).is_some(),
+                )
+            };
+            let shut = cell_gate_wait(&scope).is_some();
+            assert!(
+                shut || !open,
+                "a transaction is open to others: {what}, {turn}"
+            );
+            if first.entry.finished() {
+                break;
+            }
+            if began.is_none() && turn >= arrival && !shut {
+                assert!(!broken, "{what}");
+                began = Some(turn);
+                delete_alarm(&mut worker, &scope, &what);
+            }
+            first.turn(&mut worker);
+            assert!(turn < 200, "no end: {what}");
+        }
+        let answer = answer.try_recv().expect("an answer");
+        let answer = body(answer).ok();
+        // The object as the next one finds it.
+        worker.release_cell(&scope).expect("release");
+        own(&mut worker, &scope, &dir, 2);
+        let done = began.is_none();
+        if done {
+            delete_alarm(&mut worker, &scope, &what);
+        }
+        let _locked = worker.lock();
+        assert_eq!(storage::get_alarm(&scope), None, "{what}");
+        (began, answer)
+    }
+
+    fn delete_alarm(worker: &mut Worker, scope: &str, what: &str) {
+        let (job, mut answer) = fetch_url(scope, "http://test/delete");
+        let mut event = Event::begin(worker, job);
+        for _ in 0..50 {
+            match event.as_mut() {
+                Some(event) if !event.entry.finished() => event.turn(worker),
+                _ => break,
+            }
+        }
+        let answer = body(answer.try_recv().expect("an answer"));
+        assert_eq!(answer.expect(what), "deleted");
+        let _locked = worker.lock();
+        assert_eq!(storage::get_alarm(scope), None, "{what}");
+    }
+
+    /// A call to a stub waits until no critical section of the stub's object
+    /// runs. The next section can begin after that wait ended and before the
+    /// call resumes, and the call has to wait again.
+    #[test]
+    fn a_call_to_a_stub_enters_no_critical_section() {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        let test = |turns: usize| {
+            let (mut worker, scope, dir) = worker_with(
+                "async fetch(request) {
+                    const { pathname } = new URL(request.url);
+                    // The stub lives as long as the event that made it.
+                    if (pathname === '/mint') {
+                        globalThis.stub = new RpcStub(() => globalThis.inside);
+                        await new Promise((resolve) => setTimeout(resolve, 1e6));
+                    }
+                    if (pathname === '/call') return new Response(String(await globalThis.stub()));
+                    if (pathname === '/section') await this.ctx.blockConcurrencyWhile(async () => {
+                        globalThis.inside = true;
+                        await new Promise((resolve) => setTimeout(resolve, 1));
+                        globalThis.inside = false;
+                    });
+                    return new Response('done');
+                }",
+            );
+            let other = scope.replacen('0', "f", 1);
+            own_at(&mut worker, &other, &dir, "other.sqlite3", 1);
+            let begin = |worker: &mut Worker, cell: &str, path: &str| {
+                let (job, answer) = fetch_url(cell, &format!("http://test{path}"));
+                (Event::begin(worker, job), answer)
+            };
+            let finish = |worker: &mut Worker, mut event: Option<Event>| {
+                while let Some(event) = event.as_mut().filter(|event| !event.entry.finished()) {
+                    event.turn(worker);
+                }
+            };
+            let _minting = begin(&mut worker, &scope, "/mint");
+            let (first, _answer) = begin(&mut worker, &scope, "/section");
+            let (call, mut answer) = begin(&mut worker, &other, "/call");
+            let mut call = call.expect("the call waits for the section");
+            finish(&mut worker, first);
+            // The wait is over, and its result is on the way to the call.
+            let (op, opened) = crate::asyncrt::shared_test_runtime()
+                .block_on(call.ops.next())
+                .unwrap_or_else(|| panic!("no wait, but {:?}", answer.try_recv().map(body)));
+            let (mut second, _answer) = begin(&mut worker, &scope, "/section");
+            for _ in 0..turns {
+                if let Some(second) = second.as_mut().filter(|event| !event.entry.finished()) {
+                    second.turn(&mut worker);
+                }
+            }
+            let started = worker.turn_deliver(&mut call.entry, op, opened);
+            call.adopt(started);
+            finish(&mut worker, second);
+            finish(&mut worker, Some(call));
+            let inside = body(answer.try_recv().expect("an answer"));
+            assert_eq!(inside.expect("the call succeeds"), "false", "{turns}");
+        };
+        // The next section may be anywhere when the call wakes.
+        for turns in 0..4 {
+            std::thread::spawn(move || test(turns))
+                .join()
+                .expect("engine thread");
+        }
+    }
+
+    /// The CPU limit can stop an event anywhere, also between the rollback of a
+    /// nested transaction and the end of the outer one. An event that deletes
+    /// the alarm, and is told so, arrives after every turn of it. It never runs
+    /// inside the transaction, and nothing brings the alarm back.
+    #[test]
+    fn a_stop_in_a_transaction_undoes_nothing_of_another_event() {
+        crate::runtime::init_v8();
+        crate::asyncrt::shared_test_runtime();
+        let test = |path: &'static str, stops: Vec<usize>| {
+            for stop in stops {
+                let mut arrival = 0;
+                // A shut gate moves several arrivals to the same turn.
+                while let (Some(began), answer) = interrupt(path, stop, arrival) {
+                    assert_eq!(answer.is_none(), stop > 0, "{path} {stop} {arrival}");
+                    arrival = began + 1;
+                }
+                eprintln!("{path}, stopped at {stop}: after turns up to {arrival}");
+            }
+        };
+        let steps = |path| {
+            let answer = std::thread::spawn(move || interrupt(path, 0, usize::MAX).1)
+                .join()
+                .expect("engine thread");
+            answer
+                .expect("it answers")
+                .parse::<usize>()
+                .expect("a number")
+        };
+        let threads: Vec<_> = ["/", "/throw"]
+            .into_iter()
+            .flat_map(|path| {
+                let steps = steps(path);
+                (0..2).map(move |half| (path, (half..=steps).step_by(2).collect()))
+            })
+            .map(|(path, stops)| std::thread::spawn(move || test(path, stops)))
+            .collect();
+        for thread in threads {
+            thread.join().expect("engine thread");
+        }
     }
 }
 

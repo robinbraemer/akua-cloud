@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Ryuz Corp. Apache-2.0 license.
 // OIDC token and federated credential bindings. Token minting returns a
 // signed JWT for the calling Worker's identity; federated fetch sends the
@@ -11,14 +12,11 @@ __cello.__makeOidcTokenBinding = (bindingName) => ({
 });
 
 const __federatedFetch = async (bindingName, input, init) => {
-  // Whose section this call belongs to: a nested section that is still open
-  // when the response arrives holds the response until it drains (#268).
-  const hold = __captureNestedHold();
   const { req, take } = __fetchRequest(input, init);
   take();
   const signal = __requestState(req).signalForSubrequests;
   if (signal?.aborted) throw signal.reason;
-  const { body, streamId, expectedLength, cancelUpload } = await __subrequestBody(
+  const { body, streamId, expectedLength, cancelUpload } = __subrequestBody(
     req, ["GET", "HEAD"].includes(req.method));
   let raw;
   try {
@@ -42,14 +40,12 @@ const __federatedFetch = async (bindingName, input, init) => {
       }, () => {}).catch(() => {});
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
-    if (hold !== undefined) await __holdNestedSections(hold);
   } catch (error) {
     // A dispatch that never answered leaves the pump parked on a write
     // nobody reads: cancel the upload so it does not wait for expiry.
     if (raw === undefined && cancelUpload !== undefined) await cancelUpload();
     // An abort is the caller's reason, not a network or provider error.
     if (signal?.aborted && error === signal.reason) throw error;
-    if (hold !== undefined) await __holdNestedSections(hold);
     const refusal = error?.message ?? String(error);
     if (typeof refusal === "string" && refusal.startsWith(__EGRESS_REFUSAL_MARKER)) {
       throw new TypeError(refusal.slice(__EGRESS_REFUSAL_MARKER.length));

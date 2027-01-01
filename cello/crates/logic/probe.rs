@@ -163,9 +163,6 @@ probes! {
     ShedRecutAfterActivationLanded,
 
     // Stops and handoffs.
-    /// A swap stop ended on a draining node: the cell parks dormant at the
-    /// same epoch, for the drain to release.
-    SwapStopWhileDraining,
     /// A request arrived mid-eviction, so the cell activates again.
     EvictionTurnedAround,
     /// An eviction made for room released the cell's owner record.

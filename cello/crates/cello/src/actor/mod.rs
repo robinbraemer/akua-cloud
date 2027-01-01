@@ -1267,10 +1267,12 @@ async fn report_stopped_when_released<F, Fut>(
     mut release: F,
 ) -> CompletedEffect
 where
-    F: FnMut() -> Fut,
+    F: FnMut(Arc<crate::runtime::LeftBehind>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    while let Err(error) = release().await {
+    // One for every try: a later one finds the isolate already empty.
+    let left = Arc::new(crate::runtime::LeftBehind::default());
+    while let Err(error) = release(left.clone()).await {
         // An abandoned eviction is the one failure that must not be retried.
         // The cell is resident at its own epoch with a request waiting on it,
         // and a retry would take the cell the abandonment just gave back.
@@ -1284,7 +1286,10 @@ where
                 reason = %abandoned,
                 "a request reached the cell before the eviction took it; restarting it in place"
             );
-            return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
+            return CompletedEffect::plain(Event::RuntimeStopCancelled {
+                op,
+                written: left.written(),
+            });
         }
         if deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline) {
             tracing::warn!(
@@ -1294,7 +1299,10 @@ where
                 %error,
                 "the host did not release the cell before the deadline; restarting it in place"
             );
-            return CompletedEffect::plain(Event::RuntimeStopFailed { op });
+            return CompletedEffect::plain(Event::RuntimeStopFailed {
+                op,
+                written: left.written(),
+            });
         }
         tracing::warn!(
             event,
@@ -1308,7 +1316,10 @@ where
         ))
         .await;
     }
-    CompletedEffect::plain(Event::RuntimeStopped { op })
+    CompletedEffect::plain(Event::RuntimeStopped {
+        op,
+        written: left.written(),
+    })
 }
 
 fn mono_elapsed_us(started_mono_ms: u64) -> u64 {
@@ -3272,7 +3283,7 @@ impl Actor {
     fn close_handoff_phase(&mut self, event: &Event) {
         let (op, adopted) = match event {
             Event::DurabilityChecked { op, .. }
-            | Event::RuntimeStopped { op }
+            | Event::RuntimeStopped { op, .. }
             | Event::OwnerReleased { op, .. } => (*op, None),
             Event::SuccessorAdopted { op, result } => (*op, Some(result.is_ok())),
             Event::TimerFired {
@@ -3323,9 +3334,9 @@ impl Actor {
         let mut events = VecDeque::from([first]);
         while let Some(event) = events.pop_front() {
             self.close_handoff_phase(&event);
-            if let Event::RuntimeStopped { op }
-            | Event::RuntimeStopFailed { op }
-            | Event::RuntimeStopCancelled { op } = &event
+            if let Event::RuntimeStopped { op, .. }
+            | Event::RuntimeStopFailed { op, .. }
+            | Event::RuntimeStopCancelled { op, .. } = &event
             {
                 self.eviction_abandons.remove(op);
             }
@@ -4127,6 +4138,7 @@ impl Actor {
                     | Channel::Service
                     | Channel::CellRpc
                     | Channel::R2
+                    | Channel::Cache
                     | Channel::Tcp
                     | Channel::Queue
                     | Channel::Sync => {
@@ -4168,20 +4180,23 @@ impl Actor {
                                 "generation_swap_out_retry"
                             },
                             None,
-                            move || {
+                            move |left| {
                                 let runtime = runtime.clone();
                                 let cell = released.clone();
                                 async move {
                                     if is_park {
-                                        runtime.park_cell(&cell, epoch).await
+                                        runtime.park_cell(&cell, epoch, &left).await
                                     } else {
-                                        runtime.swap_out_cell(&cell, epoch).await
+                                        runtime.swap_out_cell(&cell, epoch, &left).await
                                     }
                                 }
                             },
                         ));
                     } else {
-                        immediate.push_back(Event::RuntimeStopped { op });
+                        immediate.push_back(Event::RuntimeStopped {
+                            op,
+                            written: cello_logic::Written::Nothing,
+                        });
                     }
                 } else {
                     let evicting = matches!(cause, StopCause::Evict { .. });
@@ -4237,15 +4252,20 @@ impl Actor {
                             epoch,
                             "stop_runtime_retry",
                             deadline_mono_ms,
-                            move || {
+                            move |left| {
                                 let runtime = runtime.clone();
                                 let cell = released.clone();
                                 let stop_mode = stop_mode.clone();
-                                async move { runtime.stop_cell(&cell, epoch, stop_mode).await }
+                                async move {
+                                    runtime.stop_cell(&cell, epoch, stop_mode, &left).await
+                                }
                             },
                         ));
                     } else {
-                        immediate.push_back(Event::RuntimeStopped { op });
+                        immediate.push_back(Event::RuntimeStopped {
+                            op,
+                            written: cello_logic::Written::Nothing,
+                        });
                     }
                 }
             }

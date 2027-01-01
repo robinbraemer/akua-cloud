@@ -15,7 +15,7 @@ use cello_logic::{
     on_event, pressure, CasGuard, CasOutcome, Channel, Config, Effect, Event, Failure,
     LeaseCasOutcome, LocalCell, NodeLeaseRecord, NodeLeaseSpec, OwnerRecord, OwnershipOnEvict,
     Probe, ProofSource, RequestError, RestoreOutcome, State, Timer, WakeHintScope, WebSocketKind,
-    RUNTIME_START_DEADLINE_MS,
+    Written, RUNTIME_START_DEADLINE_MS,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -234,7 +234,10 @@ impl Shell {
                     },
                 }
             }
-            Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+            Effect::StopRuntime { op, .. } => Event::RuntimeStopped {
+                op,
+                written: Written::Nothing,
+            },
             Effect::Complete { .. }
             | Effect::Release { .. }
             | Effect::Halt { .. }
@@ -1027,6 +1030,52 @@ fn a_drain_refuses_a_policy_eviction_past_its_release_ceiling() {
     }
     assert_eq!(shell.state.handoffs_in_flight(), 2);
     shell.state.validate().expect("state invariant");
+}
+
+/// What was already under way when a drain begins can be more than a drain may
+/// start. It is let through, and the drain starts nothing until it is less.
+#[test]
+fn a_drain_lets_more_evictions_finish_than_it_may_start() {
+    let config = Config {
+        max_releases: 1,
+        ..config(3)
+    };
+    let mut shell = Shell::with_config(
+        |effect| {
+            matches!(
+                effect,
+                Effect::EnsureDurable { .. } | Effect::AdoptReleased { .. }
+            )
+        },
+        config,
+    );
+    shell.start();
+    for (request, cell) in [(1, "a"), (2, "b"), (3, "c")] {
+        shell.serve(request, cell);
+    }
+    for cell in ["a", "b"] {
+        shell.send(Event::Evict { cell: cell.into() });
+    }
+    shell.send(Event::ReleaseAll);
+    assert_eq!(shell.state.handoffs_in_flight(), 2);
+    // Each one that ends makes room for the next only below the limit.
+    let mut most = 2;
+    while !shell.held.is_empty() {
+        let event = match shell.held.remove(0) {
+            Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
+            Effect::AdoptReleased { op, .. } => Event::SuccessorAdopted {
+                op,
+                result: Err(Failure::Definite),
+            },
+            effect => unreachable!("{effect:?}"),
+        };
+        shell.send(event);
+        let now = shell.state.handoffs_in_flight();
+        assert!(now <= most.max(1), "{now} after {most}");
+        most = now;
+    }
+    assert_eq!(most, 0);
+    assert!(shell.state.residents().is_empty());
 }
 
 /// Shed a cell, then let a peer claim its record before the release
@@ -2700,7 +2749,10 @@ fn a_failed_start_closes_the_database_its_restore_opened() {
     let Some(Effect::StopRuntime { op, .. }) = shell.held.pop() else {
         panic!("expected the cleanup stop: {:?}", shell.held);
     };
-    shell.send(Event::RuntimeStopped { op });
+    shell.send(Event::RuntimeStopped {
+        op,
+        written: Written::Nothing,
+    });
     assert!(
         !matches!(
             shell.state.phase("c"),
@@ -2808,6 +2860,77 @@ fn a_reset_does_not_wait_for_a_running_request() {
             .any(|effect| matches!(effect, Effect::StartRuntime { cell, .. } if cell == "c")),
         "{effects:?}"
     );
+}
+
+/// A runtime can leave writes that no output names, for example those a handler
+/// made after its answer. The next runtime reads them, so what it answers waits
+/// for a proof, although it wrote nothing. An eviction that failed or was called
+/// off leaves the database open just as a restart does. After a runtime that
+/// wrote nothing, nobody waits.
+#[test]
+fn a_reader_after_a_restart_waits_for_what_the_last_runtime_left_unproven() {
+    let all = [Written::Nothing, Written::UpTo(7), Written::Unknown];
+    for (why, written) in (0..4).flat_map(|why| all.map(|written| (why, written))) {
+        let mut shell = Shell::new(2, |effect| {
+            matches!(
+                effect,
+                Effect::AwaitDurable { .. } | Effect::StopRuntime { .. }
+            )
+        });
+        shell.start();
+        shell.serve(1, "c");
+        let cell = "c".into();
+        shell.send(match why {
+            0 | 1 => Event::RestartRuntime {
+                cell,
+                now: why == 0,
+            },
+            _ => Event::Evict { cell },
+        });
+        let Some(Effect::StopRuntime { op, .. }) = shell.held.pop() else {
+            panic!("expected the stop: {:?}", shell.held);
+        };
+        shell.send(match why {
+            0 | 1 => Event::RuntimeStopped { op, written },
+            2 => Event::RuntimeStopFailed { op, written },
+            _ => Event::RuntimeStopCancelled { op, written },
+        });
+        let mut read = |request| {
+            shell.send(Event::RequestAt {
+                request,
+                cell: "c".into(),
+                now_mono_ms: MONO_MS,
+            });
+            let released = |effects: &[Effect]| {
+                effects.iter().any(|effect| {
+                    matches!(effect, Effect::Release { request: r, result: Ok(()), .. } if *r == request)
+                })
+            };
+            let effects = shell.send(Event::OutputAt {
+                request,
+                channel: Channel::Response,
+                position: None,
+                observed: None,
+                epoch: None,
+                now_mono_ms: MONO_MS,
+            });
+            let at_once = released(&effects);
+            if let Some(Effect::AwaitDurable { op, position, .. }) = shell.held.pop() {
+                let effects = shell.send(Event::DurableReached {
+                    op,
+                    result: Ok(position),
+                    source: cello_logic::ProofSource::Fleet,
+                });
+                assert!(released(&effects), "{effects:?}");
+            }
+            shell.send(Event::ActivityFinished { request });
+            at_once
+        };
+        let nothing = written == Written::Nothing;
+        assert_eq!(read(2), nothing, "the first one, {why}, {written:?}");
+        assert!(read(3), "one proof is enough");
+        shell.state.validate().expect("state invariant");
+    }
 }
 
 /// A latched node's cut landed while a cell was still on its way in, and

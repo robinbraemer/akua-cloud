@@ -1489,7 +1489,7 @@ Object.defineProperty(globalThis.console, Symbol.toStringTag, {
 // a fetched response's body. An ordinary JavaScript stream uploads through a
 // fresh host stream the pump below feeds, with backpressure from the receiver
 // instead of the old byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+const __subrequestBody = (req, absent = false) => {
   // `body === null` is the Request's own statement that none was supplied
   // (#142): a bodyless POST must cross as an absent body, not as the empty
   // stream it used to carry, or the target sees a present zero-length body.
@@ -1768,9 +1768,6 @@ const __fetchRequest = (input, init) => {
   } };
 };
 const __fetchImpl = async (input, init, chainDeadline) => {
-  // Whose section this call belongs to: a nested section that is still open
-  // when the response arrives holds the response until it drains (#268).
-  const hold = __captureNestedHold();
   const rawUrl = typeof input === "string" ? input : input?.url;
   // A data: URL never builds a Request: adoption stays a standalone single
   // [[Get]] with no constructor to disagree with (#339).
@@ -1778,9 +1775,11 @@ const __fetchImpl = async (input, init, chainDeadline) => {
     const adoptsBody = __fetchAdoptsBody(input, init);
     const usedBefore = adoptsBody && input.bodyUsed;
     if (adoptsBody) __fetchTakeBody(input, usedBefore);
-    // Even a data: URL waits: workerd holds every subrequest completion
-    // while a deeper section is open, not just network ones (#268). With
-    // nothing open the response returns directly, free of extra awaits.
+    // No host operation carries this answer, so it waits for the open deeper
+    // sections here: workerd holds every subrequest completion, not just
+    // network ones (#268). With nothing open the response returns directly,
+    // free of extra awaits.
+    const hold = __captureNestedHold();
     if (hold === undefined) return __dataUrlResponse(rawUrl);
     const response = await __dataUrlResponse(rawUrl);
     await __holdNestedSections(hold);
@@ -1791,16 +1790,7 @@ const __fetchImpl = async (input, init, chainDeadline) => {
   // `fetch(url, { headers: { Upgrade: "websocket" } })` is the other way
   // Cloudflare opens an outbound socket, and the one most examples use.
   if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
-    // Like every other completion, the upgrade waits for open deeper
-    // sections on resolve and reject alike (#268).
-    try {
-      const upgraded = await __fetchWebSocketUpgrade(req);
-      if (hold !== undefined) await __holdNestedSections(hold);
-      return upgraded;
-    } catch (error) {
-      if (hold !== undefined) await __holdNestedSections(hold);
-      throw error;
-    }
+    return __fetchWebSocketUpgrade(req);
   }
   // The caller's signal, never the incoming request's own.
   const signal = __requestState(req).signalForSubrequests;
@@ -1809,7 +1799,7 @@ const __fetchImpl = async (input, init, chainDeadline) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId, expectedLength, cancelUpload } = await __subrequestBody(
+  const { body, streamId, expectedLength, cancelUpload } = __subrequestBody(
     req, ["GET", "HEAD"].includes(req.method));
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
@@ -1842,10 +1832,6 @@ const __fetchImpl = async (input, init, chainDeadline) => {
       }, () => {}).catch(() => {});
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
-    // A nested section that is still open holds the response until it
-    // drains, the way it holds the enclosing body's timers (#268). An abort
-    // throws above and never reaches this wait.
-    if (hold !== undefined) await __holdNestedSections(hold);
   } catch (error) {
     // A dispatch that never answered leaves the pump parked on a write
     // nobody reads (`raw` stays unset): close its stream and cancel the
@@ -1853,11 +1839,8 @@ const __fetchImpl = async (input, init, chainDeadline) => {
     // already went out, and ending it would corrupt the send.
     if (raw === undefined && cancelUpload !== undefined) await cancelUpload();
     // An abort is the caller's reason, not a network error, so it skips
-    // every translation below -- and the hold above: the caller asked out.
+    // every translation below: the caller asked out.
     if (signal?.aborted && error === signal.reason) throw error;
-    // A failed subrequest waits the same way a response does: workerd holds
-    // the completion while a deeper section is open, then rejects (#268).
-    if (hold !== undefined) await __holdNestedSections(hold);
     // A tenant-egress refusal rejects as TypeError, the way workerd
     // surfaces a network failure. The marker comes from the host
     // (`egress::FETCH_REFUSAL_MARKER`); only the detail crosses to JS.

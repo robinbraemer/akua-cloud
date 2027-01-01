@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // ---- Workflows ----------------------------------------------------------
 // A workflow instance is one cell of the runtime-supplied `__Workflow` class,
 // named `<workflow_name>/<instance_id>` through getByName, so it inherits
@@ -3090,18 +3091,12 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         seen.add(key);
       }
       __sockets.set(state.id, this);
-      // Whose section this dial belongs to: a nested section that is still
-      // open holds the open/error dispatch until it drains, like every
-      // other subrequest completion, resolve and reject alike (#268).
-      const hold = __captureNestedHold();
-      const held = (dispatch) => hold === undefined ? dispatch :
-        (...args) => { __holdNestedSections(hold).then(() => dispatch(...args)); };
       __ws_policy(state.id, state.allowHalfOpen);
       const connection = __ws_connect(
         state.id, scope, requestedUrl, JSON.stringify(requested));
       __registerWaitUntil(connection);
       if (state.polled) this.#startPump();
-      connection.then(held((protocol) => {
+      connection.then((protocol) => {
         if (state.released) {
           // The dial resolved after close() cancelled it. workerd never
           // opens a cancelled dial: it settles with error and close.
@@ -3111,7 +3106,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         }
         if (!state.connecting) return;
         this.#open(protocol);
-      }), held((error) => {
+      }, (error) => {
         if (state.released) {
           this.#dispatchClose(1006, __WS_FAILED_CLOSE_REASON, false, true);
           return;
@@ -3129,7 +3124,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         });
         __cello.$$trustEvent(event);
         this.dispatchEvent(event);
-      }));
+      });
     }
   }
   #open(protocol) {

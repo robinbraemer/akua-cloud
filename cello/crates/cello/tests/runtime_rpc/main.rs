@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 #![allow(clippy::disallowed_methods)]
 
 #[allow(dead_code)]
@@ -7,6 +8,7 @@ mod common;
 mod abort_drain_conformance;
 mod abort_timeout_conformance;
 mod abort_timer_conformance;
+mod app_ends_server_conformance;
 mod array_buffer_cap_conformance;
 mod background_timers_conformance;
 mod continuation_resume_conformance;

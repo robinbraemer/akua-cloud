@@ -1849,12 +1849,7 @@ const __stubOp = (meta, path, args, token = 0) => {
     // section re-enters it; everything else queues, and a section
     // that failed refuses what queued.
     const cell = entry.scope;
-    if (cell !== undefined) {
-      const block = __cellBlocks.get(cell);
-      if (block !== undefined && (entry.section === null ||
-          entry.section !== block.holder))
-        await __gate_wait(cell);
-    }
+    if (cell !== undefined) await __enterFromOutside(cell, entry.section);
     const reply = await __ctxRun(runCtx,
       () => __rpcRun(async () => {
         const decoded =

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): per-node Cache API store; put() takes a string chunk as its UTF-8 bytes (#128).
 // The Workers Cache API over a per-node in-memory store.
 //
@@ -167,6 +168,7 @@
       // the per-entry cap, settling like the host's own refusal.
       const body = await drainCapped(response);
       if (body === null) return;
+      await __cache_gate();
       // The host answers whether the response stuck -- directives,
       // staleness, or size can refuse it -- but put() resolves undefined
       // either way, as Cloudflare's does.
@@ -215,6 +217,7 @@
       refuseUnimplemented(args[1], "ignoreVary");
       const key = asKey(request);
       const ignoreMethod = args[1]?.ignoreMethod === true;
+      await __cache_gate();
       return __cache_delete(
         this.#namespace,
         key.url,

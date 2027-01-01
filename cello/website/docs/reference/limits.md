@@ -182,6 +182,20 @@ services, APIs, and Wrangler configuration.
 
 ## Cap memory per isolate
 
+- An isolate that reaches `CELLO_V8_HEAP_LIMIT_MB` is stopped and replaced.
+  The request that filled it fails with `Worker exceeded memory limit.`. Every
+  Durable Object in the isolate restarts with what it had committed, and its
+  running requests fail with `Durable Object's isolate exceeded its memory limit
+  and was reset.`, as on Cloudflare. An open transaction is rolled back.
+  Objects of one Worker can share an isolate, so an object that fills the heap
+  again and again also restarts its neighbours each time. Other Workers run on.
+- One builtin call stops only when it returns. Until then the heap grows with
+  its result: `JSON.parse` of a 90 MB text took the process to 3.3 GB and 24
+  seconds before the request failed (measured on an M-series Mac). Cap the body
+  size in the Worker, or read large input as a stream.
+- A Durable Object whose event exceeds `limits.cpu_ms` restarts as well, with
+  `Durable Object exceeded its CPU time limit and was reset.` for its other
+  running requests.
 - An isolate holds at most `CELLO_V8_EXTERNAL_LIMIT_MB` of `ArrayBuffer`
   memory: four times its V8 heap limit by default, 512 MiB with the default
   128 MiB heap. The budget covers the backing stores V8 allocates through the
@@ -220,7 +234,7 @@ services, APIs, and Wrangler configuration.
   allocating more`. A `structuredClone` of a plain buffer that the allocator
   refuses fails inside V8's deserializer with `Unable to deserialize cloned
   data`.
-- A refusal condemns the isolate the way a heap-limit hit does: it takes on
+- A refusal condemns the isolate without stopping it: it takes on
   no new hibernatable socket and no new SQL result set materializes, and it
   serves again once a collection finds both the heap and the budget under 75
   percent of their limits. Two kinds of refusal count as evidence: a refused
@@ -232,7 +246,7 @@ services, APIs, and Wrangler configuration.
   condemned too, after a rate-limited collection — so an isolate that merely
   asked for more than was free once, and dropped it, is not condemned. The
   isolate is not retired for memory it holds: the cell keeps serving on it at
-  reduced admission, exactly as it does after a heap-limit hit.
+  reduced admission.
 - A Queue batch is host bytes like any other, so an isolate at its budget
   refuses the batch before the consumer handler runs. The broker does not
   count that as a delivery by itself: it releases the lease and retries the

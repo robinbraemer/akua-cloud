@@ -493,6 +493,12 @@ struct Cell {
     /// begins, because positions belong to one runtime's connection, and a
     /// proof at another epoch covers nothing here.
     proven_position: Option<(Epoch, u64)>,
+    /// The epoch in which a runtime stopped after a write that no proof covers,
+    /// and left its database open for the next one. No output is left that
+    /// names the write. So the next output asks for a proof, also if its own
+    /// handler wrote nothing. Any proof of a later runtime clears it, because a
+    /// proof holds all that is committed when it is made.
+    unproven_since_stop: Option<Epoch>,
     /// Failed dead-owner log recovery cycles in the current episode.
     /// Reset when a recovery succeeds or the episode fails its cap, so
     /// a later episode starts with the full budget.
@@ -612,6 +618,19 @@ struct Cell {
 }
 
 impl Cell {
+    /// A runtime stopped, and the next one opens the same database at the same
+    /// epoch. That one serves what this one wrote, and cannot name it.
+    fn leaves_behind(&mut self, epoch: Epoch, written: Written) {
+        let proven = match written {
+            Written::Nothing => true,
+            Written::UpTo(written) => output_gate::covers(self.proven_position, epoch, written),
+            Written::Unknown => false,
+        };
+        if !proven {
+            self.unproven_since_stop = Some(epoch);
+        }
+    }
+
     /// True when this cell holds no active residency, ownership, alarm, or
     /// in-flight work and is indistinguishable from an absent entry in
     /// `State::cells`. Pruning these on `LoadSampled` prevents unbounded
@@ -744,6 +763,7 @@ impl Default for Cell {
         Self {
             phase: Phase::Inactive,
             proven_position: None,
+            unproven_since_stop: None,
             owner_log_recovery_attempts: 0,
             quiescing: false,
             requests: BTreeSet::new(),
@@ -819,6 +839,9 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// How many handoffs a drain may have in flight: `max_releases`, or what
+    /// is left of more that were under way when it began.
+    drain_ceiling: usize,
     /// Cells reserved at the shutdown or generation-swap quiesce boundary.
     /// The set is bounded by `max_releases`, so an actor event can promote an
     /// idle reservation without walking the complete resident table.
@@ -1043,6 +1066,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            drain_ceiling: 0,
             quiescing_cells: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
@@ -1525,10 +1549,10 @@ impl State {
             ));
         }
         let handoffs = self.handoffs_in_flight();
-        if self.draining && handoffs > self.config.max_releases {
+        if self.draining && handoffs > self.drain_ceiling {
             return Err(format!(
                 "handoffs {handoffs} exceeds release ceiling {}",
-                self.config.max_releases
+                self.drain_ceiling
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -5868,7 +5892,7 @@ impl State {
         });
     }
 
-    fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+    fn runtime_stopped(&mut self, op: OpId, written: Written, effects: &mut Vec<Effect>) {
         let Some(id) = self.take_cell_op(
             op,
             |cell| matches!(cell.phase, Phase::Cleaning { op: current, .. } if current == op),
@@ -5883,6 +5907,9 @@ impl State {
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
+        if matches!(cause, StopCause::Swap | StopCause::Park) {
+            cell.leaves_behind(epoch, written);
+        }
         if matches!(cause, StopCause::Evict { .. }) {
             // The stop completed even when waiting demand immediately starts
             // a new runtime. Its callers await this operation, not absence
@@ -5971,15 +5998,6 @@ impl State {
                 };
                 self.admit_or_queue_activation(&id, &mut cell, start, effects);
             }
-            // The node began leaving while the cell was between isolates.
-            // Started again it would only be one more resident for the
-            // drain to evict; dormant, the drain releases its record like
-            // any other.
-            StopCause::Swap if self.draining => {
-                self.probe(Probe::SwapStopWhileDraining);
-                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
-                self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
-            }
             // The swap's second half: the same epoch, the same owner record,
             // the same replica, a new isolate. `Starting` without `Restore`
             // is deliberate — the database is open on disk and the LTX
@@ -6033,7 +6051,13 @@ impl State {
     /// the cell again instead of stopping it on every sample. Without this a
     /// cell whose final proof stalled retried every 10 s without end and
     /// answered nobody (the 2026-09-03 whale runs).
-    fn runtime_stop_failed(&mut self, op: OpId, error: EvictError, effects: &mut Vec<Effect>) {
+    fn runtime_stop_failed(
+        &mut self,
+        op: OpId,
+        written: Written,
+        error: EvictError,
+        effects: &mut Vec<Effect>,
+    ) {
         let Some(id) = self.take_cell_op(
             op,
             |cell| matches!(cell.phase, Phase::Cleaning { op: current, .. } if current == op),
@@ -6070,6 +6094,8 @@ impl State {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::Start(epoch), effects);
             }
         } else {
+            // A parked cell had no runtime here. What its last one left is known.
+            cell.leaves_behind(epoch, written);
             let next = self.cell_op(&id);
             cell.swapping = true;
             set_phase(
@@ -6481,6 +6507,18 @@ impl State {
     /// bound exists to prevent, and trips the `validate` ceiling besides.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
         self.draining = true;
+        // A cell that waited for its next isolate leaves instead, like any
+        // other. Kept as a swap it would hold a handoff slot that nobody
+        // counted, and wait for work that only the drain cancels.
+        for cell in self.cells.values_mut().filter(|cell| cell.swapping) {
+            if std::mem::take(&mut cell.quiescing) {
+                cell.swapping = false;
+                cell.swap_cancelled = false;
+            }
+        }
+        let cells = &self.cells;
+        self.quiescing_cells.retain(|id| cells[id].quiescing);
+        self.drain_ceiling = usize::MAX;
         self.pump_release(effects);
     }
 
@@ -6551,6 +6589,8 @@ impl State {
         if !self.draining {
             return;
         }
+        let ceiling = self.config.max_releases.max(self.handoffs_in_flight());
+        self.drain_ceiling = self.drain_ceiling.min(ceiling);
         // A reserved cell can become idle on any event. Promote it into the
         // ordinary eviction state without spending another handoff permit.
         let quiescing: Vec<CellId> = self.quiescing_cells.iter().cloned().collect();
@@ -8195,14 +8235,16 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             result.map_err(|_| EvictFailure::Durability),
             &mut effects,
         ),
-        Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
-        Event::RuntimeStopFailed { op } => state.runtime_stop_failed(
+        Event::RuntimeStopped { op, written } => state.runtime_stopped(op, written, &mut effects),
+        Event::RuntimeStopFailed { op, written } => state.runtime_stop_failed(
             op,
+            written,
             EvictError::Failed(EvictFailure::RuntimeStop),
             &mut effects,
         ),
-        Event::RuntimeStopCancelled { op } => state.runtime_stop_failed(
+        Event::RuntimeStopCancelled { op, written } => state.runtime_stop_failed(
             op,
+            written,
             EvictError::Cancelled(EvictCancellation::Activity),
             &mut effects,
         ),
@@ -8350,11 +8392,11 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
         }
         _ => {}
     }
-    // A proof covers positions of one runtime: the next runtime opens a new
-    // connection whose positions start over, at the same epoch after a
-    // generation swap. Every residency starts with no proof on record, so a
-    // stale one cannot cover a new runtime's commit; a residency that kept
-    // its runtime, as one a failed eviction returns to, proves once more.
+    // Every residency starts with no proof on record. That alone does not keep
+    // an old proof from covering a new runtime's commit: after a generation
+    // swap the epoch is the same, and a proof asked for before it can arrive
+    // now. So the host never names a position twice: the next runtime's
+    // positions begin above every one the last runtime had.
     if matches!(&phase, Phase::Resident { .. }) {
         cell.proven_position = None;
     }

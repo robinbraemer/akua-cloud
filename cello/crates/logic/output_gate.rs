@@ -618,7 +618,7 @@ impl State {
 
 /// Whether a proof up to a position of one epoch says anything about
 /// `observed` at `epoch`.
-fn covers(proven: Option<(Epoch, u64)>, epoch: Epoch, observed: u64) -> bool {
+pub fn covers(proven: Option<(Epoch, u64)>, epoch: Epoch, observed: u64) -> bool {
     proven.is_some_and(|(proven_at, proven)| proven_at == epoch && proven >= observed)
 }
 

@@ -60,6 +60,7 @@ M crates/cello/src/runtime/stub_table.rs
 M crates/cello/src/store/bucket/mod.rs
 M crates/cello/src/store/local_store.rs
 M crates/cello/src/store/storage/mod.rs
+M crates/cello/src/store/storage/tests.rs
 M crates/cello/src/wake/format.rs
 M crates/cello/tests/common/mod.rs
 M crates/cello/tests/fetch_streams/fetch_streaming_upload_conformance.rs

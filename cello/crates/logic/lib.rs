@@ -51,6 +51,7 @@ pub mod sweep;
 pub mod wake;
 
 mod types;
+pub use output_gate::covers;
 pub use probe::Probe;
 pub use types::*;
 

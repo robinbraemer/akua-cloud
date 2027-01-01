@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 use super::*;
 
 #[cfg(test)]
@@ -2747,5 +2748,380 @@ mod defensive_mode_tests {
         db.exec("UPDATE u SET v = 'b' WHERE id = 1");
         db.exec("CREATE VIRTUAL TABLE v USING vec0(embedding float[3])");
         db.exec("INSERT INTO v (rowid, embedding) VALUES (1, '[1.0, 2.0, 3.0]')");
+    }
+}
+
+/// The core releases an output whose position an earlier proof covers. It gets
+/// that position as a number, so nothing in the core can notice a wrong one.
+/// Here the real functions name the positions, over a real database, in any
+/// order of what an object does with its storage.
+#[cfg(test)]
+mod position_tests {
+    use super::d1_test_db::TestDb;
+    use super::*;
+    use proptest::prelude::*;
+
+    const EPOCH: u64 = 1;
+
+    /// Fails, and takes the whole transaction back: 1 is there from the start.
+    const ENDS_THE_TRANSACTION: &str = "INSERT OR ROLLBACK INTO u VALUES (1)";
+
+    /// What leaves the object, each with its own way to name its position.
+    #[derive(Clone, Copy, Debug)]
+    enum Output {
+        /// An answer, or anything a handler sends while it runs.
+        Any,
+        /// `storage.sync()`.
+        Sync,
+        /// A read-only effect of a facet, with the sample its parent took.
+        Facet,
+        /// `storage.sync()` in a facet, which names the parent's position too.
+        FacetSync,
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// One of two events that overlap starts anew.
+        Start(usize),
+        Put(u8),
+        PutMany(u8),
+        Delete(u8),
+        Sql(&'static str),
+        SetAlarm(u8),
+        DeleteAlarm,
+        DeleteAll,
+        DeleteFacet,
+        Begin,
+        Commit,
+        Rollback,
+        /// Something one of the two events sends.
+        Output(usize, Output),
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        let sql = prop::sample::select(vec![
+            "CREATE TABLE IF NOT EXISTS t (v)",
+            "DROP TABLE IF EXISTS t",
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+            "UPDATE t SET v = v + 1",
+            "DELETE FROM t",
+            "SELECT * FROM t",
+            "ALTER TABLE t ADD COLUMN w",
+            "CREATE INDEX IF NOT EXISTS i ON t (v)",
+            "DROP INDEX IF EXISTS i",
+            "CREATE VIRTUAL TABLE IF NOT EXISTS f USING fts5(b)",
+            "INSERT INTO f VALUES ('a')",
+            "ANALYZE",
+            "PRAGMA optimize",
+        ]);
+        let rare_sql = prop::sample::select(vec![
+            "CREATE TRIGGER IF NOT EXISTS no BEFORE INSERT ON t BEGIN SELECT RAISE(ROLLBACK, 'no'); END",
+            "DROP TRIGGER IF EXISTS no",
+            "INSERT OR FAIL INTO u VALUES (7), (8), (7)",
+            "INSERT OR IGNORE INTO u VALUES (1)",
+            "INSERT INTO u VALUES (2) ON CONFLICT DO NOTHING",
+            "INSERT OR REPLACE INTO u VALUES (1)",
+            "CREATE TABLE IF NOT EXISTS n (id INTEGER PRIMARY KEY AUTOINCREMENT, v UNIQUE)",
+            "INSERT OR IGNORE INTO n (v) VALUES (1)",
+            "INSERT INTO n (v) VALUES (random()) RETURNING id",
+            "DELETE FROM n",
+            "UPDATE sqlite_sequence SET seq = seq + 1",
+            "CREATE TABLE IF NOT EXISTS w (a PRIMARY KEY, b) WITHOUT ROWID",
+            "INSERT OR REPLACE INTO w VALUES (1, random())",
+            "DELETE FROM w",
+            "CREATE TABLE IF NOT EXISTS log (x)",
+            "CREATE TRIGGER IF NOT EXISTS quiet BEFORE INSERT ON w BEGIN INSERT INTO log VALUES (random()); SELECT RAISE(IGNORE); END",
+            "DROP TRIGGER IF EXISTS quiet",
+            "CREATE VIEW IF NOT EXISTS s AS SELECT 1 AS a",
+            "CREATE TRIGGER IF NOT EXISTS via INSTEAD OF INSERT ON s BEGIN INSERT INTO log VALUES (random()); END",
+            "INSERT INTO s VALUES (1)",
+            "CREATE TABLE IF NOT EXISTS parent (id INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS child (p REFERENCES parent ON DELETE CASCADE); INSERT OR IGNORE INTO parent VALUES (1); INSERT INTO child VALUES (1), (1);",
+            "DELETE FROM parent",
+            "CREATE TABLE IF NOT EXISTS copy AS SELECT * FROM log",
+            "INSERT INTO log SELECT * FROM log LIMIT 5",
+            "DROP TABLE IF EXISTS copy",
+            "ALTER TABLE u RENAME TO u2",
+            "ALTER TABLE u2 RENAME TO u",
+            "REINDEX",
+            "INSERT INTO f(f) VALUES('rebuild')",
+            "INSERT INTO f(f) VALUES('optimize')",
+            "PRAGMA defer_foreign_keys=ON",
+        ]);
+        let output = prop::sample::select(vec![
+            Output::Any,
+            Output::Any,
+            Output::Sync,
+            Output::Facet,
+            Output::FacetSync,
+        ]);
+        let step = prop_oneof![
+            1 => (0..2usize).prop_map(Step::Start),
+            3 => (0..3u8).prop_map(Step::Put),
+            1 => (0..3u8).prop_map(Step::PutMany),
+            1 => (0..3u8).prop_map(Step::Delete),
+            3 => sql.prop_map(Step::Sql),
+            3 => rare_sql.prop_map(Step::Sql),
+            1 => Just(Step::Sql(ENDS_THE_TRANSACTION)),
+            1 => (1..3u8).prop_map(Step::SetAlarm),
+            1 => Just(Step::DeleteAlarm),
+            1 => Just(Step::DeleteAll),
+            1 => Just(Step::DeleteFacet),
+            3 => Just(Step::Begin),
+            2 => Just(Step::Commit),
+            1 => Just(Step::Rollback),
+            6 => (0..2usize, output).prop_map(|(event, output)| Step::Output(event, output)),
+        ];
+        prop::collection::vec(step, 1..40)
+    }
+
+    struct Object {
+        db: TestDb,
+        /// Sees only what is committed.
+        reader: Connection,
+        starts: [Option<u64>; 2],
+        /// How many transactions are open, one in the other.
+        open: usize,
+        /// SQLite ended a transaction that the object still took for open. What
+        /// ends it after that fails, and the object is reset.
+        reset: bool,
+        written: u32,
+        proven: Option<(u64, u64)>,
+        durable: String,
+    }
+
+    impl Object {
+        fn open() -> Self {
+            let db = TestDb::open("position");
+            sql_exec(&db.scope, "CREATE TABLE u (v UNIQUE)", &[]).expect("create");
+            sql_exec(&db.scope, "INSERT INTO u VALUES (1)", &[]).expect("insert");
+            let reader = Connection::open(db.path()).expect("second connection");
+            let starts = [event_start_position(&db.scope); 2];
+            let mut object = Self {
+                db,
+                reader,
+                starts,
+                open: 0,
+                reset: false,
+                written: 0,
+                proven: None,
+                durable: String::new(),
+            };
+            // What opening the object writes itself promises nothing to anyone.
+            object.durable = object.committed();
+            object
+        }
+
+        /// Everything a crash of a fully proven object would leave, without two
+        /// things that SQLite changes and does not count. Whoever misses the
+        /// statistics of `ANALYZE` computes them again. And an ignored insert
+        /// can take a number of `AUTOINCREMENT`, which no row ever had.
+        fn committed(&self) -> String {
+            let read = |sql: &str| -> Vec<String> {
+                let mut statement = self.reader.prepare(sql).expect("prepare");
+                let columns = statement.column_count();
+                let rows = statement.query_map([], |row| {
+                    (0..columns)
+                        .map(|column| {
+                            Ok(match row.get_ref(column)? {
+                                rusqlite::types::ValueRef::Text(text) => {
+                                    String::from_utf8_lossy(text).into_owned()
+                                }
+                                value => format!("{value:?}"),
+                            })
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map(|row| row.join(","))
+                });
+                rows.expect("query").map(|row| row.expect("row")).collect()
+            };
+            let mut state = read("SELECT name, sql FROM sqlite_schema ORDER BY name");
+            let tables = read(
+                "SELECT name FROM sqlite_schema
+                 WHERE type='table' AND name NOT LIKE 'sqlite_stat%'
+                     AND name != 'sqlite_sequence' ORDER BY name",
+            );
+            for table in tables {
+                state.push(format!("{table}:"));
+                state.extend(read(&format!("SELECT * FROM \"{table}\"")));
+            }
+            state.join("\n")
+        }
+
+        fn control(&mut self, action: &str) {
+            let nested = match action {
+                "start" => self.open > 0,
+                _ => self.open > 1,
+            };
+            let level = if action == "start" {
+                self.open
+            } else {
+                self.open - 1
+            };
+            let savepoint = format!("cells_tx_{level}");
+            if let Err(error) = transaction_control(&self.db.scope, action, nested, &savepoint) {
+                assert!(!self.in_transaction(), "{action}: {error}");
+                self.reset = true;
+            }
+            self.open = if action == "start" {
+                self.open + 1
+            } else {
+                self.open - 1
+            };
+        }
+
+        fn in_transaction(&self) -> bool {
+            let sample = sync_sample(&self.db.scope).expect("sample");
+            sample.expect("open").in_transaction
+        }
+
+        /// What fails in this state changes nothing, and the steps after it count.
+        fn step(&mut self, step: &Step) {
+            self.written += 1;
+            let value = self.written.to_le_bytes();
+            let scope = self.db.scope.clone();
+            match step {
+                Step::Start(event) => self.starts[*event] = event_start_position(&scope),
+                Step::Put(key) => drop(put_serialized(&scope, &key.to_string(), &value)),
+                Step::PutMany(count) => {
+                    let entry = |key: u8| (key.to_string(), value.to_vec());
+                    let _ =
+                        put_many_serialized(&scope, &(0..*count).map(entry).collect::<Vec<_>>());
+                }
+                Step::Delete(key) => drop(delete(&scope, &key.to_string())),
+                Step::Sql(sql) => {
+                    if let Err(error) = sql_exec(&scope, sql, &[]) {
+                        assert!(!error.contains("Multiple statements"), "{sql}: {error}");
+                    }
+                }
+                Step::SetAlarm(at) => drop(set_alarm(&scope, i64::from(*at))),
+                Step::DeleteAlarm => drop(delete_alarm(&scope)),
+                Step::DeleteAll => drop(delete_all_with_alarm(&scope, true)),
+                Step::DeleteFacet => drop(delete_facet(&scope, "facet")),
+                Step::Begin if self.open < 3 => self.control("start"),
+                Step::Commit if self.open > 0 => self.control("commit"),
+                Step::Rollback if self.open > 0 => self.control("rollback"),
+                Step::Begin | Step::Commit | Step::Rollback => {}
+                Step::Output(event, output) => self.output(*event, *output),
+            }
+        }
+
+        fn output(&mut self, event: usize, output: Output) {
+            let scope = &self.db.scope;
+            let position = match output {
+                Output::Any => {
+                    let (wrote, observed) =
+                        crate::js::gate_positions(scope, self.starts[event]).expect("positions");
+                    wrote.or(observed)
+                }
+                Output::Sync => {
+                    let sample = sync_sample(scope).expect("sample").expect("open");
+                    assert!(self.open > 0 || !sample.in_transaction);
+                    if sample.in_transaction {
+                        return; // `sync()` rejects.
+                    }
+                    Some(sample.position)
+                }
+                Output::Facet | Output::FacetSync => {
+                    let root = storage_identity(scope).expect("identity").expect("open");
+                    match output {
+                        Output::FacetSync => Some(root.root_position),
+                        _ => root.root_observed,
+                    }
+                }
+            };
+            let committed = self.committed();
+            // The core: a covered position is released, any other one waits for
+            // a proof, and a proof holds what is committed when it is made.
+            if let Some(position) = position {
+                if !cello_logic::covers(self.proven, EPOCH, position) {
+                    self.durable.clone_from(&committed);
+                    let proven = self.proven.map_or(0, |(_, proven)| proven);
+                    self.proven = Some((EPOCH, proven.max(position)));
+                }
+            }
+            assert_eq!(
+                self.durable, committed,
+                "{output:?} leaves at {position:?} before all that is committed is durable"
+            );
+        }
+    }
+
+    fn run(steps: &[Step]) {
+        let mut object = Object::open();
+        for step in steps {
+            object.step(step);
+            if object.reset {
+                return;
+            }
+        }
+        while object.open > 0 && !object.reset {
+            object.control("commit");
+        }
+        for output in [Output::Sync, Output::Any, Output::Facet, Output::FacetSync] {
+            object.step(&Step::Put(0));
+            object.step(&Step::Output(0, output));
+        }
+    }
+
+    #[test]
+    fn sync_waits_for_a_single_row() {
+        run(&[
+            Step::Put(0),
+            Step::Output(0, Output::Any),
+            Step::Put(0),
+            Step::Output(0, Output::Sync),
+        ]);
+    }
+
+    #[test]
+    fn delete_all_is_proven() {
+        run(&[
+            Step::Put(0),
+            Step::Output(0, Output::Any),
+            Step::DeleteAll,
+            Step::Output(0, Output::Any),
+        ]);
+    }
+
+    /// The proof made while the transaction is open does not hold its rows.
+    #[test]
+    fn a_transaction_is_proven_after_it_commits() {
+        run(&[
+            Step::Put(0),
+            Step::Output(0, Output::Any),
+            Step::Begin,
+            Step::Put(0),
+            Step::Output(0, Output::Any),
+            Step::Commit,
+            Step::Output(0, Output::Any),
+        ]);
+    }
+
+    /// The savepoint begins a transaction here, and not the one around it.
+    #[test]
+    fn a_savepoint_after_sqlite_ended_the_transaction_begins_anew() {
+        run(&[
+            Step::Output(0, Output::Sync),
+            Step::Begin,
+            Step::Sql(ENDS_THE_TRANSACTION),
+            Step::Put(0),
+            Step::Begin,
+            Step::Output(0, Output::Any),
+        ]);
+    }
+
+    proptest! {
+        // `PROPTEST_CASES` asks for more.
+        #![proptest_config(ProptestConfig {
+            cases: ProptestConfig::default().cases.max(4_000),
+            failure_persistence: None,
+            ..Default::default()
+        })]
+
+        #[test]
+        fn nothing_leaves_before_what_is_committed_is_durable(steps in steps()) {
+            run(&steps);
+        }
     }
 }

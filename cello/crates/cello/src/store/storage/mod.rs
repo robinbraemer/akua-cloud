@@ -37,12 +37,8 @@ pub(crate) fn alarm_snapshot(scope: &str) -> anyhow::Result<cello_logic::wake::A
             alarm_state(scope).map(|(at_ms, _)| at_ms),
         ));
     }
-    with(scope, |c| {
-        wake_record::snapshot(
-            c,
-            scope,
-            total_changes(c) + data_version(c) + schema_version(c),
-        )
+    with_cell(scope, |cell| {
+        wake_record::snapshot(&cell.connection, scope, position(scope, cell))
     })
     .context("wake snapshot has no open cell")?
 }
@@ -114,6 +110,8 @@ struct OpenCell {
     /// read-only answer reports what it observed only above it, and a reader
     /// on a cell no handler has written asks for no proof.
     published_position: Option<u64>,
+    /// The position when the open transaction began, see [`position`].
+    transaction_position: u64,
 }
 
 enum StorageBacking {
@@ -179,8 +177,8 @@ pub(crate) struct RootGate {
     pub observed: Option<u64>,
 }
 
-/// A cached `PRAGMA schema_version`, and the two things that can invalidate
-/// it.
+/// A cached `PRAGMA schema_version` plus `PRAGMA data_version`, and the two
+/// things that can invalidate it.
 ///
 /// The pragma is a real query: it takes a shared pager lock, which is an
 /// `fcntl` on the database file. `write_position` samples it twice per cell
@@ -194,8 +192,7 @@ pub(crate) struct RootGate {
 /// reuse the last value. Both counters are cheap: one atomic load and one
 /// `sqlite3_total_changes64` call, neither of which touches the file.
 struct SchemaCookie {
-    cookie: u64,
-    data_version: u64,
+    versions: u64,
     changes: u64,
     prepares: u64,
 }
@@ -735,10 +732,9 @@ fn allowed_sql_pragma(name: &str, value: Option<&str>) -> bool {
 
 fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
     use rusqlite::hooks::{AuthAction, Authorization};
-    if SQL_AUTHORIZER_DISABLED.with(|depth| depth.get() > 0) {
-        return Authorization::Allow;
-    }
-
+    // Counted before anything is allowed: cello's own statements move the
+    // cookie too, and the DDL of `deleteAll()` changes no counted row.
+    //
     // Only DDL/schema-capable actions can move SQLite's `schema_version`;
     // skipping SELECT/INSERT/UPDATE/DELETE prepares avoids cross-cell
     // `SchemaCookie` cache invalidations on warm reads.
@@ -770,6 +766,9 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
             | AuthAction::Unknown { .. }
     ) {
         SQL_PREPARES.fetch_add(1, Ordering::Relaxed);
+    }
+    if SQL_AUTHORIZER_DISABLED.with(|depth| depth.get() > 0) {
+        return Authorization::Allow;
     }
 
     let prohibited = match context.action {
@@ -1125,6 +1124,7 @@ fn finish_open(
                 sql_boolean_text: compat.sql_boolean_text,
                 backing,
                 published_position: None,
+                transaction_position: 0,
             },
         )
     });
@@ -1171,7 +1171,11 @@ pub fn close(scope: &str) {
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
-    dbs(|d| d.borrow().get(scope).map(|cell| f(&cell.connection)))
+    with_cell(scope, |cell| f(&cell.connection))
+}
+
+fn with_cell<T>(scope: &str, f: impl FnOnce(&OpenCell) -> T) -> Option<T> {
+    dbs(|d| d.borrow().get(scope).map(f))
 }
 
 fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
@@ -1900,26 +1904,6 @@ fn has_uncommitted_write(connection: &Connection) -> bool {
     }
 }
 
-/// The schema cookie, which every DDL statement increments. `total_changes`
-/// counts only row changes, so a handler whose sole mutation is `deleteAll()`
-/// (a `DROP TABLE` sweep) or user DDL would otherwise look read-only to the
-/// output gate and be acknowledged with no durability proof — workerd
-/// explicitly forces confirmation on deleteAll (actor-sqlite.c++:863).
-///
-/// Read under the normal authorizer (`schema_version` is allowlisted
-/// read-only for exactly this) and with a fresh statement, never a cached
-/// one: this runs from egress paths that can overlap an active cursor, where
-/// toggling the authorizer or borrowing the statement cache is not safe.
-fn schema_version(connection: &Connection) -> u64 {
-    // Through the statement cache: the output gate reads the cookie after
-    // every write, and a fresh `PRAGMA` per read was one SQL compilation
-    // per write request.
-    connection
-        .prepare_cached("PRAGMA schema_version")
-        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
-        .unwrap_or(0) as u64
-}
-
 /// The cell's committed-write position: SQLite's total completed row changes,
 /// data version, and schema cookie, monotonic for the life of the activation.
 /// The output gate samples it around a handler to tell a write from a read.
@@ -1930,17 +1914,28 @@ fn schema_version(connection: &Connection) -> u64 {
 /// into a "writer" whose held frames were silently lost. `None` when the scope
 /// has no open connection (a Worker with no Durable Object storage).
 pub fn write_position(scope: &str) -> anyhow::Result<Option<u64>> {
-    with(scope, |c| {
-        ensure_no_unfinished_write_cursor(c)?;
-        Ok(fingerprint(scope, c))
+    with_cell(scope, |cell| {
+        ensure_no_unfinished_write_cursor(&cell.connection)?;
+        Ok(position(scope, cell))
     })
     .transpose()
 }
 
-fn fingerprint(scope: &str, connection: &Connection) -> u64 {
-    let changes = total_changes(connection);
-    let (cookie, dv) = schema_cookie_and_data_version(scope, connection, changes);
-    changes + dv + cookie
+/// The only place that computes a position. The core compares positions as
+/// numbers, so a sum that lacks one part is lower than it should be, and a
+/// write it names counts as proven before anything proved it.
+///
+/// SQLite counts a row when it is written, and a proof holds only what is
+/// committed. So an open transaction keeps the position it began at. Its own
+/// count would be proven without its rows, and would then still be the count
+/// when it commits. Workerd does the same: an effect inside `transaction()`
+/// waits for the commits before it, and the gate locks when it commits.
+fn position(scope: &str, cell: &OpenCell) -> u64 {
+    if !cell.connection.is_autocommit() {
+        return cell.transaction_position;
+    }
+    let changes = total_changes(&cell.connection);
+    changes + schema_and_data_version(scope, &cell.connection, changes)
 }
 
 /// A `RETURNING` cursor runs its write during the first step but holds the
@@ -1966,7 +1961,7 @@ fn ensure_no_unfinished_write_cursor(connection: &Connection) -> anyhow::Result<
 /// promise, so a write cursor an earlier event retained does not stop the
 /// event that finishes it.
 pub fn event_start_position(scope: &str) -> Option<u64> {
-    let position = with(scope, |c| fingerprint(scope, c))?;
+    let position = with_cell(scope, |cell| position(scope, cell))?;
     dbs(|d| {
         if let Some(cell) = d.borrow_mut().get_mut(scope) {
             cell.published_position.get_or_insert(position);
@@ -1991,13 +1986,6 @@ pub fn observed_position(scope: &str, sample: Option<u64>) -> Option<u64> {
         Some(published) if position <= published => None,
         _ => Some(position),
     }
-}
-
-fn data_version(connection: &Connection) -> u64 {
-    connection
-        .prepare_cached("PRAGMA data_version")
-        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
-        .unwrap_or(0) as u64
 }
 
 /// What `storage.sync()` samples in its turn, read together from one open
@@ -2028,8 +2016,7 @@ pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
                 ensure_no_unfinished_write_cursor(&cell.connection)?;
                 Ok(SyncSample {
                     in_transaction: !cell.connection.is_autocommit(),
-                    position: total_changes(&cell.connection)
-                        + schema_cookie(scope, &cell.connection),
+                    position: position(scope, cell),
                     epoch: cell.epoch,
                 })
             })
@@ -2037,27 +2024,40 @@ pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
     })
 }
 
-/// The cell's schema cookie and data version, re-read only when something
-/// could have moved either one. Avoids two SQLite shared pager locks (`fcntl`)
-/// on every warm cell event.
-fn schema_cookie_and_data_version(
-    scope: &str,
-    connection: &Connection,
-    changes: u64,
-) -> (u64, u64) {
+/// The part of [`position`] that `total_changes` does not count: the cell's
+/// schema cookie and data version, added up.
+///
+/// Every DDL statement increments the cookie. A handler whose sole mutation is
+/// `deleteAll()` (a `DROP TABLE` sweep) or user DDL would otherwise look
+/// read-only to the output gate and be acknowledged with no durability proof —
+/// workerd explicitly forces confirmation on deleteAll (actor-sqlite.c++:863).
+///
+/// Re-read only when something could have moved either one. Avoids two SQLite
+/// shared pager locks (`fcntl`) on every warm cell event.
+fn schema_and_data_version(scope: &str, connection: &Connection, changes: u64) -> u64 {
+    // Read under the normal authorizer, which allowlists both read-only for
+    // exactly this: egress paths can overlap an active cursor, where toggling
+    // the authorizer is not safe. Through the statement cache: the output gate
+    // reads both after every write, and a fresh `PRAGMA` per read was one SQL
+    // compilation per write request.
+    let read = |pragma| {
+        connection
+            .prepare_cached(pragma)
+            .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
+            .unwrap_or(0) as u64
+    };
     let prepares = SQL_PREPARES.load(Ordering::Relaxed);
     let cached = cells(|c| {
         c.schema_cookies
             .borrow()
             .get(scope)
             .filter(|seen| seen.changes == changes && seen.prepares == prepares)
-            .map(|seen| (seen.cookie, seen.data_version))
+            .map(|seen| seen.versions)
     });
-    if let Some(pair) = cached {
-        return pair;
+    if let Some(versions) = cached {
+        return versions;
     }
-    let cookie = schema_version(connection);
-    let dv = data_version(connection);
+    let versions = read("PRAGMA schema_version") + read("PRAGMA data_version");
     // Read counters *after* the pragmas, since preparing them calls the
     // authorizer too.
     let prepares = SQL_PREPARES.load(Ordering::Relaxed);
@@ -2065,20 +2065,13 @@ fn schema_cookie_and_data_version(
         c.schema_cookies.borrow_mut().insert(
             scope.to_string(),
             SchemaCookie {
-                cookie,
-                data_version: dv,
+                versions,
                 changes,
                 prepares,
             },
         )
     });
-    (cookie, dv)
-}
-
-/// The cell's schema cookie, re-read only when something could have moved it.
-fn schema_cookie(scope: &str, connection: &Connection) -> u64 {
-    let changes = total_changes(connection);
-    schema_cookie_and_data_version(scope, connection, changes).0
+    versions
 }
 
 unsafe fn total_changes_for_handle(database: *mut rusqlite::ffi::sqlite3) -> u64 {
@@ -5687,6 +5680,17 @@ pub fn transaction_control(
             .is_none_or(|suffix| suffix.parse::<u64>().is_err())
     {
         return Err("invalid storage transaction savepoint".to_string());
+    }
+    if action == "start" {
+        // A nested one keeps the position of the open transaction. But SQLite can
+        // have ended that one itself, for an `INSERT OR ROLLBACK`, and then the
+        // savepoint begins a new one. No other transaction outlives the op that
+        // began it.
+        dbs(|d| {
+            if let Some(cell) = d.borrow_mut().get_mut(scope) {
+                cell.transaction_position = position(scope, cell);
+            }
+        });
     }
     let result = with(scope, |connection| {
         without_sql_authorizer(connection, || {

@@ -1349,15 +1349,15 @@ fn egress_gate_request(context: &IoContext, channel: cello_logic::Channel) -> Eg
         return EgressGate::NoCell;
     };
     let (cell, before) = (frame.storage, frame.before);
-    let sample = match storage::write_position(&cell) {
-        Ok(sample) => sample,
+    let (wrote, observed) = match gate_positions(&cell, Some(before)) {
+        Ok(positions) => positions,
         Err(error) => return EgressGate::Unpersisted(error.to_string()),
     };
     if let Some(root) = frame.root {
         return facet_egress_gate(&cell, root, channel);
     }
     let epoch = storage::activation_epoch(&cell);
-    match sample.filter(|position| *position > before) {
+    match wrote {
         Some(position) => EgressGate::Wrote(cell, channel, position, epoch),
         // A read-only output in a process that configured no output gate has
         // nothing to trail. Such a process cannot acknowledge a write either
@@ -1369,10 +1369,7 @@ fn egress_gate_request(context: &IoContext, channel: cello_logic::Channel) -> Eg
         // particular must not join a deferred queue whose flush needs a gate
         // to release it. A write still takes a ticket and still fails closed.
         None if GATE_TX.get().is_none() => EgressGate::NoCell,
-        None => {
-            let observed = storage::observed_position(&cell, sample);
-            EgressGate::ReadOnly(cell, channel, observed, epoch)
-        }
+        None => EgressGate::ReadOnly(cell, channel, observed, epoch),
     }
 }
 
@@ -6754,7 +6751,10 @@ where
 /// the cell's published baseline. One sample serves both, so they cannot
 /// disagree about what the cell holds, and they are returned together because
 /// a site that gates on one alone releases the output the other covers.
-fn gate_positions(scope: &str, writes_before: Option<u64>) -> Result<(Option<u64>, Option<u64>)> {
+pub(crate) fn gate_positions(
+    scope: &str,
+    writes_before: Option<u64>,
+) -> Result<(Option<u64>, Option<u64>)> {
     let sample = storage::write_position(scope)?;
     let write = write_delta(writes_before, sample);
     let observed = if write.is_none() {

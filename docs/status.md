@@ -79,6 +79,7 @@ An order, not a promise. There are no dates.
 - Static files need [one line of code](guides/deploy.md#static-files).
 - Common lines in a wrangler file, such as `observability`, [stop the deploy](guides/deploy.md#settings-to-take-out-first). No template of Cloudflare works without a change.
 - A `build` command in the wrangler file does not find the tools of the project [by itself](guides/deploy.md#a-build-command-of-your-own).
+- **An alarm more than about two years ahead stops the whole machine.** `setAlarm()` for three years from now ended cello on that machine, and with it every app there. It starts again by itself. One and two years work. The fix is on its way. Until then, set an alarm for at most a year ahead, and set it again when it rings.
 - Secrets cannot be set.
 - A sleeping Durable Object gives back its JavaScript, not everything. A little memory and a few open files stay for each one.
 - Old states are deleted only by an object that is awake and has written something itself. Those of facets, small extra databases inside an object, are never deleted yet.

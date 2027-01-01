@@ -84,7 +84,7 @@ An order, not a promise. There are no dates.
 - **Calls to another object can arrive in a different order.** If you make several calls with the same stub and do not wait for each one, the other object can get them mixed up: in 20 of 20 tests with 20 calls. At Cloudflare they arrive in order. Write `await` before each call if the order matters. A fix for objects on the same machine is being reviewed. Between two machines the order stays open.
 - **An app that runs out of memory can stop the whole machine,** and every app on it with it. A loop that keeps filling a list is enough, and so is a request with many megabytes of JSON that the app reads at once. cello starts again by itself. So limit how much an app accepts: look at `Content-Length` before you read a body. The fix is being worked on.
 - **A few single calls on huge data stop the machine too.** With many millions of entries or characters, `flat()`, `split("")`, `match()` and a very large `RegExp` made cello stop: 6 of 63 calls we tried, one run each. The JavaScript engine itself gives up there, and Cloudflare's workerd stops in 11 of the same 63. Limiting how much an app accepts helps here as well.
-- **Thousands of calls at once, without waiting, can stop the machine.** An object called another one 12,000 to 20,000 times without `await` and was then stopped with `ctx.abort()`: with `fetch`, cello stopped in 1 of 2 tries. In another run 20,000 such calls were enough without that. So send many calls in small groups and wait for each group.
+- **Thousands of calls at once, without waiting, can stop the machine.** An object called another one 12,000 to 20,000 times without `await` and was then stopped with `ctx.abort()`: with `fetch`, a test build of cello stopped in 1 of 2 tries. So send many calls in small groups and wait for each group.
 - **A facet that was stopped with `facets.abort()` can still send.** Its old request goes on, and its `fetch` and its calls to other objects still go out. At Cloudflare they do not.
 - `txn.rollback()` does not exist. Throw an error in the transaction instead.
 - Secrets cannot be set.
@@ -93,7 +93,7 @@ An order, not a promise. There are no dates.
 - What hangs on `AbortSignal.timeout()` alone does not keep an object awake, `setTimeout()` does. An object that calls `ctx.abort()` in its constructor stays broken until it falls asleep.
 - While an app has a WebSocket open to somebody outside, stopping cello takes about half a minute.
 - After a planned restart, the first write to an object uploads its database again in full.
-- After a hard crash, a Durable Object that waits for an alarm may wake up late.
+- After a hard crash, a Durable Object that waits for an alarm may wake up late. If nothing else calls it, that took more than 150 seconds in our tests. The alarm is not lost.
 - D1, KV and queues move with every deploy, which can repeat or interrupt a running query.
 - An app has to be deployed after the services it binds to.
 - Functions of a service can take and return plain data, but no streams, functions or objects with methods yet.

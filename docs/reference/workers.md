@@ -29,7 +29,7 @@ What cello does not know stops the deploy, with the name of the setting. For the
 
 | In the wrangler file | | |
 | --- | --- | --- |
-| `durable_objects` | ✓ | SQLite, key-value storage, transactions, alarms, calls, streams, sleeping WebSockets, facets, `script_name` |
+| `durable_objects` | ✓ | SQLite, key-value storage, transactions, alarms, calls, streams, sleeping WebSockets, facets, `script_name`. With several machines, [some calls fail](../status.md#known-limits) |
 | `kv_namespaces` | ✓ | Also values over 1 MB. Reads are never stale |
 | `r2_buckets` | ✓ | Metadata, ranges, conditions, multipart. No public or signed links |
 | `d1_databases` | ✓ | `batch()`, `exec()`, `withSession()`. No `dump()`, no migrations command, no Time Travel |

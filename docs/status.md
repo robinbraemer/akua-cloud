@@ -98,6 +98,7 @@ An order, not a promise. There are no dates.
 - Old states are deleted only by an object that is awake and has written something itself. Those of facets, small extra databases inside an object, are never deleted yet.
 - What hangs on `AbortSignal.timeout()` alone does not keep an object awake, `setTimeout()` does. An object that calls `ctx.abort()` in its constructor stays broken until it falls asleep.
 - While an app has a WebSocket open to somebody outside, stopping cello takes about half a minute.
+- If no other machine is there, stopping cello takes 15 seconds as soon as one object was used. With a second machine it took 0.1 seconds. Everything is saved long before that, cello only looks for somebody to take over. A fix is planned.
 - After a planned restart, the first write to an object uploads its database again in full.
 - After a hard crash, a Durable Object that waits for an alarm may wake up late. If nothing else calls it, that took more than 150 seconds in our tests. The alarm is not lost.
 - D1, KV and queues move with every deploy, which can repeat or interrupt a running query.

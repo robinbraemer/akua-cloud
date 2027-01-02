@@ -591,6 +591,9 @@ struct Cell {
     restart_now: bool,
     /// A forced swap already cancelled this cell's activity. It asks once.
     swap_cancelled: bool,
+    /// The swap waits for nothing but proofs now, or was forced. No socket's event
+    /// runs here any more, or each one would bring another proof to wait for.
+    swap_ending: bool,
     /// The queue deadline now watching this cell, if it is parked. A timer
     /// carrying any other generation has been outlived and expires nothing.
     queued_generation: Option<u64>,
@@ -789,6 +792,7 @@ impl Default for Cell {
             restart: false,
             restart_now: false,
             swap_cancelled: false,
+            swap_ending: false,
             queued_generation: None,
             eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
@@ -1736,7 +1740,7 @@ impl State {
                     cell.phase
                 ));
             }
-            if cell.swap_cancelled && !cell.swapping {
+            if (cell.swap_cancelled || cell.swap_ending) && !cell.swapping {
                 return Err(format!("cell {id:?} carries a swap flag without swapping"));
             }
             let is_activation_queued = activation_queued.contains(id);
@@ -4091,6 +4095,18 @@ impl State {
         });
     }
 
+    /// Another node gave the cell up in `released`, so what this node remembers
+    /// of an older epoch is over: it released the cell before, and the answer got
+    /// lost. Taken for an accepted handoff, it let the donor ask for ever.
+    fn forget_superseded(&mut self, id: &str, released: Epoch) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            let stale = matches!(cell.phase, Phase::Dormant { epoch } if epoch <= released);
+            if stale && cell.releasing.is_none() && !cell.handoff {
+                set_phase(&mut self.occupied, cell, Phase::Inactive);
+            }
+        }
+    }
+
     /// Route one event from an already-registered WebSocket. A regular or
     /// outbound socket keeps its resident runtime alive, so a shutdown drain
     /// must let that socket finish its message and close handlers locally.
@@ -4106,12 +4122,11 @@ impl State {
         // its events wait for the restarted one like any request. Run here,
         // they kept a swapping cell busy past its single forced cancel, and a
         // gate one of them raised then waited for the swap that waited for it.
-        // After that cancel no socket's event runs here any more, as with a gate:
-        // nothing would cut off what it begins.
+        // At the end of a swap no socket's event runs here any more.
         let held_resident = self.node_authoritative()
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
-                    && !cell.swap_cancelled
+                    && !cell.swap_ending
                     && cell
                         .websockets
                         .get(&websocket)
@@ -5719,6 +5734,7 @@ impl State {
                 // generation `runtime_started` recorded.
                 cell.swapping = false;
                 cell.swap_cancelled = false;
+                cell.swap_ending = false;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
             Err(_) => {
@@ -6198,6 +6214,28 @@ impl State {
             && !self.cell_has_open_barrier(id)
     }
 
+    /// Whether the code of this cell is done, and all that is left are outputs
+    /// and an alarm that wait for their proofs.
+    fn swap_only_proves(&self, id: &str) -> bool {
+        let firing = match self.cells.get(id).map(|cell| &cell.alarm) {
+            Some(Some(AlarmState::Firing { op, .. })) => Some(*op),
+            _ => None,
+        };
+        let (mut waiting, mut alarm) = (BTreeSet::new(), None);
+        for barrier in self.cell_barriers(id) {
+            match &barrier.owner {
+                GateOwner::Output(held) => waiting.extend([held.request]),
+                GateOwner::Alarm { alarm: op, .. } => alarm = Some(*op),
+            }
+            waiting.extend(barrier.followers.iter().map(|held| held.request));
+        }
+        waiting.retain(|request| {
+            self.gate_pinned.contains(request) || self.admitted_gates.contains(request)
+        });
+        self.active_cells.get(id).copied().unwrap_or(0) == waiting.len()
+            && (firing.is_none() || firing == alarm)
+    }
+
     /// The swap pump, run after every event once a generation change has
     /// been announced: move every resident cell on an older generation to
     /// the current one, at most `max_releases` at a time.
@@ -6208,6 +6246,10 @@ impl State {
     /// a safe point. Work already admitted finishes. At the safe point the
     /// cell stops with `StopCause::Swap`, and `runtime_stopped` starts it
     /// again on the current generation at the same epoch.
+    ///
+    /// Once only proofs are left, the events of its sockets wait too. Each of
+    /// them can write, so a busy client and a slow bucket left no moment without
+    /// an open proof, and the cell answered nobody until it was forced.
     ///
     /// Work ends by itself and is waited for. A regular WebSocket does not, and
     /// the cell answers nobody meanwhile, so once the work is done its sockets
@@ -6260,6 +6302,7 @@ impl State {
         for id in nominated {
             if !self.swap_safe_point(&id) {
                 let only_sockets = self.swap_work_done(&id);
+                let only_proofs = self.swap_only_proves(&id);
                 let eager = self.swap_is_eager(&id);
                 let cell = self.cells.get(&id).expect("nominated cell listed above");
                 let alarm = match cell.alarm {
@@ -6267,6 +6310,12 @@ impl State {
                     _ => None,
                 };
                 let force = (forced_by_age || eager || cell.restart_now) && !cell.swap_cancelled;
+                if only_proofs || force {
+                    self.cells
+                        .get_mut(&id)
+                        .expect("nominated cell listed above")
+                        .swap_ending = true;
+                }
                 if !(force || only_sockets) {
                     continue;
                 }
@@ -6539,6 +6588,7 @@ impl State {
             if std::mem::take(&mut cell.quiescing) {
                 cell.swapping = false;
                 cell.swap_cancelled = false;
+                cell.swap_ending = false;
             }
         }
         let cells = &self.cells;
@@ -7782,32 +7832,24 @@ impl State {
         if self.fenced {
             return;
         }
-        // The runtime that opened it may be stopping already: its news of the
-        // socket was still under way. Nothing would serve the transport.
-        let stopped = kind != WebSocketKind::Hibernatable
-            && self.cells.get(id).is_some_and(|cell| {
-                !matches!(
-                    cell.phase,
-                    Phase::Resident { .. } | Phase::EnsuringDurability { parked: false, .. }
-                )
-            });
-        if stopped {
+        // The news of a socket can come late, when its cell is on the way out. A
+        // socket that needs its isolate goes where that goes, in or out. A cell
+        // that quiesces or stops takes it along: kept, it would hold the cell
+        // here until the node gives up waiting. A cell that stays is in use, so
+        // an eviction whose proof is under way is called off below.
+        let stays = self.cells.get(id).is_some_and(|cell| {
+            !cell.quiescing
+                && match cell.phase {
+                    Phase::Resident { .. } => true,
+                    Phase::EnsuringDurability { parked: false, .. } => !self.draining,
+                    _ => false,
+                }
+        });
+        if kind != WebSocketKind::Hibernatable && !stays {
             effects.push(Effect::CloseWebSocket {
                 cell: id.to_string(),
                 websocket,
-            });
-            return;
-        }
-        // A quiescing cell is leaving this node, and a socket accepted now
-        // would keep it active for the rest of the drain: the Sandbox SDK
-        // reconnects its RPC socket the moment the drain closes it, and a
-        // cell pinned that way waited out the whole handoff window on the
-        // fleet, until the successor took it after the lease expired.
-        let leaving = self.cells.get(id).is_some_and(|cell| cell.quiescing);
-        if kind == WebSocketKind::Outbound && leaving {
-            effects.push(Effect::CloseWebSocket {
-                cell: id.to_string(),
-                websocket,
+                leaves: true,
             });
             return;
         }
@@ -7840,13 +7882,21 @@ impl State {
             effects.push(Effect::CloseWebSocket {
                 cell: id.to_string(),
                 websocket,
+                leaves: false,
             });
             return;
         }
-        let Some(cell) = self.cells.get_mut(id) else {
+        let Some(mut cell) = self.cells.remove(id) else {
             return;
         };
         cell.websockets.insert(websocket, kind);
+        if let (true, Phase::EnsuringDurability { epoch, .. }) =
+            (kind != WebSocketKind::Hibernatable, &cell.phase)
+        {
+            let epoch = *epoch;
+            self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Activity, effects);
+        }
+        self.cells.insert(id.to_string(), cell);
     }
 
     fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
@@ -8158,7 +8208,13 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::CapacityRequestAt { request, cell, .. } => {
             state.request(request, cell, true, false, &mut effects)
         }
-        Event::HandoffRequestAt { request, cell, .. } => {
+        Event::HandoffRequestAt {
+            request,
+            cell,
+            released_epoch,
+            ..
+        } => {
+            state.forget_superseded(&cell, released_epoch);
             state.request(request, cell, true, true, &mut effects)
         }
         Event::WebSocketRequestAt {
@@ -8462,6 +8518,7 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     ) {
         cell.swapping = false;
         cell.swap_cancelled = false;
+        cell.swap_ending = false;
         cell.restart_now = false;
     }
     match (

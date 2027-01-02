@@ -631,6 +631,8 @@ pub enum Event {
     HandoffRequestAt {
         request: RequestId,
         cell: CellId,
+        /// The epoch in which the donor gave the cell up.
+        released_epoch: Epoch,
         now_ms: u64,
         now_mono_ms: u64,
     },
@@ -1341,11 +1343,14 @@ pub enum Effect {
         request: RequestId,
         route: Option<WorkerRoute>,
     },
-    /// Refuse a transport the node cannot afford to hold. The shell closes it;
-    /// the cell carries on without it.
+    /// Refuse a transport the node cannot afford to hold, or whose cell
+    /// `leaves`. The shell closes it. A cell that stays carries on without it
+    /// and hears of the close. One that leaves does not, and its next life
+    /// never had it.
     CloseWebSocket {
         cell: CellId,
         websocket: WebSocketId,
+        leaves: bool,
     },
     Halt {
         code: i32,

@@ -113,8 +113,6 @@ class DurableObjectNamespace {
     __primDefineProp(target, "id", {
       value: id, enumerable: true, configurable: true, writable: false,
     });
-    const abortMarker = "__CELLO_ACTOR_ABORT__:";
-    const processExitMarker = "__CELLO_PROCESS_EXIT__:";
     // The details of the abort a call observed, so every later call on this
     // handle replays the same class and message. The replay carries no
     // `remote` marker, and an RPC failure never does either -- that is what
@@ -127,16 +125,7 @@ class DurableObjectNamespace {
       } catch (error) {
         const routingError = __durableObjectRoutingError(error);
         if (routingError !== null) throw routingError;
-        const message = String(error && error.message || error);
-        const marker = [abortMarker, processExitMarker]
-          .find((candidate) => message.includes(candidate));
-        if (!marker) throw error;
-        brokenFailure = {
-          kind: "primitive",
-          name: "Error",
-          message: message.slice(message.indexOf(marker) + marker.length),
-        };
-        throw __cellHandlerReplay(brokenFailure);
+        throw error;
       }
     };
     const doFetch = async (input, init) => {
@@ -265,10 +254,9 @@ class DurableObjectNamespace {
           (prop === "get" || prop === "put" || prop === "delete"))
         return __fetcherHelper(doFetch, prop);
       // Every cell RPC goes out through the host, whichever node owns the
-      // target. Same-process dispatch re-enters this isolate, where the
-      // abort and exit markers revive. Arguments lift with host ids where
-      // a cell owns them; anything else keeps a same-isolate marker and
-      // fails on use across isolates, as before.
+      // target. Arguments lift with host ids where a cell owns them; anything
+      // else keeps a same-isolate marker and fails on use across isolates, as
+      // before.
       return (...args) => {
         const token = __rpcNewCancelToken();
         const raw = invoke(async () => {
@@ -602,6 +590,19 @@ __cello.__dispatchRpc = async (scope, method, args, trusted) => {
     __endActorEvent(actorEvent);
   }
 };
+// What another server reads of a stream: raw bytes behind a tag, 2 for a chunk
+// and 3 for the end, so its host can pass them on without an isolate. No
+// application path can name this read: a received stream exposes no path.
+const __STREAM_BYTES = "__cello$bytes";
+const __streamBytesOut = async (bridge) => {
+  try {
+    const next = await bridge.read();
+    if (next.done) return __bytes_tagged(3, new __primUint8Array(0));
+    return __bytes_tagged(2, next.value);
+  } catch (error) {
+    return __rpcErrOut(error);
+  }
+};
 // The owner half of one cross-isolate stub op: the `__stubOp` dispatch
 // body as a drive. Looks the host id up, gates on the minting cell the
 // way `__stubOp` does (the drive already joined the input gate), and runs
@@ -638,8 +639,10 @@ __cello.__dispatchStubOp = async (scope, hostId, path, args) => {
     const run = async () => {
       const cell = entry.scope;
       if (cell !== undefined) await __enterFromOutside(cell, entry.section);
+      if (__hostEnded(entry)) return __rpcErrOut(__hostEndedError());
+      const raw = entry.hostKind === "readable" && path[0] === __STREAM_BYTES;
       const reply = await __ctxRun(runCtx,
-        () => __rpcRun(async () => {
+        () => raw ? __streamBytesOut(entry.target) : __rpcRun(async () => {
           const decoded = args === null ? null : __rpcDesArgs(args);
           try {
             if (__brokenActors.size !== 0) {
@@ -789,26 +792,20 @@ if (__test_wait_enabled())
 if (__test_wait_enabled())
   globalThis.__celloTestExecForTestOnly = {
     attach(scope) { __testexec_attach(scope); },
-    exec(scope, cmd, options) {
-      // The real exec on a scope-only Container: the receiver inherits
-      // the prototype (so `this.running` resolves) and carries only
-      // `_scope`, which is all `running` and the ops read.
-      const self = Object.create(Container.prototype);
-      self._scope = scope;
-      return self.exec(cmd, options);
+    // What `ctx.container` would be.
+    container(ctx) {
+      __testexec_attach(ctx._scope);
+      return new Container(ctx);
     },
+    // The real exec for a scope without an object.
+    exec(scope, cmd, options) { return new Container({ _scope: scope }).exec(cmd, options); },
     ids(scope) { return JSON.parse(__testexec_ids(scope)); },
     exit(id, code) { __testexec_exit(id, code); },
     kills(id) { return JSON.parse(__testexec_kills(id)); },
     killsCompleted(id) { return JSON.parse(__testexec_kills_completed(id)); },
     closes(id) { return JSON.parse(__testexec_closes(id)); },
     closesCompleted(id) { return JSON.parse(__testexec_closes_completed(id)); },
-    signal(scope, signo) {
-      // The real signal on a scope-only Container, like exec above.
-      const self = Object.create(Container.prototype);
-      self._scope = scope;
-      return self.signal(signo);
-    },
+    signal(scope, signo) { return new Container({ _scope: scope }).signal(signo); },
     signals(scope) { return JSON.parse(__testexec_signals(scope)); },
     signalsCompleted(scope) { return JSON.parse(__testexec_signals_completed(scope)); },
     params(id) { return JSON.parse(__testexec_params(id)); },

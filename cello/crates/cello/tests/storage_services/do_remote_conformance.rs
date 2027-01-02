@@ -729,7 +729,8 @@ fn same_on_either_node(endpoint: &str) -> Value {
 /// A Worker that fetches an upgrade and accepts the socket itself.
 #[test]
 fn a_worker_keeps_a_websocket_to_an_object_on_another_node() {
-    same_on_either_node("/socket");
+    let saw = same_on_either_node("/socket");
+    assert_eq!(saw["posted"], "echo posted");
 }
 
 /// A Worker that sends and is done in the same breath. Nothing it sent may be
@@ -833,7 +834,7 @@ fn an_object_with_any_name_answers_on_another_node() {
 
 /// A reset replaces an object, and nothing the old one left with others may
 /// reach the new one: its sockets end, and a callback that still comes around
-/// finds no storage. All of it as workerd answers.
+/// finds neither its storage nor the objects below. All of it as workerd answers.
 #[test]
 fn a_reset_object_leaves_nothing_that_still_reaches_it() {
     let gone = serde_json::json!([
@@ -846,7 +847,116 @@ fn a_reset_object_leaves_nothing_that_still_reaches_it() {
     assert_eq!(saw["/regular"], gone);
     assert_eq!(saw["/hibernate"], gone);
     assert_eq!(saw["dialed"], serde_json::json!([gone]));
-    assert_eq!(saw["port"], serde_json::json!([refused, "/hibernate"]));
+    let port = serde_json::json!({
+        "storage": refused,
+        "facet": refused,
+        "facetAbort": refused,
+        "facetDelete": refused,
+        "abort": refused,
+        "last": "/hibernate",
+        "below": "kept",
+    });
+    assert_eq!(saw["port"], port);
+}
+
+/// And nothing the old object waits for runs its code again.
+#[test]
+fn a_reset_object_hears_no_callback() {
+    let saw = same_on_either_node("/callbacks");
+    let all = [
+        "events",
+        "fetch",
+        "interval",
+        "rpc",
+        "signal",
+        "tcp",
+        "waitUntil",
+    ];
+    assert_eq!(saw, serde_json::json!({ "alive": all, "reset": [] }));
+}
+
+/// A reset in the middle of a query leaves no lock on the tables.
+#[test]
+fn a_reset_object_leaves_no_open_query() {
+    let saw = same_on_either_node("/clears");
+    let refused = "Cannot perform I/O on behalf of a different Durable Object";
+    assert_eq!(
+        saw,
+        serde_json::json!({ "old": refused, "drop": [], "deleteAll": null })
+    );
+}
+
+/// An object that dies in its constructor was never there. The call that made it
+/// hears why, and the next one gets a new object that can do everything.
+#[test]
+fn an_object_that_dies_in_its_constructor_is_made_again() {
+    let saw = same_on_either_node("/dies");
+    for (how, error) in [
+        ("abort", "Error: abort"),
+        ("abort, code left", "Error: abort, code left"),
+        ("throw", "RangeError: throw"),
+        (
+            "exit",
+            "Error: The Node.js process.exit(4) API was called. Canceling the request.",
+        ),
+    ] {
+        assert_eq!(saw[how], serde_json::json!([error, "sql,yes"]), "{how}");
+    }
+}
+
+/// The caller of an object that ends hears why, and its stub is done with the
+/// object, as in workerd.
+#[test]
+fn an_object_that_ends_tells_its_caller_why() {
+    let saw = same_on_either_node("/end");
+    for (how, error, reset) in [
+        ("abort", "Error: RangeError: größer", true),
+        ("later", "Error: later", true),
+        ("block", "RangeError: block", true),
+        (
+            "exit",
+            "Error: The Node.js process.exit(3) API was called. Canceling the request.",
+            false,
+        ),
+    ] {
+        for (way, remote) in [("rpc", false), ("fetch", true)] {
+            let said = |remote: bool| {
+                let marks = [(reset, "durableObjectReset"), (remote, "remote")];
+                let marks = marks.into_iter().filter(|mark| mark.0);
+                let said = std::iter::once(error).chain(marks.map(|mark| mark.1));
+                said.collect::<Vec<_>>()
+            };
+            assert_eq!(
+                saw[format!("{how} {way}")],
+                serde_json::json!([said(remote), said(false), "lives"]),
+                "{how} {way}"
+            );
+        }
+    }
+}
+
+/// The same for an object below another one. Its stub is done, and the next one
+/// starts it anew.
+#[test]
+fn a_facet_that_ends_tells_its_parent_why() {
+    let saw = same_on_either_node("/end-below");
+    for (how, error) in [
+        ("abort", "Error: RangeError: größer"),
+        ("later", "Error: later"),
+        ("block", "RangeError: block"),
+    ] {
+        let reset = "durableObjectReset";
+        for (way, first) in [
+            ("rpc", serde_json::json!([error, reset])),
+            ("fetch", serde_json::json!([error, reset, "remote"])),
+        ] {
+            assert_eq!(
+                saw[format!("{how} {way}")],
+                serde_json::json!([first, [error, reset], "lives"]),
+                "{how} {way}"
+            );
+        }
+    }
 }
 
 /// Streams to random plans, in both directions: chunk sizes, a slow reader,
@@ -856,26 +966,47 @@ fn a_reset_object_leaves_nothing_that_still_reaches_it() {
 #[test]
 fn a_stream_arrives_whole_or_breaks_off() {
     let project = fixture_tempdir("cello-do-across-");
-    copy_dir(&fixture_dir("do-across"), project.path());
-    deploy_fixture(project.path());
-    let store = project.path().join(".cello/dev/objects.sqlite3");
-    let node = TestNode::boot(project.path(), &store, "streams-test");
-    for seed in 1..=5 {
-        let path = format!("/streams?name=streams&seed={seed}&count=40");
-        let answer = route(&node.public, &path).expect("the Worker answers");
-        assert_eq!(answer["saw"], serde_json::json!([]), "seed {seed}");
+    let (a, b) = two_nodes(project.path());
+    let (local, cross_node) = across_nodes(&a, &b, "/seen")
+        .unwrap_or_else(|see| panic!("no instance crossed nodes; saw {see:?}"));
+    for asked in [local, cross_node] {
+        let node = if text(&asked, &["caller"]) == a.name {
+            &a
+        } else {
+            &b
+        };
+        let name = text(&asked, &["name"]);
+        let place = format!("Worker on {}, {asked}", node.name);
+        let ask = |path: String| route(&node.public, &path).expect("the Worker answers");
+        for seed in 1..=5 {
+            let answer = ask(format!("/streams?name={name}&seed={seed}&count=40"));
+            assert_eq!(answer["saw"], serde_json::json!([]), "seed {seed}, {place}");
+        }
+        // What workerd answers, too.
+        let twice = ask(format!("/stream-twice?name={name}"));
+        let locked = "TypeError: The ReadableStream has been locked to a reader.";
+        assert_eq!(twice["saw"], serde_json::json!([3, locked]), "{place}");
+        // The Worker leaves while the object reads: an error, not an end.
+        ask(format!("/stream-leave?name={name}&id=left"));
+        assert_broke_off(&source_end(node, &name, "left"));
     }
-    // What workerd answers, too.
-    let twice = route(&node.public, "/stream-twice?name=streams").expect("it answers");
-    let locked = "TypeError: The ReadableStream has been locked to a reader.";
-    assert_eq!(twice["saw"], serde_json::json!([3, locked]));
-    // The Worker leaves while the object reads: an error, not an end.
-    route(&node.public, "/stream-leave?name=streams&id=left").expect("it answers");
-    let read = source_end(&node, "streams", "left");
+}
+
+/// Only bytes cross, a string is its UTF-8, and a stream someone read from is
+/// not sent, nor one stream to two receivers. The expectations are what workerd answers.
+#[test]
+fn a_stream_carries_only_bytes() {
+    let disconnected = "Error: ReadableStream received over RPC disconnected prematurely.";
+    let locked = "TypeError: This ReadableStream is currently locked to a reader.";
     assert_eq!(
-        (&read["end"], &read["wrong"]),
-        (&"error".into(), &0.into()),
-        "{read}"
+        same_on_either_node("/stream-rules"),
+        serde_json::json!({
+            "text": ["grün", 5],
+            "number": [disconnected, "error"],
+            "partly": "TypeError: This ReadableStream is disturbed.",
+            "both": [locked, locked],
+            "answered": locked,
+        })
     );
 }
 
@@ -887,4 +1018,45 @@ fn source_end(node: &TestNode, name: &str, id: &str) -> Value {
         (!answer["saw"].is_null()).then(|| answer["saw"].to_string())
     });
     serde_json::from_str(&seen).expect("it was JSON")
+}
+
+fn assert_broke_off(read: &Value) {
+    assert_eq!(read["end"], "error", "{read}");
+    assert_eq!(read["wrong"], 0, "{read}");
+}
+
+/// A node that dies mid-stream: the reader on the other one learns it.
+#[test]
+fn a_stream_breaks_off_when_its_node_dies() {
+    for dying in ["/stream-wait", "/stream-give"] {
+        let project = fixture_tempdir("cello-do-across-");
+        let (a, b) = two_nodes(project.path());
+        let (_, cross_node) = across_nodes(&a, &b, "/seen")
+            .unwrap_or_else(|see| panic!("no instance crossed nodes; saw {see:?}"));
+        let name = text(&cross_node, &["name"]);
+        let (worker, object) = if text(&cross_node, &["caller"]) == a.name {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let asked = {
+            let (public, path) = (
+                worker.public.clone(),
+                format!("{dying}?name={name}&id=gone"),
+            );
+            std::thread::spawn(move || route(&public, &path))
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        if dying == "/stream-wait" {
+            drop(object);
+            let answer = asked
+                .join()
+                .expect("the Worker thread")
+                .expect("it answers");
+            assert_broke_off(&answer["saw"]);
+        } else {
+            drop(worker);
+            assert_broke_off(&source_end(&object, &name, "gone"));
+        }
+    }
 }

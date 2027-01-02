@@ -49,14 +49,14 @@ The power cuts were staged: we took away the files that could be missing afterwa
 - Work in an object no longer ends after 30 seconds. That is the limit of a Worker, not of an object.
 - Work that has to end all the same leaves a line in the log of the app.
 - One object may have 5,000 answered requests with something still open. Past that it answers 503, so that an app with a leak does not take the memory of its neighbours.
-- After a late `ctx.abort()`, for example from a timer, the next request gets a fresh object. Before, every request after it failed.
+- After a late `ctx.abort()`, for example from a timer, or one in the constructor, the next request gets a fresh object. Before, every request after it failed.
 
 **An object that is stopped in the middle**
 
 An object can be stopped at any moment: by `ctx.abort()`, at its CPU or memory limit, by `process.exit()`, by a new version or a restart. We let a test make up programs and stop them at random, and went through 95 combinations of reason and transaction by hand.
 
 - **An open transaction ends with the request that opened it.** Before, it stayed open. Later requests wrote into it and were confirmed, and after a crash all of that was gone.
-- **Nothing of the old object reaches the new one.** Each life of an object in memory has a number of its own. A request with an old number can neither write nor send. The same holds for a facet after `facets.abort()`. Its WebSockets are cut with code 1006, and it gets an error when it asks for its storage, as in workerd. One way is still open: [a function that the object gave away](status.md#known-limits) still answers.
+- **Nothing of the old object reaches the new one.** Each life of an object in memory has a number of its own. A request with an old number can neither write nor send. The same holds for a facet after `facets.abort()`. Its WebSockets are cut with code 1006, and it gets an error when it asks for its storage, as in workerd. Functions, `RpcTarget`s and streams that it gave away end with it, and so does its hold on its container and on a half-read query. Whoever calls it hears the reason, also from another machine.
 - **The object answers again.** Before, a stopped request could keep its place in the line, and everybody behind it waited for good.
 - **A failed transaction takes back everything,** also `delete()`, `deleteAll()` and alarms in `transactionSync()`.
 - **A `put()` without `await` counts where it stands,** so nothing is sent before it is safe.
@@ -110,13 +110,16 @@ An object can be stopped at any moment: by `ctx.abort()`, at its CPU or memory l
 - The last message of a Worker arrives, also if the Worker ends right after it, and then exactly one close.
 - A WebSocket that nobody accepts ends with its request. Before, each one stayed open for good.
 - A deploy cuts the WebSockets taken with `accept()` at once, with code 1012, and the object answers with the new code after about 0.4 seconds. Before, it answered nobody for a minute. What a visitor sends after the cut is dropped. Before, it could end up at the new object, which did not know the sender.
+- A deploy no longer waits for somebody who writes without a pause. With a slow bucket that took a minute, now about a second. Messages for WebSockets of the hibernation API wait and reach the new code, in their order.
+- A `POST` that becomes a WebSocket works with a large body, also if the object is on another machine.
 
 **Values that arrive as they were sent**
 
-- **Numbers** keep their last digit in D1, in SQL and in `vars`. Before, 75 to 79 of 400 random numbers in D1 came back a tiny bit different. `Infinity` and `-0` stay what they are in the SQL of an object.
-- **`vars`** may hold whatever JSON can: numbers, lists and objects.
+- **Numbers** keep their last digit in D1, in SQL and in `vars`. Before, 75 to 79 of 400 random numbers in D1 came back a tiny bit different. `Infinity` and `-0` stay what they are in the SQL of an object. Every number is bound as `REAL` there, as in workerd, so `1 / 2` is `0.5` and not `0`. [If you store numbers as text](status.md#known-limits), read this first.
+- **`vars`** may hold whatever JSON can: numbers, lists and objects, with their keys in the order you wrote them.
 - **Names** of objects and methods may have any character, also from another machine.
-- **A stream** that an object keeps for a later call arrives whole. One that was cleared away fails with an error. Before, both looked like an empty stream.
+- **A stream** can go to an object on another machine, and come back from it. It ends once: whole, or with an error, also if one of the two machines dies in the middle. In 240 random runs none was cut short without an error. What an object sends in one goes out only after the writes before it are safe.
+- A stream that an object keeps for a later call arrives whole. One that was cleared away, was read before, or is sent twice fails with an error. Before, these looked like an empty stream.
 
 **Odd values no longer stop the machine**
 

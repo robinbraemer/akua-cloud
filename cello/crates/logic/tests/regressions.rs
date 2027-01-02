@@ -290,6 +290,59 @@ impl Shell {
         );
         self.send(Event::ActivityFinished { request });
     }
+
+    /// Whether a message on the socket 7 of `cell` runs there now.
+    fn says(&mut self, request: u64, cell: &str) -> bool {
+        let effects = self.send(Event::WebSocketRequestAt {
+            request,
+            cell: cell.into(),
+            websocket: 7,
+            now_ms: NOW_MS,
+            now_mono_ms: MONO_MS,
+        });
+        completes(&effects, request)
+    }
+
+    /// The running `request` writes, answers and is done but for the proof.
+    fn writes(&mut self, request: u64) {
+        self.send(Event::OutputAt {
+            request,
+            channel: Channel::WsHibernatable,
+            position: Some(request),
+            observed: None,
+            epoch: None,
+            now_mono_ms: MONO_MS,
+        });
+        self.send(Event::ActivityFinished { request });
+    }
+
+    /// A cell with a regular socket, and `request` still running on it.
+    fn serve_socket(&mut self, request: u64, cell: &str) {
+        self.serve(1, cell);
+        self.send(Event::WebSocketOpened {
+            cell: cell.into(),
+            websocket: 7,
+            kind: WebSocketKind::Regular,
+        });
+        assert!(self.says(request, cell));
+    }
+
+    /// New code, which the cells have a minute to move to.
+    fn deploy(&mut self) {
+        self.send(Event::GenerationChanged {
+            generation: 1,
+            now_mono_ms: MONO_MS,
+            max_age_ms: 60_000,
+            eager_classes: Vec::new(),
+            unchanged: BTreeMap::new(),
+        });
+    }
+}
+
+fn completes(effects: &[Effect], request: u64) -> bool {
+    let local =
+        |effect: &Effect| matches!(effect, Effect::Complete { request: r, .. } if *r == request);
+    effects.iter().any(local)
 }
 
 /// A deployment of one script leaves the objects of the others where they are,
@@ -1342,9 +1395,14 @@ fn a_stopping_cell_takes_no_late_socket() {
             websocket: 7,
             kind,
         });
-        assert!(effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::CloseWebSocket { websocket: 7, .. })));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::CloseWebSocket {
+                websocket: 7,
+                leaves: true,
+                ..
+            }
+        )));
         shell.state.validate().expect("state invariant");
     }
 }
@@ -4439,14 +4497,14 @@ fn a_renewal_that_lands_after_the_lease_ran_out_is_no_authority() {
     }
 }
 
-/// A forced restart cuts the work of its cell off once. A socket whose news came
-/// after that stays until the work has ended, and a message on it used to begin
-/// work that nobody cut off any more: the cell stayed on its old code. Now it
-/// waits, like one on a socket that outlives the restart. Those reach the next
-/// isolate in the order in which they came, each once.
+/// A forced restart cuts the work of its cell off once. A message on a socket
+/// whose news came after that used to begin work that nobody cut off any more:
+/// the cell stayed on its old code. The socket goes now, and its message waits,
+/// like one on a socket that outlives the restart. Those reach the next isolate
+/// in the order in which they came, each once.
 #[test]
 fn a_forced_restart_admits_no_message_any_more() {
-    let mut shell = Shell::new(1, |_| false);
+    let mut shell = Shell::new(1, |effect| matches!(effect, Effect::CloseWebSocket { .. }));
     shell.start();
     shell.serve(1, "a");
     let opens = |websocket, kind| Event::WebSocketOpened {
@@ -4482,7 +4540,15 @@ fn a_forced_restart_admits_no_message_any_more() {
         Effect::CancelCellActivity { requests, .. } if *requests == [2]
     )));
 
-    shell.send(opens(8, WebSocketKind::Regular));
+    let effects = shell.send(opens(8, WebSocketKind::Regular));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::CloseWebSocket {
+            websocket: 8,
+            leaves: true,
+            ..
+        }
+    )));
     for (request, websocket) in [(3, 8), (4, 7), (5, 7)] {
         let effects = shell.send(says(request, websocket));
         assert_eq!(admitted(&effects), [0; 0], "{effects:?}");
@@ -4491,10 +4557,6 @@ fn a_forced_restart_admits_no_message_any_more() {
     let effects = shell.send(Event::ActivityFinished { request: 2 });
     let stop = |effect: &Effect| matches!(effect, Effect::StopRuntime { .. });
     let stop = effects.iter().position(stop).expect("the restart goes on");
-    assert!(effects[..stop].iter().any(|effect| matches!(
-        effect,
-        Effect::CancelCellActivity { websockets, .. } if *websockets == [8]
-    )));
     assert_eq!(admitted(&effects[stop..]), [3, 4, 5], "{effects:?}");
     assert!(shell.state.holds_websocket("a", 7));
 }
@@ -4589,4 +4651,179 @@ fn a_restart_comes_before_an_eviction() {
     let effects = shell.send(asks(3, "a"));
     let served = |effect: &Effect| matches!(effect, Effect::Complete { request: 3, result } if result.is_ok());
     assert!(effects.iter().any(served), "{effects:?}");
+}
+
+/// A node gives a cell up, and the answer comes after it stopped waiting. Then
+/// another node takes the cell, and offers it back when it leaves. This one
+/// used to answer with the epoch it remembered, so the other asked until its
+/// process ended.
+#[test]
+fn a_cell_given_up_long_ago_comes_back_when_it_is_offered() {
+    let mut shell = Shell::new(1, |effect| matches!(effect, Effect::ReleaseOwner { .. }));
+    shell.start();
+    park_dormant(&mut shell);
+    shell.send(Event::Rebalance { cells: 1 });
+    let Some(Effect::ReleaseOwner { op, .. }) = shell.held.pop() else {
+        panic!("the balancing move releases a: {:?}", shell.held);
+    };
+    shell.send(Event::TimerFired {
+        timer: Timer::OperationDeadline { op },
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+    });
+    let record = OwnerRecord {
+        node: None,
+        epoch: 2,
+        etag: "given up by another".into(),
+    };
+    shell.owners.insert("a".into(), record);
+
+    shell.send(Event::HandoffRequestAt {
+        request: 9,
+        cell: "a".into(),
+        released_epoch: 2,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+    });
+    assert_eq!(shell.state.accepted_epoch("a"), Some(3));
+}
+
+/// A client that writes without a pause, and proofs that take a while: there was
+/// always one on its way, so the restart found no moment for it and the cell
+/// answered nobody until its time was over. Once its code is done, no message
+/// joins the proofs that it waits for. While its code still runs, they all get
+/// through, because it can be waiting for one.
+#[test]
+fn a_restart_that_waits_for_proofs_admits_no_message_any_more() {
+    let mut shell = Shell::new(4, |effect| matches!(effect, Effect::AwaitDurable { .. }));
+    shell.start();
+    shell.serve_socket(2, "a");
+    shell.deploy();
+    assert!(shell.says(3, "a"), "the handler of 2 can wait for it");
+    shell.writes(3);
+    assert!(shell.says(4, "a"));
+    shell.writes(4);
+    shell.writes(2);
+    assert!(!shell.says(5, "a"), "only proofs are left");
+
+    let stops = |effects: &[Effect]| {
+        let stop = |effect: &Effect| matches!(effect, Effect::StopRuntime { .. });
+        effects.iter().position(stop)
+    };
+    for position in [3, 4, 2] {
+        let op = held_gate_op_for_position(&shell.held, position);
+        let effects = shell.send(Event::DurableReached {
+            op,
+            result: Ok(position),
+            source: ProofSource::Fleet,
+        });
+        let released = effects.iter().position(|effect| {
+            matches!(effect, Effect::Release { request, result: Ok(()), .. } if *request == position)
+        });
+        let released = released.expect("what was written is acknowledged");
+        match stops(&effects) {
+            Some(stop) => {
+                assert!(position == 2 && released < stop, "{effects:?}");
+                assert!(completes(&effects[stop..], 5), "{effects:?}");
+            }
+            None => assert_ne!(position, 2, "{effects:?}"),
+        }
+        assert!(position == 2 || !shell.says(10 + position, "a"));
+    }
+}
+
+/// An alarm is code like any other: while it runs, messages get through, and
+/// once it only waits for its proof, they do not.
+#[test]
+fn a_restart_admits_messages_while_an_alarm_runs_but_not_while_it_waits() {
+    let mut shell = Shell::new(4, |effect| {
+        matches!(
+            effect,
+            Effect::AwaitDurable { .. } | Effect::FireAlarm { .. }
+        )
+    });
+    shell.start();
+    shell.serve_socket(2, "a");
+    shell.send(Event::ActivityFinished { request: 2 });
+    shell.observe_alarm("a", NOW_MS as i64 - 1);
+    let due = |timer: &&Timer| matches!(timer, Timer::CellAlarm { .. });
+    let timer = shell.timers.iter().rev().find(due).cloned();
+    shell.send(Event::TimerFired {
+        timer: timer.expect("the observed alarm arms its timer"),
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+    });
+    let Some(Effect::FireAlarm {
+        op, cell, epoch, ..
+    }) = shell.held.pop()
+    else {
+        panic!("the due alarm fires: {:?}", shell.held);
+    };
+    shell.deploy();
+    assert!(shell.says(3, "a"), "the alarm can wait for it");
+    shell.send(Event::ActivityFinished { request: 3 });
+    assert!(shell.says(4, "a"), "the alarm still runs");
+    shell.send(Event::ActivityFinished { request: 4 });
+    shell.send(Event::AlarmFinished {
+        op,
+        cell,
+        epoch,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+        result: Ok((AlarmSnapshot::without_wake(None), true, Some(2))),
+    });
+    assert!(!shell.says(5, "a"), "only its proof is left");
+    shell.state.validate().expect("state invariant");
+}
+
+/// An effect of a handler waits for its proof on its own, and can outlast the
+/// handler. It is no code either.
+#[test]
+fn a_restart_admits_no_message_while_an_effect_waits_for_its_proof() {
+    let mut shell = Shell::new(4, |effect| matches!(effect, Effect::AwaitDurable { .. }));
+    shell.start();
+    shell.serve_socket(2, "a");
+    shell.deploy();
+    let gate = shell.send(Event::GateRequestAt {
+        request: 3,
+        cell: "a".into(),
+        now_mono_ms: MONO_MS,
+    });
+    assert!(completes(&gate, 3), "{gate:?}");
+    shell.send(Event::OutputAt {
+        request: 3,
+        channel: Channel::Fetch,
+        position: Some(3),
+        observed: None,
+        epoch: None,
+        now_mono_ms: MONO_MS,
+    });
+    assert!(shell.says(4, "a"), "the handler of 2 still runs");
+    shell.send(Event::ActivityFinished { request: 4 });
+    shell.send(Event::ActivityFinished { request: 2 });
+    assert!(!shell.says(5, "a"), "only its proof is left");
+    shell.state.validate().expect("state invariant");
+}
+
+/// One outbound socket too many is refused, and its cell stays. It hears of the
+/// close like of any other, so the shell must not take the socket away from it.
+#[test]
+fn a_socket_over_the_limit_still_belongs_to_its_cell() {
+    let mut shell = Shell::new(4, |effect| matches!(effect, Effect::CloseWebSocket { .. }));
+    shell.start();
+    shell.serve(1, "a");
+    let refused = (0..33).filter_map(|websocket| {
+        let effects = shell.send(Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket,
+            kind: WebSocketKind::Outbound,
+        });
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::CloseWebSocket {
+                websocket, leaves, ..
+            } => Some((websocket, leaves)),
+            _ => None,
+        })
+    });
+    assert_eq!(refused.collect::<Vec<_>>(), [(32, false)]);
 }

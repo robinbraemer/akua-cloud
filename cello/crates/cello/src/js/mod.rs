@@ -16,6 +16,8 @@
 //! async in JS, synchronous underneath — the ops are sync Rust, wrapped in
 //! `async` by the JS harness.
 use crate::asyncrt;
+use crate::engine_api::CellHandlerError;
+use crate::engine_api::ObjectEnd;
 use crate::storage;
 use anyhow::{anyhow, Context as _, Result};
 use std::cell::RefCell;
@@ -2675,7 +2677,7 @@ fn rejection_value(
     tc: &mut v8::PinScope,
     r: v8::Local<v8::Value>,
 ) -> crate::engine_api::CellHandlerError {
-    use crate::engine_api::{CellHandlerError, CellHandlerKind};
+    use crate::engine_api::CellHandlerKind;
     // An empty message is a real message: workerd preserves it.
     fn text_field(
         tc: &mut v8::PinScope,
@@ -2717,6 +2719,7 @@ fn rejection_value(
             name,
             message,
             value: None,
+            end: None,
         };
     }
     if r.is_object() || r.is_function() {
@@ -2741,6 +2744,7 @@ fn rejection_value(
                 name,
                 message,
                 value: Some(bytes),
+                end: None,
             };
         }
     }
@@ -2751,6 +2755,7 @@ fn rejection_value(
         name: "Error".to_string(),
         message: r.to_rust_string_lossy(tc),
         value: None,
+        end: None,
     }
 }
 
@@ -3914,10 +3919,9 @@ struct ExecutionTermination {
     error: String,
     actor_scope: Option<String>,
     context_id: Option<u64>,
-    /// The value a `blockConcurrencyWhile` body threw (#267), when the
-    /// termination is a critical section failing. workerd breaks the whole
-    /// event *and* hands the stub caller the value the block threw, so the
-    /// failure must cross as that value rather than the host's marker text.
+    /// What the callers of a stopped object get: the value a
+    /// `blockConcurrencyWhile` body threw (#267), or the reason of its end. The
+    /// object cannot answer for itself: a `catch` in it must not see this.
     handler: Option<crate::engine_api::CellHandlerError>,
 }
 
@@ -3927,19 +3931,14 @@ struct ExecutionTermination {
 /// takes its root with it, because only the root can be restarted.
 fn reset_cell(cell: &str, error: &str) {
     storage::break_cell(cell, error);
-    announce_reset(cell, error);
+    announce_reset(cell, error, ObjectEnd::Reset);
 }
 
 /// Tell every event of a broken object, and the host, which makes a new one. The
 /// host also cancels what the object runs. So this comes when the turn of the
 /// event that broke it is over, or that event reports a disconnect, not its error.
-fn announce_reset(cell: &str, error: &str) {
-    let failure = crate::engine_api::CellHandlerError {
-        kind: crate::engine_api::CellHandlerKind::Error,
-        name: "Error".to_string(),
-        message: error.to_string(),
-        value: None,
-    };
+fn announce_reset(cell: &str, error: &str, end: ObjectEnd) {
+    let failure = CellHandlerError::object_ended(error, end);
     signal_cell_abort(cell, &failure);
     let root = storage::embedded_root_gate(cell).map_or_else(|| cell.to_string(), |root| root.cell);
     if root != cell {
@@ -4322,11 +4321,14 @@ fn take_execution_termination_in_context(
                 termination.actor_scope = Some(frame.storage);
             }
         }
-        if let (Some(cell), Some(error)) = (
-            termination.actor_scope.as_deref(),
-            termination.error.strip_prefix(PROCESS_EXIT_MARK),
-        ) {
-            announce_reset(cell, error);
+        if let Some(cell) = termination.actor_scope.as_deref() {
+            let error = &termination.error;
+            let failure = termination
+                .handler
+                .get_or_insert_with(|| CellHandlerError::object_ended(error, ObjectEnd::Reset));
+            if failure.end == Some(ObjectEnd::Stopped) {
+                announce_reset(cell, error, ObjectEnd::Stopped);
+            }
         }
         if termination.actor_scope.is_some() {
             if let Some(context_id) = termination.context_id {
@@ -4352,9 +4354,7 @@ fn take_execution_termination_in_context(
             }
         }
         return Some(match termination.handler {
-            // A critical section failed: the caller of the aborted event gets
-            // the value the block threw, not the host's marker (#267).
-            Some(handler) => anyhow::Error::new(crate::engine_api::CellAbort(handler)),
+            Some(handler) => anyhow::Error::new(handler),
             None => anyhow!(termination.error),
         });
     }
@@ -9465,6 +9465,7 @@ ops! { OP_NAMES, install_op_functions,
         "__upload_cancel" => op_upload_cancel,
         "__upload_abort" => op_upload_abort,
         "__upload_acquire" => op_upload_acquire,
+        "__stream_from" => op_stream_from,
         "__sc_encode" => storage_ops::op_sc_encode,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
@@ -11339,6 +11340,12 @@ async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet
     .map_err(|error| format!("worker loader facet: {error}"))?
 }
 
+/// What a `fetch` to an object answers when its handler failed.
+fn cell_failure_reply(handler: &CellHandlerError) -> String {
+    serde_json::json!({ "__celloCellError": crate::engine_api::cell_failure_json(handler) })
+        .to_string()
+}
+
 fn op_facet_rpc(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -11413,7 +11420,10 @@ fn op_facet_rpc(
                 }
                 RpcData::Json(_) => Err("facet RPC answered JSON".to_string()),
             },
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => match crate::engine_api::cell_handler_error(&error) {
+                Some(handler) => Ok(crate::engine_api::rpc_failure_bytes(handler)),
+                None => Err(format!("{error}")),
+            },
             Err(_) => match driving.await {
                 Err(error) => Err(format!("facet RPC task died: {error}")),
                 Ok(()) => Err("facet dropped RPC result".to_string()),
@@ -11528,7 +11538,10 @@ fn op_facet_fetch(
                 facet.attach_websocket(&response);
                 encode_http_response_native(response, Some(&holder), &stream_service)
             }
-            Ok(Err(error)) => Err(format!("{error}")),
+            Ok(Err(error)) => match crate::engine_api::cell_handler_error(&error) {
+                Some(handler) => Ok(asyncrt::OpOut::Str(cell_failure_reply(handler))),
+                None => Err(format!("{error}")),
+            },
             Err(_) => match driving.await {
                 Err(error) => Err(format!("facet fetch task died: {error}")),
                 Ok(()) => Err("facet dropped fetch response".to_string()),
@@ -11625,7 +11638,8 @@ fn op_facet_abort(
             (parent.root_scope, parent.epoch, path)
         });
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
-    let reason = rejection_value(scope, args.get(5));
+    let mut reason = rejection_value(scope, args.get(5));
+    reason.end = Some(ObjectEnd::Stopped);
     let reason_text = reason.to_string();
     if let Some((root, _, path)) = &root {
         for below in storage::embedded_facets_below(root, path) {
@@ -11977,15 +11991,7 @@ fn op_do_call_impl(
             // handle that saw it broken, while one that saw a plain handler
             // failure revives with the object.
             Ok(Err(e)) => match crate::engine_api::cell_handler_error(&e) {
-                Some(handler) => Ok(asyncrt::OpOut::Str(
-                    serde_json::json!({
-                        "__celloCellError": crate::engine_api::cell_failure_json(
-                            handler,
-                            crate::engine_api::cell_aborted(&e),
-                        ),
-                    })
-                    .to_string(),
-                )),
+                Some(handler) => Ok(asyncrt::OpOut::Str(cell_failure_reply(handler))),
                 None => Err(format!("{e}")),
             },
             Err(e) => Err(format!("proxy dropped: {e}")),
@@ -12912,14 +12918,7 @@ fn op_upload_new(
     let id = match crate::upload_table::create_upload(holder) {
         Ok(id) => id,
         Err(crate::upload_table::UploadRejection::ProcessCap) => {
-            return loader_throw(
-                scope,
-                &format!(
-                    "cello_cap_exceeded: too many live caller-pushed RPC streams on this node \
-                     (limit {}); release idle streams",
-                    crate::upload_table::upload_cap()
-                ),
-            );
+            return loader_throw(scope, &crate::upload_table::cap_error());
         }
     };
     let opened = serde_json::json!({ "id": id });
@@ -13043,6 +13042,26 @@ fn op_upload_acquire(
         return;
     };
     crate::upload_table::acquire_upload_receiver(&id, holder);
+}
+
+/// `__stream_from(node, id)` -> string; the server `node` holds the stream
+/// `id`: open an upload channel here and fetch its bytes into it. Returns the
+/// id of that channel.
+fn op_stream_from(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let node = args.get(0).to_rust_string_lossy(scope);
+    let id = args.get(1).to_rust_string_lossy(scope);
+    if !crate::stub_table::valid_host_stub_id(&id) {
+        return loader_throw(scope, "stream id is malformed");
+    }
+    let upload = match crate::peer_streams::receive(node, id) {
+        Ok(upload) => upload,
+        Err(error) => return loader_throw(scope, &error),
+    };
+    rv.set(v8::String::new(scope, &upload).unwrap().into());
 }
 
 /// `__upload_abort(uploadId)`; the sender is gone (context end or abort).
@@ -14641,6 +14660,16 @@ mod tcp;
 #[path = "ops/zlib.rs"]
 mod zlib;
 
+/// Stop the code that called the op. V8 acts on a termination where it next looks
+/// for one, which is at a call or in a loop, and until then the code goes on: an
+/// object that aborted at the end of its constructor was finished and kept. The
+/// empty script makes V8 look now, so the op itself does not return.
+fn stop_here(scope: &mut v8::PinScope) {
+    scope.terminate_execution();
+    let script = v8::String::empty(scope);
+    let _ = v8::Script::compile(scope, script, None).and_then(|script| script.run(scope));
+}
+
 fn op_actor_abort(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -14665,22 +14694,15 @@ fn op_actor_abort(
     // Fail drives suspended on this cell with the abort's reason, as the
     // block-failure path does: the termination below discards their queued
     // continuations, so they would otherwise never answer (#284 review).
-    signal_cell_abort(
-        &cell,
-        &crate::engine_api::CellHandlerError {
-            kind: crate::engine_api::CellHandlerKind::Error,
-            name: "Error".to_string(),
-            message: reason.clone(),
-            value: None,
-        },
-    );
+    let handler = CellHandlerError::object_ended(reason, ObjectEnd::Reset);
+    signal_cell_abort(&cell, &handler);
     *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("__CELLO_ACTOR_ABORT__:{reason}"),
+        error: handler.message.clone(),
         actor_scope: Some(cell),
         context_id: context.continuation_id(),
-        handler: None,
+        handler: Some(handler),
     });
-    scope.terminate_execution();
+    stop_here(scope);
 }
 
 /// `__actor_fail(scope, error)` — a `blockConcurrencyWhile` body threw, or its
@@ -14691,9 +14713,8 @@ fn op_actor_abort(
 /// object reset. Every continuation in the cell stops, including a `catch`
 /// around the block, so terminating execution is the only faithful answer.
 ///
-/// The value the block threw still crosses to the stub caller, which is what
-/// the termination's `handler` carries: `abort()` answers a host message here,
-/// but a block failure is a handler exception and workerd rethrows it whole.
+/// The value the block threw still crosses to the stub caller, class intact,
+/// where `abort()` answers with the text of its reason.
 fn op_actor_fail(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -14711,7 +14732,8 @@ fn op_actor_fail(
         return;
     };
     let cell = frame.storage;
-    let handler = rejection_value(scope, args.get(1));
+    let mut handler = rejection_value(scope, args.get(1));
+    handler.end = Some(ObjectEnd::Reset);
     let state = actor_runtime_state(scope);
     // The event dies below, so the transaction's own catch -- the code that
     // would roll its still-open savepoint back -- never runs. Roll it back
@@ -14728,12 +14750,8 @@ fn op_actor_fail(
         context_id: context.continuation_id(),
         handler: Some(handler),
     });
-    scope.terminate_execution();
+    stop_here(scope);
 }
-
-/// Starts the error of an event that `process.exit()` stopped. The harness
-/// strips it.
-const PROCESS_EXIT_MARK: &str = "__CELLO_PROCESS_EXIT__:";
 
 fn op_process_exit(
     scope: &mut v8::PinScope,
@@ -14760,12 +14778,14 @@ fn op_process_exit(
         storage::break_cell(actor_scope, &error);
     }
     *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("{PROCESS_EXIT_MARK}{error}"),
+        handler: actor_scope
+            .is_some()
+            .then(|| CellHandlerError::object_ended(&error, ObjectEnd::Stopped)),
+        error,
         actor_scope,
         context_id: context.continuation_id(),
-        handler: None,
     });
-    scope.terminate_execution();
+    stop_here(scope);
 }
 
 fn op_log(
@@ -14989,6 +15009,10 @@ fn op_url_parse(
     for (k, v) in fields {
         let key = static_key(scope, k);
         let val = v8_strings::app_text(scope, v);
+        // A component is ASCII. One that is too long for V8 threw.
+        if val.length() != v.len() {
+            return;
+        }
         match o.set(scope, key.into(), val.into()) {
             Some(true) => {}
             // The setter threw. Its exception is already pending, and it names

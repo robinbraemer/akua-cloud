@@ -91,7 +91,7 @@ pub use ops::{
 };
 pub use runtime::{
     cell_dispatch, cell_runtime, engine_api, generation, host_channels, host_services,
-    isolate_pipe, pool, queue_policy, stub_table, worker_cache,
+    isolate_pipe, peer_streams, pool, queue_policy, stub_table, worker_cache,
 };
 pub(crate) use runtime::{cell_host, facet_streams, open_work, queue_batching, wasm_builtins};
 pub use store::{bucket, kv_blob, storage};

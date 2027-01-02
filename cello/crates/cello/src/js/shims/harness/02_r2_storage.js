@@ -449,7 +449,10 @@ class SqlCursor {
   #prefetched;
   #rowsRead;
   #finalizerToken = null;
-  constructor(res) {
+  // The object that asked. A reset ends its query.
+  #state;
+  constructor(res, state) {
+    this.#state = state;
     this.#columns = res.columns;
     this.#rowsWritten = Number(res.rowsWritten || 0);
     this.#cursorId = Number(res.cursorId || 0);
@@ -504,6 +507,7 @@ class SqlCursor {
       this.#deferredError = null;
       throw error;
     }
+    if (this.#cursorId) __assertObjectCurrent(this.#state, "State");
     // workerd answers both members even when done, so a spread, destructure
     // or `Object.keys` of the result matches it (#251 review).
     if (this.#prefetched === null) return { done: true, value: undefined };
@@ -555,6 +559,7 @@ class SqlCursor {
   }
   close() {
     if (this.#cursorId) {
+      __assertObjectCurrent(this.#state, "State");
       // The host refuses a close from another Durable Object; leave this
       // object's state untouched on that path so its owner can still close it.
       const rowsWritten = __sql_cursor_close(this.#cursorId);
@@ -597,7 +602,8 @@ class SqlStorage {
   exec(query, ...binds) {
     __storageAssertActive(this.#storage, "sql.exec");
     if (binds.length === 0) {
-      return new SqlCursor(__sql_cursor_start(this.#scope, query));
+      return new SqlCursor(
+        __sql_cursor_start(this.#scope, query), this.#storage._state);
     }
     // Fast path: pass primitive and binary binds directly as a V8 Array to
     // avoid JSON.stringify + serde_json::from_str on every sql.exec().
@@ -627,7 +633,8 @@ class SqlStorage {
       fast = false;
     }
     if (fast) {
-      return new SqlCursor(__sql_cursor_start(this.#scope, query, binds));
+      return new SqlCursor(
+        __sql_cursor_start(this.#scope, query, binds), this.#storage._state);
     }
     const jsonBinds = [];
     const byteBinds = [];
@@ -648,7 +655,8 @@ class SqlStorage {
     const json = JSON.stringify(jsonBinds);
     return new SqlCursor(byteBinds.length === 0
       ? __sql_cursor_start(this.#scope, query, json)
-      : __sql_cursor_start(this.#scope, query, json, byteBinds));
+      : __sql_cursor_start(this.#scope, query, json, byteBinds),
+      this.#storage._state);
   }
   ingest(input) {
     __storageAssertActive(this.#storage, "sql.ingest");
@@ -1690,11 +1698,13 @@ const __cellHandlerBuild = (details, remote) => {
       }
     }
   }
-  if (remote && value !== null && typeof value === "object") {
-    __primDefineProp(value, "remote", {
+  if (value !== null && typeof value === "object") {
+    const mark = (name) => __primDefineProp(value, name, {
       value: true, enumerable: true, configurable: true, writable: true,
     });
-    if (value instanceof Error)
+    if (remote) mark("remote");
+    if (details?.reset === true) mark("durableObjectReset");
+    if (remote && value instanceof Error)
       value.stack = __remoteStackLine(value.name, value.message);
   }
   return value;
@@ -1990,6 +2000,13 @@ class DurableObjectFacets {
       if (record.aborted) throw record.error;
       return operation(loaded);
     };
+    // The call failed in the facet. One that ended with it is over for this
+    // stub, too, and the next `get` starts another.
+    const fail = (failure, build) => {
+      if (failure.aborted === true && this._running.get(name) === record)
+        this._abort(name, __cellHandlerReplay(failure));
+      throw build(failure);
+    };
     const target = {};
     // Methods share the loaded-worker RPC transport. A facet stub is not
     // awaitable, and a property is a single callable pipeline node.
@@ -2000,9 +2017,12 @@ class DurableObjectFacets {
         if (path.length !== 1)
           throw new Error(
             "Pipelined property paths on facets are not supported yet.");
-        return __rpcDes(await __facet_rpc(
+        const reply = await __facet_rpc(
           loader, className, this._state._scope, record.owner, name, id,
-          propsSc, path[0], __rpcOut(args, false)));
+          propsSc, path[0], __rpcOut(args, false));
+        const failure = __rpcFailure(reply);
+        if (failure !== undefined) fail(failure, __cellHandlerReplay);
+        return __rpcDes(reply);
       }),
     };
     // Arrow closures retain the manager because `target.fetch`'s method
@@ -2028,6 +2048,8 @@ class DurableObjectFacets {
             if (cancelUpload !== undefined) await cancelUpload();
             throw error;
           }
+          if (response.__celloCellError !== undefined)
+            fail(response.__celloCellError, __cellHandlerThrow);
           const responseBody = __hostReplyBody(response.status, response, request.method);
           // The facet's socket lives in the facet's isolate. The target lets
           // the root return the upgrade, or accept the client end that the
@@ -2091,6 +2113,7 @@ class DurableObjectFacets {
     return barrier;
   }
   abort(name, reason) {
+    __assertObjectCurrent(this._state, "FacetManager");
     this._abort(name, reason);
   }
   // A failed critical section reset the parent, or `ctx.abort()` stopped it.

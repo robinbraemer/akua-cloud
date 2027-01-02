@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified by Ryuz Corp (Cello): d1 export; d1 execute --batch; deploy reads stay inside the project; d1 --local targets the cello dev node (upstream #272).
 
@@ -42,11 +43,9 @@ use crate::operator_cell::{Reachable, Subject};
 use std::borrow::Cow;
 
 /// One result row with its keys in SELECT order: the columns as they
-/// arrived, not sorted. `serde_json` without `preserve_order` sorts
-/// `Value::Object` keys, which loses the order a caller needs to turn
-/// the rows back into positional values, so rows serialize through this
-/// wrapper instead of an object. Everything borrows the database reply:
-/// no row is cloned to print it.
+/// arrived, which a caller needs to turn the rows back into positional
+/// values. Everything borrows the database reply: no row is cloned to
+/// print it, as a `Value::Object` would.
 struct OrderedRow<'a> {
     pairs: Vec<(&'a str, &'a Value)>,
 }
@@ -1638,8 +1637,8 @@ mod d1_batch_cli_tests {
         assert_eq!(
             shaped,
             concat!(
-                r#"[{"meta":{"changes":0,"duration":12.5,"rows_read":2},"results":[{"b":2,"a":1},{"b":4,"a":3}],"success":true},"#,
-                r#"{"meta":{"changes":1,"duration":7.5,"rows_read":0},"results":[],"success":true}]"#,
+                r#"[{"meta":{"duration":12.5,"changes":0,"rows_read":2},"results":[{"b":2,"a":1},{"b":4,"a":3}],"success":true},"#,
+                r#"{"meta":{"duration":7.5,"changes":1,"rows_read":0},"results":[],"success":true}]"#,
             )
         );
         let parsed: Value = serde_json::from_str(&shaped).expect("shaped JSON parses");

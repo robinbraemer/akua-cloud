@@ -530,31 +530,12 @@ pub(super) fn op_sql_cursor_start(
                 } else {
                     out.push(rusqlite::types::Value::Integer(i64::from(b)));
                 }
-            } else if value.is_int32() {
-                if let Some(i) = value.int32_value(scope) {
-                    out.push(rusqlite::types::Value::Integer(i64::from(i)));
-                } else {
-                    out.push(rusqlite::types::Value::Null);
-                }
             } else if value.is_number() {
+                // A JavaScript number is a double, so every one binds as REAL,
+                // as in workerd. SQLite itself turns a NaN into NULL, and a
+                // whole number into an INTEGER where the column asks for it.
                 let n = value.number_value(scope).unwrap_or(f64::NAN);
-                // An infinity and a negative zero are REAL values like any
-                // other. SQLite itself turns a NaN into NULL.
-                if !n.is_finite() || (n == 0.0 && n.is_sign_negative()) {
-                    out.push(rusqlite::types::Value::Real(n));
-                } else if n.abs() > 9_007_199_254_740_991.0 {
-                    // Large numbers (e.g. 2**53 = 9007199254740992) must keep
-                    // the exact JSON-derived SQLite INTEGER/REAL encoding and
-                    // decimal-rounding semantics of `json_to_sql`.
-                    let json_val: serde_json::Value = v8::json::stringify(scope, value)
-                        .and_then(|s| serde_json::from_str(&s.to_rust_string_lossy(scope)).ok())
-                        .unwrap_or(serde_json::Value::Null);
-                    out.push(storage::json_to_sql(&json_val, boolean_text));
-                } else if n.fract() == 0.0 {
-                    out.push(rusqlite::types::Value::Integer(n as i64));
-                } else {
-                    out.push(rusqlite::types::Value::Real(n));
-                }
+                out.push(rusqlite::types::Value::Real(n));
             } else if value.is_string() {
                 out.push(rusqlite::types::Value::Text(
                     value.to_rust_string_lossy(scope),

@@ -65,6 +65,14 @@ pub(crate) fn upload_cap() -> usize {
             .unwrap_or(UPLOAD_MAX_PER_PROCESS)
     })
 }
+/// What a caller reads when the process holds as many uploads as it may.
+pub(crate) fn cap_error() -> String {
+    format!(
+        "cello_cap_exceeded: too many live caller-pushed RPC streams on this node \
+         (limit {}); release idle streams",
+        upload_cap()
+    )
+}
 /// Buffered chunks per upload before a push waits for a pull.
 pub(crate) const UPLOAD_CHUNK_CAP: usize = 4;
 /// Buffered bytes per upload before a push waits for a pull.
@@ -127,6 +135,8 @@ struct UploadInner {
     /// backstop cancels whatever a freed heap still held, so a stream
     /// the receiver kept past its call cannot strand its entry.
     receiver: Option<HeapId>,
+    /// Whether another server took the receiving end. Only one may.
+    claimed: bool,
 }
 
 /// One caller-pushed stream: its owning sender heap plus the buffered
@@ -201,6 +211,7 @@ impl UploadTable {
                     touched: false,
                     eof_observed: false,
                     receiver: None,
+                    claimed: false,
                 }),
                 changed: tokio::sync::Notify::new(),
             }),
@@ -304,6 +315,41 @@ impl UploadTable {
                 || inner.eof_observed
                 || inner.receiver_gone
                 || inner.terminal == Some(UploadTerminal::Cancelled)
+        };
+        if remove {
+            self.uploads.remove(id);
+        }
+        upload.changed.notify_waiters();
+    }
+
+    /// Another server takes the receiving end, once. The channel counts as read
+    /// from here on, so what it buffered survives a sender that leaves.
+    pub(crate) fn claim(&mut self, id: &str, heap: HeapId) -> bool {
+        let Some(upload) = self.get(id) else {
+            return false;
+        };
+        let mut inner = upload.inner.lock().expect("upload state poisoned");
+        if inner.claimed || inner.receiver_gone {
+            return false;
+        }
+        inner.claimed = true;
+        inner.touched = true;
+        inner.receiver = Some(heap);
+        true
+    }
+
+    /// The sender has nothing more to say, and the receiver may not have
+    /// started to read: unlike [`Self::abort`], what buffered stays for it. An
+    /// open upload fails, so a stream that broke off never reads as complete.
+    pub(crate) fn finish(&mut self, id: &str) {
+        let Some(upload) = self.get(id) else {
+            return;
+        };
+        let remove = {
+            let mut inner = upload.inner.lock().expect("upload state poisoned");
+            inner.sender_alive = false;
+            inner.terminal.get_or_insert(UploadTerminal::Failed);
+            inner.eof_observed || inner.receiver_gone
         };
         if remove {
             self.uploads.remove(id);
@@ -540,6 +586,39 @@ pub fn cancel_upload(id: &str) {
 /// what is cancelled.
 pub fn abort_upload(id: &str) {
     uploads().lock().expect("upload table poisoned").abort(id);
+}
+
+/// Give the receiving end to another server, once. See [`UploadTable::claim`].
+pub(crate) fn claim_upload(id: &str, heap: HeapId) -> bool {
+    uploads()
+        .lock()
+        .expect("upload table poisoned")
+        .claim(id, heap)
+}
+
+/// The sender has nothing more to say. See [`UploadTable::finish`].
+pub(crate) fn finish_upload(id: &str) {
+    uploads().lock().expect("upload table poisoned").finish(id);
+}
+
+/// Wait until the receiver left.
+pub(crate) async fn upload_receiver_gone(id: &str) {
+    let upload = uploads().lock().expect("upload table poisoned").get(id);
+    let Some(upload) = upload else {
+        return;
+    };
+    loop {
+        let changed = upload.changed.notified();
+        if upload
+            .inner
+            .lock()
+            .expect("upload state poisoned")
+            .receiver_gone
+        {
+            return;
+        }
+        changed.await;
+    }
 }
 
 /// Reap a drained upload whose sender is gone, after a pull resolved
@@ -950,5 +1029,96 @@ mod upload_table_tests {
             Poll::Ready(Ok(got)) => assert_eq!(got.bytes, chunk("z")),
             other => panic!("the push wakes the parked pull, got {other:?}"),
         }
+    }
+
+    /// Every order of a sender and a receiver of a stream from another server.
+    /// The receiver reads to the end or leaves after some reads. It never
+    /// reads an end the source did not reach, it loses no chunk, and nothing
+    /// stays behind once both are done.
+    #[test]
+    fn a_finished_stream_ends_once_and_whole_in_every_order() {
+        use futures_util::FutureExt as _;
+        let mut orders = 0;
+        for (pushes, closes, reads, leaves) in (0..3).flat_map(|pushes| {
+            [false, true].into_iter().flat_map(move |closes| {
+                (0..4).flat_map(move |reads| {
+                    [
+                        (pushes, closes, reads, false),
+                        (pushes, closes, reads, true),
+                    ]
+                })
+            })
+        }) {
+            let (sends, takes) = (pushes + 1 + usize::from(closes), reads + 1);
+            for order in 0_u32..1 << (sends + takes) {
+                if order.count_ones() as usize != sends {
+                    continue;
+                }
+                orders += 1;
+                let mut table = table();
+                table.create(ID.to_string(), owner(1)).expect("create");
+                let (mut sent, mut taken) = (0, 0);
+                // How many chunks arrived, and whether the end was clean.
+                let mut read = (0, None);
+                let pull = |table: &mut UploadTable, read: &mut (usize, Option<bool>)| match table
+                    .pull(ID)
+                    .now_or_never()
+                {
+                    None => {}
+                    Some(Ok(chunk)) if !chunk.done => {
+                        assert_eq!(read.1, None, "a chunk after the end");
+                        assert_eq!(chunk.bytes, vec![read.0 as u8]);
+                        read.0 += 1;
+                    }
+                    Some(ended) => {
+                        read.1.get_or_insert(ended.is_ok());
+                        table.reap_drained(ID);
+                    }
+                };
+                for step in 0..sends + takes {
+                    if order & (1 << step) != 0 {
+                        match sent {
+                            sent if sent < pushes => {
+                                let _ = table.push(ID, vec![sent as u8]).now_or_never();
+                            }
+                            sent if sent == pushes && closes => table.close(ID),
+                            _ => table.finish(ID),
+                        }
+                        sent += 1;
+                    } else if taken < reads {
+                        pull(&mut table, &mut read);
+                        taken += 1;
+                    } else if leaves {
+                        table.cancel(ID);
+                    }
+                }
+                if !leaves {
+                    while read.1.is_none() {
+                        pull(&mut table, &mut read);
+                    }
+                    assert_eq!(read, (pushes, Some(closes)));
+                    table.cancel(ID);
+                }
+                assert!(
+                    table.is_empty(),
+                    "{pushes} {closes} {reads} {leaves} {order:b}"
+                );
+            }
+        }
+        assert!(orders > 500, "{orders} orders");
+    }
+
+    #[test]
+    fn one_server_may_claim_an_upload() {
+        let mut table = table();
+        assert!(!table.claim(ID, owner(2)), "an unknown id claims nothing");
+        table.create(ID.to_string(), owner(1)).expect("create");
+        assert!(table.claim(ID, owner(2)));
+        assert!(!table.claim(ID, owner(3)));
+        // What it buffered outlives the sender: the other server reads it.
+        table.abort(ID);
+        assert_eq!(table.len(), 1);
+        table.cancel(ID);
+        assert!(table.is_empty());
     }
 }

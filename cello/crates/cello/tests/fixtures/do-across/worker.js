@@ -1,6 +1,7 @@
 // Not part of ryuzcorp/cello, added here. See MODIFICATIONS.md.
 // Each route answers what a Worker and the object it calls saw. The test asks
 // the node that owns the object and the other one: both must say the same.
+import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
 
 // A stream to a plan: `sizes` are its chunks, `end` is how it ends. Byte i is a
@@ -44,7 +45,62 @@ async function drain(stream, { stop = Infinity, slow = 0 }) {
 }
 
 let port;
+// Which callbacks of an object ran, kept where a reset does not reach.
+let ran = {};
+// A reset object was in the middle of a query. The next one can clear it all.
+let cursor;
+async function clears(object) {
+  await object().leaveCursor();
+  await object().reset().catch(() => {});
+  return object().clears();
+}
+// What the caller of an ending object hears, and what the same stub says next.
+async function ends(object, hows) {
+  const said = (call) => call.then(() => "lives", (e) => [String(e), ...Object.keys(e).sort()]);
+  const saw = {};
+  for (const how of hows)
+    for (const way of ["rpc", "fetch"]) {
+      const stub = object();
+      const first = way === "rpc" ? stub.end(how) : stub.fetch(`https://do.test/end/${how}`);
+      saw[`${how} ${way}`] = [await said(first), await said(stub.ownName()), await said(object().ownName())];
+    }
+  return saw;
+}
+// Which object dies in its next constructor, and how. Kept like `ran`.
+let dying = {};
+const die = (ctx, how) => {
+  if (how === "throw") throw new RangeError("throw");
+  if (how === "exit") process.exit(4);
+  ctx.abort(how);
+  if (how === "abort, code left") for (const more of [1, 2, 3]) ran[more] = more;
+};
+// An object that dies in its constructor was never there. The call that made it
+// hears why, and the next one makes a new object that works.
+async function dies(object) {
+  const saw = {};
+  for (const how of ["abort", "abort, code left", "throw", "exit"]) {
+    await object().dieNext(how).catch(() => {});
+    const say = (call) => call.then((value) => value, String);
+    saw[how] = [await say(object().works()), await say(object().works())];
+  }
+  return saw;
+}
 export class Across extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    const { [ctx.id.name]: how, ...others } = dying;
+    dying = others;
+    if (how) die(ctx, how);
+  }
+  dieNext(how) { dying[this.ctx.id.name] = how; this.ctx.abort("make a new one"); }
+  async works() {
+    await this.ctx.storage.put("works", "yes");
+    const { works } = this.ctx.storage.sql.exec("SELECT 'sql' AS works").one();
+    // And what it hands to others is its own, not that of the one before it.
+    const other = this.env.OBJECT.getByName(`${this.ctx.id.name}-other`);
+    return [works, await other.calls(() => this.ctx.storage.kv.get("works"))].join();
+  }
+  calls(back) { return back(); }
   log = {};
   kept = {};
   make(plan) { return source(plan, this.log); }
@@ -53,6 +109,8 @@ export class Across extends DurableObject {
   keep(stream, { id }) { this.kept[id] = stream; }
   takeKept(plan) { return drain(this.kept[plan.id], plan); }
   readOn(stream, plan) { drain(stream, plan).then((read) => { this.log[plan.id] = read; }); }
+  twice() { const stream = ReadableStream.from([new Uint8Array(3)]); return [stream, stream]; }
+  one(chunk) { return ReadableStream.from([chunk]); }
   sourceEnd(id) { return this.log[id] ?? null; }
   // An upgrade this object was handed and did not join yet.
   async holdSocket(name) {
@@ -67,20 +125,86 @@ export class Across extends DurableObject {
     return within(answer);
   }
   // What a reset leaves with someone else: a port of this very object.
-  leavePort() {
+  async leavePort() {
+    await this.below().mark("old");
     const { port1, port2 } = new MessageChannel();
+    const ways = {
+      storage: () => this.ctx.storage.kv.put("last", "stale"),
+      facet: () => this.below(),
+      facetAbort: () => this.ctx.facets.abort("below", new Error("stale")),
+      facetDelete: () => this.ctx.facets.delete("below"),
+      abort: () => this.ctx.abort("stale"),
+    };
     port1.onmessage = () => {
-      try { port.saw = ["wrote", this.ctx.storage.kv.put("last", "stale")]; }
-      catch (error) { port.saw = error.message.split(".")[0]; }
+      const saw = {};
+      for (const [way, reach] of Object.entries(ways))
+        try { saw[way] = ["reached", reach()]; }
+        catch (error) { saw[way] = error.message.split(".")[0]; }
+      port.saw = saw;
     };
     port = port2;
   }
   async pokePort() {
+    const below = this.below();
+    await below.mark("kept");
     port.postMessage("go");
     while (port.saw === undefined) await scheduler.wait(1);
-    return [port.saw, this.ctx.storage.kv.get("last")];
+    return { ...port.saw, last: this.ctx.storage.kv.get("last"), below: await below.marked().catch(String) };
   }
+  // Everything an object can wait for that runs its code again later.
+  async waitForAll(origin) {
+    ran = {};
+    const on = (way) => { ran[way] = (ran[way] ?? 0) + 1; };
+    const all = async (way, stream) => { for await (const _ of stream) on(way); };
+    setInterval(on, 20, "interval");
+    AbortSignal.timeout(300).addEventListener("abort", () => on("signal"));
+    this.ctx.waitUntil(scheduler.wait(300).then(() => on("waitUntil")));
+    this.env.OBJECT.getByName(`${this.ctx.id.name}-other`).later(300).then(() => on("rpc"));
+    fetch(`${origin}/ticks`).then(({ body }) => all("fetch", body)).catch(() => {});
+    new EventSource(`${origin}/ticks`).onmessage = () => on("events");
+    const tcp = connect(new URL(origin).host);
+    tcp.closed.catch(() => {});
+    tcp.writable.getWriter().write(new TextEncoder().encode("GET /ticks HTTP/1.1\r\nHost: x\r\n\r\n"));
+    all("tcp", tcp.readable).catch(() => {});
+    await scheduler.wait(200);
+  }
+  later(ms) { return scheduler.wait(ms); }
+  async ranWithin(ms) {
+    const before = { ...ran };
+    await scheduler.wait(ms);
+    return Object.keys(ran).filter((way) => ran[way] !== before[way]).sort();
+  }
+  leaveCursor() {
+    const { sql } = this.ctx.storage;
+    sql.exec("CREATE TABLE numbers (n)");
+    sql.exec("INSERT INTO numbers VALUES (1), (2), (3)");
+    cursor = sql.exec("SELECT n FROM numbers");
+    cursor.next();
+  }
+  async clears() {
+    const saw = {};
+    const ways = {
+      old: () => cursor.next(),
+      drop: () => this.ctx.storage.sql.exec("DROP TABLE numbers").toArray(),
+      deleteAll: () => this.ctx.storage.deleteAll(),
+    };
+    for (const [way, go] of Object.entries(ways))
+      try { saw[way] = await go() ?? null; }
+      catch (error) { saw[way] = error.message.split(".")[0]; }
+    return saw;
+  }
+  mark(value) { this.value = value; }
+  marked() { return this.value; }
   reset() { this.ctx.abort("reset"); }
+  // Every way an object can end with the call that is running.
+  end(how) {
+    if (how === "exit") process.exit(3);
+    if (how === "block") return this.ctx.blockConcurrencyWhile(() => { throw new RangeError("block"); });
+    if (how === "later") return new Promise(() => setTimeout(() => this.ctx.abort("later"), 5));
+    this.ctx.abort(new RangeError("größer"));
+  }
+  below() { return this.ctx.facets.get("below", () => ({ class: this.ctx.exports.Across })); }
+  endBelow() { return ends(() => this.below(), ["abort", "later", "block"]); }
   ownName() { return this.ctx.id.name; }
   größe() { return this.ctx.id.name.length; }
   seen = [];
@@ -94,6 +218,8 @@ export class Across extends DurableObject {
     ws.send(typeof data === "string" ? `echo ${data}` : data);
   }
   async fetch(request) {
+    const how = new URL(request.url).pathname.split("/end/")[1];
+    if (how) return this.end(how);
     this.seen.push([...request.headers.keys()].sort());
     const { 0: client, 1: server } = new WebSocketPair();
     if (new URL(request.url).pathname === "/hibernate") this.ctx.acceptWebSocket(server);
@@ -173,6 +299,25 @@ async function resetUnder(object, stub) {
   saw.port = await object().pokePort();
   return saw;
 }
+// What still calls back into an object: all of it while the object lives, and
+// nothing once it was reset.
+async function callbacks(object, origin) {
+  await object().waitForAll(origin);
+  const alive = await object().ranWithin(1_000);
+  await object().waitForAll(origin);
+  await object().reset().catch(() => {});
+  return { alive, reset: await object().ranWithin(1_000) };
+}
+// Something to listen to.
+function ticks() {
+  const body = new ReadableStream({
+    async pull(controller) {
+      await scheduler.wait(20);
+      controller.enqueue(new TextEncoder().encode("data: tick\n\n"));
+    },
+  });
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
 // What a stream may not do, whichever way it crossed and wherever it ends:
 // lose a byte, repeat one, end early without an error, or leave its source
 // running once the reader left. A source that hangs learns it with its next
@@ -205,6 +350,26 @@ async function sentTwice(stub) {
   const sent = ReadableStream.from([new Uint8Array(3)]);
   return [(await stub.take(sent, {})).at, await stub.take(sent, {}).catch(String)];
 }
+// What a stream may carry, and that a stream someone read from is not sent.
+async function streamRules(stub) {
+  const text = async (stream) => {
+    try { return await new Response(stream).text(); } catch (e) { return String(e); }
+  };
+  const give = (stream) => stub.take(stream, {}).catch(String);
+  const from = (chunk) => ReadableStream.from([chunk]);
+  const read = await stub.one("abc"), reader = read.getReader();
+  await reader.read();
+  reader.releaseLock();
+  return {
+    text: [await text(await stub.one("grün")), (await give(from("grün"))).at],
+    number: [await text(await stub.one(1)), (await give(from(1))).end],
+    partly: await give(read),
+    // Twice in one call, by itself and as the body of a response.
+    both: await Promise.all([from(new Uint8Array(3)), new Response(from(new Uint8Array(3)))]
+      .map((sent) => stub.take(sent, { sent }).catch(String))),
+    answered: await stub.twice().catch(String),
+  };
+}
 function randomPlan(random, id) {
   const pick = (...of) => of[Math.floor(random() * of.length)];
   const sizes = Array.from({ length: Math.floor(random() * 12) }, () =>
@@ -226,10 +391,19 @@ async function randomStreams(stub, seed, count) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/ticks") return ticks();
     const stub = env.OBJECT.getByName(url.searchParams.get("name"));
     const answer = { name: url.searchParams.get("name"), caller: env.CELLO_NODE ?? null, throwerNode: await stub.node() };
     if (url.pathname === "/socket") {
-      answer.saw = {};
+      // Odd, but an upgrade may carry a body, and the object need not read it.
+      const upgrade = { method: "POST", body: new Uint8Array(300_000), headers: { Upgrade: "websocket" } };
+      const ws = (await stub.fetch("https://do.test/", upgrade)).webSocket;
+      const heard = new Promise((resolve) => ws.addEventListener("message", ({ data }) => resolve(data)));
+      ws.accept();
+      ws.send("posted");
+      answer.saw = { posted: await within(heard) };
+      ws.close();
+      await stub.takeSeen();
       for (const path of ["/regular", "/hibernate"])
         for (const closer of ["worker", "object"])
           answer.saw[`${path} closed by ${closer}`] = await kept(stub, path, closer).catch((e) => String(e));
@@ -250,13 +424,27 @@ export default {
     if (url.pathname === "/join") answer.saw = await holder.joinHeld();
     // The object that is reset is the one the caller's node may not own.
     if (url.pathname === "/reset") answer.saw = await resetUnder(() => env.OBJECT.getByName(answer.name), holder);
+    if (url.pathname === "/callbacks") answer.saw = await callbacks(() => env.OBJECT.getByName(answer.name), url.origin);
+    if (url.pathname === "/end") answer.saw = await ends(() => env.OBJECT.getByName(answer.name), ["abort", "later", "block", "exit"]);
+    if (url.pathname === "/clears") answer.saw = await clears(() => env.OBJECT.getByName(answer.name));
+    if (url.pathname === "/dies") answer.saw = await dies(() => env.OBJECT.getByName(answer.name));
+    if (url.pathname === "/end-below") answer.saw = await stub.endBelow();
     if (url.pathname === "/names") answer.saw = await names(env, answer.name);
     const ask = (key) => url.searchParams.get(key);
     if (url.pathname === "/streams") answer.saw = await randomStreams(stub, Number(ask("seed")), Number(ask("count")));
     if (url.pathname === "/stream-twice") answer.saw = await sentTwice(stub);
+    if (url.pathname === "/stream-rules") answer.saw = await streamRules(stub);
     // The Worker is done while the object still reads what it sent.
     if (url.pathname === "/stream-leave")
       await stub.readOn(source({ id: "w", sizes: [5, 70_000], end: "hang" }, {}), { id: ask("id") });
+    // The object keeps a stream from the Worker, or the other way around, and
+    // one of their nodes dies meanwhile.
+    if (url.pathname === "/stream-wait")
+      answer.saw = await drain(await stub.make({ id: "w", sizes: [5, 70_000], end: "hang" }), {});
+    if (url.pathname === "/stream-give") {
+      await stub.readOn(source({ id: "w", sizes: [5, 70_000], end: "hang" }, {}), { id: ask("id") });
+      await scheduler.wait(60_000);
+    }
     if (url.pathname === "/source-end") answer.saw = await stub.sourceEnd(ask("id"));
     if (url.pathname === "/seen") answer.saw = await stub.takeSeen();
     return Response.json(answer);

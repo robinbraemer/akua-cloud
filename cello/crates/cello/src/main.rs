@@ -43,7 +43,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -353,7 +353,7 @@ fn drain_proof_complete(
 type HttpReply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 
 use cello::peer_auth::{OVERLOAD_HEADER, STALE_ROUTE_HEADER, STALE_ROUTE_VALUE};
-use cello::peer_failure::{RemoteHandlerFailure, HANDLER_FAILURE_HEADER};
+use cello::peer_failure::{RemoteHandlerFailure, HANDLER_FAILURE_HEADER, OBJECT_END_HEADER};
 const DURABLE_OBJECT_ROUTING_ERROR_MARKER: &str = "__CELLO_DO_ROUTING_ERROR__:";
 
 fn owner_unreachable(scope: &str, owner: &str, source: anyhow::Error) -> anyhow::Error {
@@ -1841,6 +1841,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .and_then(|value| value.to_str().ok())
                             .unwrap_or_default()
                             .to_string();
+                        let end = response.headers().get(OBJECT_END_HEADER);
+                        let end =
+                            end.and_then(|end| cello::peer_failure::object_end(end.as_bytes()));
                         // Bound before parsing: the body is a peer's word, and
                         // an unreadable one still has to fail as the handler's
                         // failure rather than as an application response.
@@ -1850,8 +1853,9 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                 .await
                                 .ok()
                                 .map(|body| body.to_bytes());
-                        let handler =
+                        let mut handler =
                             cello::peer_failure::remote_handler_failure(&version, body.as_deref());
+                        handler.end = end;
                         return Err(anyhow::Error::new(RemoteHandlerFailure(handler)));
                     }
                     // The owner's reply bytes cross the tunnel opaquely; decode
@@ -2016,11 +2020,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                         Err(LocalRequestFailure::Handler(error)) => {
                             match cello::engine_api::cell_handler_error(&error) {
                                 Some(handler) => cello::js::RpcData::V8(
-                                    cello::engine_api::rpc_failure_bytes(
-                                        handler,
-                                        cello::engine_api::cell_aborted(&error),
-                                    )
-                                    .into(),
+                                    cello::engine_api::rpc_failure_bytes(handler).into(),
                                 ),
                                 None => {
                                     return Err(local_request_error(LocalRequestFailure::Handler(
@@ -2307,6 +2307,52 @@ async fn release_stub_to_owner(app: &AppHandle, scope: &str, stub_id: &str, epoc
     });
 }
 
+/// Fetch a stream another node sent into the upload its receiver reads here.
+/// The address comes from the node's lease, which is not read again for every
+/// stream. An address that fails may be from before a restart, so a fresh
+/// lease gets one more try: an id is given out once, and a second request can
+/// never read a stream twice.
+async fn receive_peer_stream(
+    app: AppHandle,
+    leases: Arc<BucketOwnership>,
+    known: Arc<Mutex<HashMap<String, String>>>,
+    request: cello::peer_streams::PeerStreamReq,
+) {
+    let node = request.node.as_str();
+    let ask = async |addr: &str| {
+        let peer = peer_tunnel::Peer {
+            http: &app.peer_http,
+            auth: &app.peer_auth,
+            addr,
+            node,
+        };
+        peer_tunnel::stream(&peer, &request.id).await
+    };
+    let open = async {
+        let addr = known.lock().unwrap().get(node).cloned();
+        if let Some(addr) = addr {
+            if let Ok(body) = ask(&addr).await {
+                return Ok(body);
+            }
+        }
+        let lease = leases.read_node_lease(node).await?;
+        let lease = lease.filter(|lease| lease.expires_ms > now_ms());
+        let addr = lease
+            .with_context(|| format!("{node} has no live lease"))?
+            .addr;
+        let body = ask(&addr).await?;
+        known.lock().unwrap().insert(node.to_string(), addr);
+        Ok(body)
+    };
+    let open = async {
+        open.await
+            .map_err(|error: anyhow::Error| format!("{error:#}"))
+    };
+    if let Err(error) = cello::peer_streams::fill(request.upload, open).await {
+        tracing::debug!(node, error, "a stream from another node broke off");
+    }
+}
+
 async fn dispatch_stub_call(app: AppHandle, call: RpcStubReq) {
     let RpcStubReq {
         scope,
@@ -2524,7 +2570,8 @@ fn internal_do_worker_error(error: anyhow::Error) -> HttpReply {
     // caller on another node rejects exactly as a local caller does (#226).
     // Every other failure keeps the version 1 text body: the header still
     // means "the handler failed", and the message is the owner's reason.
-    let (version, body) = match cello::engine_api::cell_handler_error(&error) {
+    let handler = cello::engine_api::cell_handler_error(&error);
+    let (version, body) = match handler {
         Some(handler) => (
             cello::peer_failure::VERSION_STRUCTURED,
             cello::peer_failure::structured_body(handler),
@@ -2536,6 +2583,12 @@ fn internal_do_worker_error(error: anyhow::Error) -> HttpReply {
         hyper::header::HeaderName::from_static(HANDLER_FAILURE_HEADER),
         hyper::header::HeaderValue::from_str(version).expect("a static version token"),
     );
+    if let Some(end) = handler.and_then(|handler| handler.end) {
+        failed.headers_mut().insert(
+            hyper::header::HeaderName::from_static(OBJECT_END_HEADER),
+            hyper::header::HeaderValue::from_static(cello::peer_failure::object_end_value(end)),
+        );
+    }
     failed
 }
 
@@ -3196,15 +3249,9 @@ pub(crate) async fn dispatch_forwarded_rpc(
                     .status(StatusCode::OK)
                     .header("content-type", "application/octet-stream")
                     .body(
-                        Full::new(
-                            cello::engine_api::rpc_failure_bytes(
-                                handler,
-                                cello::engine_api::cell_aborted(&error),
-                            )
-                            .into(),
-                        )
-                        .map_err(|never| match never {})
-                        .boxed_unsync(),
+                        Full::new(cello::engine_api::rpc_failure_bytes(handler).into())
+                            .map_err(|never| match never {})
+                            .boxed_unsync(),
                     )
                     .expect("RPC failure response"),
             ),
@@ -4953,6 +5000,9 @@ async fn async_main(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("cello-{}", std::process::id())));
     let node = cello::machine::resolve_node_session_id(std::env::var("CELLO_NODE").ok(), &data_dir);
+    // Before the first isolate: each one learns the name of its node once.
+    let (peer_stream_tx, mut peer_stream_rx) = mpsc::unbounded_channel();
+    cello::peer_streams::set_peer_streams(node.clone(), peer_stream_tx);
     let clean_reload_node = node.clone();
     cello::control_plane::install_reexec_node_session_id(&node)?;
     let probe_public_key = cello::peer_probe::install_signer()?;
@@ -5624,6 +5674,17 @@ async fn async_main(
             }
         });
     }
+    if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
+        let (app, leases) = (app.clone(), bucket_ownership.clone());
+        let known = Arc::new(Mutex::new(HashMap::new()));
+        tokio::spawn(async move {
+            while let Some(request) = peer_stream_rx.recv().await {
+                let (app, leases, known) = (app.clone(), leases.clone(), known.clone());
+                tokio::spawn(receive_peer_stream(app, leases, known, request));
+            }
+        });
+    }
+    tokio::spawn(cello::peer_streams::release_unreceived());
     let (rpc_call_tx, mut rpc_call_rx) = mpsc::unbounded_channel();
     cello::js::set_rpc_call_tx(rpc_call_tx);
     let (stub_call_tx, mut stub_call_rx) = mpsc::unbounded_channel();

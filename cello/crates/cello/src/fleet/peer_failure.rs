@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): versioned handler-failure body across nodes
 // (#226). Apache-2.0.
 
@@ -41,13 +42,32 @@
 //! [`MAX_VALUE_BYTES`]. Nothing a peer sends reaches the isolate as anything
 //! but a `CellHandlerError` the caller would have produced itself.
 
-use crate::engine_api::{CellHandlerError, CellHandlerKind};
+use crate::engine_api::{CellHandlerError, CellHandlerKind, ObjectEnd};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 /// The header that marks a peer reply as a handler failure. Its value is the
 /// body version ([`VERSION_STRUCTURED`] or the legacy text form).
 pub const HANDLER_FAILURE_HEADER: &str = "x-cells-handler-failure";
+
+/// What ended the object, when the failure did ([`ObjectEnd`]). A header of its
+/// own, because a reader of version `2` refuses a field it does not know.
+pub const OBJECT_END_HEADER: &str = "x-cells-object-end";
+
+pub fn object_end_value(end: ObjectEnd) -> &'static str {
+    match end {
+        ObjectEnd::Reset => "reset",
+        ObjectEnd::Stopped => "stopped",
+    }
+}
+
+pub fn object_end(value: &[u8]) -> Option<ObjectEnd> {
+    match value {
+        b"reset" => Some(ObjectEnd::Reset),
+        b"stopped" => Some(ObjectEnd::Stopped),
+        _ => None,
+    }
+}
 
 /// The legacy text body's prefix (version `1`). A caller strips it so an
 /// error's message is the handler's own words, not the host's wrapper.
@@ -224,6 +244,7 @@ pub fn decode_body(version: &str, body: &[u8]) -> Option<CellHandlerError> {
         name: parsed.name,
         message: parsed.message,
         value,
+        end: None,
     })
 }
 
@@ -253,6 +274,7 @@ pub fn legacy_handler_failure(message: &str) -> CellHandlerError {
         name: "Error".to_string(),
         message: message.to_string(),
         value: None,
+        end: None,
     }
 }
 
@@ -312,24 +334,28 @@ mod tests {
             name: "TypeError".to_string(),
             message: "bad type".to_string(),
             value: None,
+            end: None,
         });
         round_trip(CellHandlerError {
             kind: CellHandlerKind::Dom,
             name: "AbortError".to_string(),
             message: "aborted!".to_string(),
             value: None,
+            end: None,
         });
         round_trip(CellHandlerError {
             kind: CellHandlerKind::Object,
             name: "ObjError".to_string(),
             message: "obj msg".to_string(),
             value: Some(vec![1, 2, 3, 4]),
+            end: None,
         });
         round_trip(CellHandlerError {
             kind: CellHandlerKind::Primitive,
             name: "Error".to_string(),
             message: "plain string".to_string(),
             value: None,
+            end: None,
         });
     }
 
@@ -358,6 +384,7 @@ mod tests {
             name: "ObjError".to_string(),
             message: "obj msg".to_string(),
             value: Some(vec![7u8; MAX_VALUE_BYTES + 1]),
+            end: None,
         };
         let body = structured_body(&handler);
         let decoded = decode_body(VERSION_STRUCTURED, body.as_bytes()).expect("degrades");
@@ -414,6 +441,7 @@ mod tests {
             name: "BigError".to_string(),
             message: "\u{1}".repeat(MAX_MESSAGE_BYTES),
             value: Some(vec![1, 2, 3]),
+            end: None,
         };
         let body = structured_body(&handler);
         assert!(body.len() <= MAX_BODY_BYTES, "{} bytes", body.len());
@@ -434,6 +462,7 @@ mod tests {
             name: "Error".to_string(),
             message: "\u{0}".repeat(MAX_MESSAGE_BYTES),
             value: None,
+            end: None,
         };
         let body = structured_body(&handler);
         assert!(body.len() <= MAX_BODY_BYTES, "{} bytes", body.len());

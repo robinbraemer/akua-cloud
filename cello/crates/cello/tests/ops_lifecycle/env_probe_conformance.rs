@@ -229,6 +229,10 @@ fn vars_keep_their_json_type() {
     assert_eq!(probe["handlerEnv"][4][1]["a"]["b"], 1.5);
     assert_eq!(probe["handlerEnv"][4][1]["__proto__"]["c"], 1);
     assert_eq!(probe["protoIntact"], true, "{body}");
+    // The keys of an object stay as written.
+    let written = r#"{"z":0,"a":{"b":1.5},"__proto__":{"c":1}}"#;
+    assert!(body.contains(written), "GET /json: {body}");
+    assert_eq!(probe["procEnv"][4], written);
     assert_eq!(probe["procEnv"][0], "5");
     assert_eq!(probe["procEnv"][1], "true");
     assert_eq!(probe["procEnv"][2], "null");

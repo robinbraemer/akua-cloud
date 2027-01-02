@@ -64,9 +64,10 @@ const __abortedCtxs = new Map();
 // wrapped reason, later ops with Workerd's post-abort message
 // (upstream TODO(bug): should propagate the reason, but doesn't).
 class __ActorAbort { constructor(reason) { this.reason = reason; } }
+const __hostEndedError = () => new Error(
+  "The execution context which hosts this callback is no longer running.");
 const __postAbortError = (aborted) => aborted instanceof __ActorAbort
-  ? new Error("The execution context which hosts this callback " +
-      "is no longer running.")
+  ? __hostEndedError()
   : aborted;
 // ctx id -> Set of live stub handles (metas) the context holds.
 const __ctxStubs = new Map();
@@ -262,22 +263,35 @@ const __hostStubLocals = new Map();
 // cannot pollute the receiver's idNames.
 let __nextStubId = 1;
 let __stubIsolate = Math.random().toString(36).slice(2);
-__cello.__setStubIsolate = (id) => { __stubIsolate = id; };
+// The server this isolate runs on. A stream marker names it, so a receiver on
+// another server knows where to fetch the bytes.
+let __stubNode;
+__cello.__setStubIsolate = (id, node) => {
+  __stubIsolate = id;
+  __stubNode = node;
+};
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find
   // and abort the contexts hosting its exported stubs, and an op on
   // the stub can queue on that cell's input gate. `section` is the
   // critical section running at lift time, if any -- an op on this
-  // stub re-enters it rather than queueing behind it.
-  const scope = __currentActorScope() || undefined;
+  // stub re-enters it rather than queueing behind it. `state` is the
+  // object itself: the scope passes on to the one that replaces it.
+  const event = __currentActorEvent();
+  const scope = event?.scope || undefined;
   const entry = {
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
+    state: event?.constructing ?? __cell.instances[scope]?.__celloState,
     section: __cellBlocks.get(scope)?.holder ?? null,
   };
   __stubEntries.set(entry.id, entry);
   return entry;
 };
+// Whether the object that minted the entry was reset. Its code must not run
+// again: it would show and send what the reset took back.
+const __hostEnded = (entry) =>
+  entry.state !== undefined && __objectReplaced(entry.state);
 // Actors broken in JS: scope -> reason. Workerd's DO ctx.abort
 // rejects in-flight and future calls; when the abort fires under a
 // same-isolate stub caller, terminate_execution would unwind that
@@ -381,7 +395,7 @@ const __disposeStub = (meta) => {
     return;
   }
   const disposer = entry.target?.[Symbol.dispose];
-  if (typeof disposer === "function")
+  if (typeof disposer === "function" && !__hostEnded(entry))
     Promise.resolve().then(() => disposer.call(entry.target));
 };
 // Workerd's param-disposal rule: params received by the target are
@@ -576,15 +590,15 @@ const __readableBridge = (reader) => {
   const bridge = {
     done: false,
     async read() {
-      let result;
+      // Only bytes cross, and a string is its UTF-8, as in workerd.
       try {
-        result = await reader.read();
+        const { done, value } = await reader.read();
+        if (done) bridge.done = true;
+        return done ? { done } : { done, value: __bodyPumpChunk(value) };
       } catch (error) {
-        bridge.done = true;
+        bridge.cancel();
         throw error;
       }
-      if (result.done) bridge.done = true;
-      return result;
     },
     cancel() {
       if (bridge.done) return;
@@ -616,6 +630,8 @@ const __writableBridge = (writer) => {
 const __liftStream = (v, host = false, collector = null) => {
   const readable = v instanceof ReadableStream;
   const key = readable ? "__cello$rs" : "__cello$ws";
+  if (readable && !v.locked && __cello.$$readableState(v).disturbed)
+    throw new TypeError("This ReadableStream is disturbed.");
   const meta = __rpcStreamMeta.get(v);
   if (meta !== undefined && !meta.disposed && !v.locked) {
     // Re-serializing a received, untouched stream forwards the
@@ -632,13 +648,14 @@ const __liftStream = (v, host = false, collector = null) => {
       try {
         __stub_handoff(coords.id);
       } catch {}
-      return { [key]: coords.id, t: __stubIsolate, h: 1,
+      return { [key]: coords.id, t: __stubIsolate, h: 1, n: __stubNode,
                scope: coords.scope, epoch: coords.epoch, gen: coords.gen };
     }
     // A received upload forwards its channel id the same way. Uploads
     // track no reader holds, so nothing else moves.
     if (meta.entry.upload !== undefined) {
-      return { [key]: meta.entry.upload.id, t: __stubIsolate, h: 2 };
+      return { [key]: meta.entry.upload.id, t: __stubIsolate, h: 2,
+               n: __stubNode };
     }
     return { [key]: meta.entry.id, t: __stubIsolate };
   }
@@ -661,14 +678,14 @@ const __liftStream = (v, host = false, collector = null) => {
         : __writableBridge(v.getWriter()));
       __recordHostStub(entry, kind, coords);
       if (collector !== null) collector.entries.push({ entry, bridge: true });
-      return { [key]: coords.id, t: __stubIsolate, h: 1,
+      return { [key]: coords.id, t: __stubIsolate, h: 1, n: __stubNode,
                scope: coords.scope, epoch: coords.epoch,
                gen: coords.generation };
     }
     if (readable) {
       const upload = __exportUpload(v);
       if (upload !== null)
-        return { [key]: upload, t: __stubIsolate, h: 2 };
+        return { [key]: upload, t: __stubIsolate, h: 2, n: __stubNode };
     }
   }
   const bridge = readable
@@ -730,15 +747,9 @@ const __exportUpload = (v) => {
           clean = true;
           return;
         }
-        const value = next.value;
-        const kind = __bodyChunkKind(value);
-        if (kind !== __BODY_CHUNK_TYPED && kind !== __BODY_CHUNK_DATA_VIEW) {
-          __upload_fail(id);
-          return;
-        }
-        // Throws on a forged view; the catch below fails the upload rather
-        // than pushing a window the guest only claimed.
-        const bytes = __hostChunk(value, "an upload body must yield bytes");
+        // Throws on anything but text and bytes; the catch below fails the
+        // upload.
+        const bytes = __bodyPumpChunk(next.value);
         for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
           await __upload_push(id, bytes.subarray(offset, offset + 64 * 1024));
         }
@@ -1061,6 +1072,7 @@ const __installDoTable = (root, table) => {
   }
   return out;
 };
+const __STREAM_SENT = {};
 // Replace stub-able values with wire markers. Runs only after a
 // plain clone failed, so plain-data serialization never pays for
 // it. Passing an existing stub transfers its reference: the
@@ -1094,6 +1106,11 @@ const __stubLift = (value, allowCapabilities = true, originals, collector = null
   const doOnly = allowCapabilities === "do";
   const allowAll = allowCapabilities === true;
   const host = allowCapabilities === "host";
+  let sentStream = false;
+  const liftStream = (v) => {
+    caps = sentStream = true;
+    return __liftStream(v, host, collector);
+  };
   // A buffered body crosses as its bytes; a live-stream body
   // crosses as a stream handle (a capability, so the reply
   // roots its callee context and the pulls keep working).
@@ -1102,14 +1119,16 @@ const __stubLift = (value, allowCapabilities = true, originals, collector = null
     // so a Request's body state must be read through its own class.
     const state = __bodyOwnerState(v);
     if (state.bytes !== null) return state.bytes;
-    caps = true;
-    return __liftStream(v.body, host, collector);
+    return liftStream(v.body);
   };
   const lift = (v, path) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = __mapGet(seen, v);
     if (cached !== undefined) {
+      // A second receiver would read an end the stream did not have.
+      if (cached === __STREAM_SENT)
+        throw new TypeError("This ReadableStream is currently locked to a reader.");
       // The same stub at a second path needs its own host-table entry.
       if (cached === null) {
         try {
@@ -1232,6 +1251,7 @@ const __stubLift = (value, allowCapabilities = true, originals, collector = null
     // is the one wire copy), and no signal -- the receiver mints
     // a fresh one. A live stream body cannot cross yet.
     let marker;
+    sentStream = false;
     if (v instanceof Headers) {
       if (!allowAll && !host) return v;
       marker = { "__cello$hdr": [...v] };
@@ -1258,14 +1278,13 @@ const __stubLift = (value, allowCapabilities = true, originals, collector = null
     } else if (v instanceof ReadableStream ||
                v instanceof WritableStream) {
       if (!allowAll && !host) return v;
-      caps = true;
-      marker = __liftStream(v, host, collector);
+      marker = liftStream(v);
     } else if (v instanceof AbortSignal) {
       marker = __liftSignal(v);
     }
     if (marker !== undefined) {
       lifted = true;
-      __mapSet(seen, v, marker);
+      __mapSet(seen, v, sentStream ? __STREAM_SENT : marker);
       return marker;
     }
     const proto = __primGetProto(v);
@@ -1409,6 +1428,17 @@ const __reviveResponse = (marker, revive) => {
 const __foreignStreamOp = () => Promise.reject(new Error(
   "RPC streams cannot cross isolate boundaries yet."));
 const __reviveStream = (marker, id, readable, handles) => {
+  // Another server sent the stream. This server fetches its bytes into an
+  // upload channel of its own, and the receiver reads that one like any other.
+  if (readable && marker.n !== undefined && marker.n !== __stubNode &&
+      (marker.h === 1 || marker.h === 2)) {
+    try {
+      id = __stream_from(marker.n, id);
+    } catch (error) {
+      throw __isCapExceeded(error) ? __capError(error) : error;
+    }
+    marker = { h: 2 };
+  }
   // A host marker revives over the stub channel, whichever isolate this
   // is -- including the minting one. Same wrappers as below, same
   // disconnect errors, one bounded op per chunk. The revive acquires
@@ -1768,6 +1798,7 @@ const __rpcWalk = async (root, path, args, entrypointRoot) => {
       // A host stub mid-walk continues over the stub channel.
       if (meta.entry.host !== undefined)
         return await __hostStubOp(meta, path.slice(i), args);
+      if (__hostEnded(meta.entry)) throw __hostEndedError();
       const rest = path.slice(i);
       // A mid-walk stub rooted in an ended context continues in the
       // ambient (drive) context instead: reviving under the dead id would
@@ -1855,6 +1886,7 @@ const __stubOp = (meta, path, args, token = 0) => {
     // that failed refuses what queued.
     const cell = entry.scope;
     if (cell !== undefined) await __enterFromOutside(cell, entry.section);
+    if (__hostEnded(entry)) throw __hostEndedError();
     const reply = await __ctxRun(runCtx,
       () => __rpcRun(async () => {
         const decoded =

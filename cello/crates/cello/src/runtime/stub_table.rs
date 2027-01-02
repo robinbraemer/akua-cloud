@@ -169,6 +169,8 @@ pub struct HostStub {
     /// for the receiver. Separate from `release_requested`, which marks
     /// a routed dispose; `acquire` clears both.
     in_transit: bool,
+    /// When it was last minted, received, called or handed off.
+    used_ms: u64,
 }
 
 /// Why an operation on a presented id was refused. Carries no id: ids are
@@ -308,12 +310,51 @@ impl HostStubTable {
             .collect()
     }
 
-    /// `id` was minted, received or called. The table has no clock.
+    /// `id` was minted, received, called or handed off. The table has no clock.
     fn used(&mut self, id: &str, now_ms: u64) {
-        let scope = self.stubs.get(id).map(|stub| &stub.scope);
-        if let Some(stubs) = scope.and_then(|scope| self.scopes.get_mut(scope)) {
+        let Some(stub) = self.stubs.get_mut(id) else {
+            return;
+        };
+        stub.used_ms = now_ms;
+        if let Some(stubs) = self.scopes.get_mut(&stub.scope) {
             stubs.used_ms = now_ms;
         }
+    }
+
+    /// Another server takes a stream nobody holds, once. Returns the scope of
+    /// its owner.
+    pub(crate) fn claim_stream(&mut self, id: &str, holder: HeapId) -> Option<String> {
+        let stub = self.stubs.get(id)?;
+        if stub.kind != StubKind::Readable || stub.release_requested || !stub.holders.is_empty() {
+            return None;
+        }
+        let scope = stub.scope.clone();
+        self.acquire(id, holder);
+        Some(scope)
+    }
+
+    /// The streams that left for a receiver before `before_ms` and reached
+    /// none: a server that dies between the answer and the first read cannot
+    /// say so. The caller routes each one's dispose to its owner.
+    pub(crate) fn release_unreceived(&mut self, before_ms: u64) -> Vec<OrphanedStub> {
+        let mut orphaned = Vec::new();
+        for (id, stub) in self.stubs.iter_mut() {
+            if stub.kind != StubKind::Readable
+                || stub.release_requested
+                || !stub.holders.is_empty()
+                || stub.used_ms >= before_ms
+            {
+                continue;
+            }
+            stub.release_requested = true;
+            stub.in_transit = false;
+            orphaned.push(OrphanedStub {
+                id: id.clone(),
+                scope: stub.scope.clone(),
+                epoch: stub.epoch,
+            });
+        }
+        orphaned
     }
 
     fn remove(&mut self, id: &str) -> Option<HostStub> {
@@ -365,6 +406,7 @@ impl HostStubTable {
                 pins: 0,
                 release_requested: false,
                 in_transit: false,
+                used_ms: 0,
             },
         );
         Ok(())
@@ -657,10 +699,25 @@ pub fn acquire_host_stub(id: &str, holder: HeapId) -> bool {
 
 /// Move one hold off the sending isolate for a forwarded handle.
 pub fn handoff_host_stub(id: &str, holder: HeapId) {
+    let mut table = host_stubs().lock().expect("stub table poisoned");
+    table.used(id, crate::asyncrt::mono_ms());
+    table.handoff(id, holder);
+}
+
+/// Give a stream to another server, once. See [`HostStubTable::claim_stream`].
+pub(crate) fn claim_host_stream(id: &str, holder: HeapId) -> Option<String> {
+    let mut table = host_stubs().lock().expect("stub table poisoned");
+    table.used(id, crate::asyncrt::mono_ms());
+    table.claim_stream(id, holder)
+}
+
+/// Collect the streams nobody received. See
+/// [`HostStubTable::release_unreceived`].
+pub(crate) fn release_unreceived_streams(before_ms: u64) -> Vec<OrphanedStub> {
     host_stubs()
         .lock()
         .expect("stub table poisoned")
-        .handoff(id, holder);
+        .release_unreceived(before_ms)
 }
 
 /// Drop one hold of `holder` for `id`. When the last hold goes the caller
@@ -1362,5 +1419,50 @@ mod host_stub_table_tests {
         assert!(!settled, "sustained failure exhausts the rounds");
         assert_eq!(drives.load(Ordering::SeqCst), 4);
         assert_eq!(waits.load(Ordering::SeqCst), 4);
+    }
+
+    fn mint_stream(table: &mut HostStubTable, id: &str) {
+        let scope = SCOPE.to_string();
+        table
+            .mint(id.to_string(), scope, EPOCH, GENERATION, StubKind::Readable)
+            .expect("mint under the caps");
+    }
+
+    #[test]
+    fn one_server_may_claim_a_stream_nobody_holds() {
+        let mut table = table();
+        mint(&mut table, ID);
+        assert_eq!(table.claim_stream(ID, holder(1)), None, "not a stream");
+        let stream = "ffffffffffffffffffffffffffffffff";
+        mint_stream(&mut table, stream);
+        assert_eq!(
+            table.claim_stream(stream, holder(1)).as_deref(),
+            Some(SCOPE)
+        );
+        assert_eq!(table.claim_stream(stream, holder(2)), None, "taken");
+        // A received stream that is sent on is on its way again.
+        table.handoff(stream, holder(1));
+        assert!(table.claim_stream(stream, holder(2)).is_some());
+        table.release_hold(stream, holder(2));
+        assert_eq!(table.claim_stream(stream, holder(3)), None, "released");
+    }
+
+    #[test]
+    fn a_stream_nobody_receives_is_released_once_and_late() {
+        let mut table = table();
+        mint(&mut table, ID);
+        let (lost, held) = ("f".repeat(32), "e".repeat(32));
+        for id in [&lost, &held] {
+            mint_stream(&mut table, id);
+            table.used(id, 10);
+        }
+        table.acquire(&held, holder(1));
+        assert!(table.release_unreceived(10).is_empty(), "not yet");
+        let released = table.release_unreceived(11);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, lost);
+        assert!(table.release_unreceived(99).is_empty(), "only once");
+        assert_eq!(table.take_for_route(&lost), TakeAction::Removed);
+        assert_eq!(table.len(), 2);
     }
 }

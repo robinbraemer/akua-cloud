@@ -215,7 +215,8 @@ rustls-webpki = { version = "0.103.17", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: numbers of an application pass through here on their way
 # to D1, to SQL, and out of `vars`, and the fast parser misses the last bit.
-serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+# `preserve_order`: an application sees the keys of its `vars` as written.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha1 = "0.11"
 sha2 = "0.11"
 # Modern WebCrypto (#391): SHA-3/SHAKE family, ChaCha20-Poly1305, and the

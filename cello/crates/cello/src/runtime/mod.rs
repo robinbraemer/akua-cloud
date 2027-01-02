@@ -22,6 +22,7 @@ pub mod host_channels;
 pub mod host_services;
 pub mod isolate_pipe;
 pub(crate) mod open_work;
+pub mod peer_streams;
 pub mod pool;
 pub(crate) mod queue_batching;
 pub mod queue_policy;
@@ -4103,8 +4104,7 @@ fn turn_unless_aborted(
     let started = match aborted {
         Some(handler) => {
             *abort = None;
-            let error = anyhow::Error::new(crate::engine_api::CellAbort(handler));
-            worker.turn_fail_aborted(entry, error)
+            worker.turn_fail_aborted(entry, anyhow::Error::new(handler))
         }
         None => turn(worker, entry),
     };
@@ -4438,10 +4438,7 @@ async fn drive_cell_inner(
             },
             Next::Aborted(Some(handler)) => {
                 slot.turn(|worker| {
-                    let started = worker.turn_fail_aborted(
-                        &mut entry,
-                        anyhow::Error::new(crate::engine_api::CellAbort(handler)),
-                    );
+                    let started = worker.turn_fail_aborted(&mut entry, anyhow::Error::new(handler));
                     (started, worker.take_alarm_moves())
                 })
                 .await

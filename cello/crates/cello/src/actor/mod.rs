@@ -2868,7 +2868,7 @@ impl Actor {
                 reply,
             } => {
                 self.pending.insert(request, reply);
-                let ownership_handoff = handoff_accept.is_some();
+                let released_epoch = handoff_accept.as_ref().map(|waiter| waiter.released_epoch);
                 if let Some(waiter) = handoff_accept {
                     self.handoff_accepts.insert(request, (cell.clone(), waiter));
                 }
@@ -2889,10 +2889,11 @@ impl Actor {
                             cell: cell.clone(),
                             now_mono_ms: crate::asyncrt::mono_ms(),
                         }
-                    } else if ownership_handoff {
+                    } else if let Some(released_epoch) = released_epoch {
                         Event::HandoffRequestAt {
                             request,
                             cell: cell.clone(),
+                            released_epoch,
                             now_ms: now_ms(),
                             now_mono_ms: crate::asyncrt::mono_ms(),
                         }
@@ -4376,7 +4377,11 @@ impl Actor {
                     }
                 }
             }
-            Effect::CloseWebSocket { cell, websocket } => {
+            Effect::CloseWebSocket {
+                cell,
+                websocket,
+                leaves,
+            } => {
                 // The core declined to hold this transport. Drop it and tell
                 // the core it is gone, so the cell is not left believing it
                 // has a socket the node already closed.
@@ -4384,7 +4389,13 @@ impl Actor {
                     "cello refused a WebSocket for {cell}: the cell stopped or is \
                      leaving this node, or the node's outbound pin budget is spent"
                 );
-                crate::js::ws_unregister(websocket);
+                // Its peer hears what it hears from any cell that leaves.
+                crate::js::ws_close(websocket, 1012, "service restart");
+                if leaves {
+                    crate::ws_registry::ws_disown_closed(&[websocket]);
+                } else {
+                    crate::js::ws_unregister(websocket);
+                }
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });
             }
             Effect::Halt { code, reason } => {

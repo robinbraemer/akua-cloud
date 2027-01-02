@@ -20,10 +20,14 @@ export class Store {
   }
 
   edgeBinds(sql) {
-    // 2**53 = 9007199254740992 exceeds Number.MAX_SAFE_INTEGER (2**53 - 1) and
-    // must keep SQLite INTEGER storage rather than turning into REAL.
-    const big = 9007199254740992;
-    const bigRow = sql.exec("SELECT ? AS v, typeof(?) AS ty", big, big).one();
+    // A JavaScript number is a double, whole or not. Only a column that asks for
+    // an INTEGER makes it one.
+    sql.exec("CREATE TABLE whole (number INTEGER, any)");
+    const whole = [5, 2 ** 31, 2 ** 53].map((n) => {
+      const half = sql.exec("SELECT ? / 2 AS half", n).one().half;
+      const row = sql.exec("INSERT INTO whole VALUES (?1, ?1) RETURNING number, typeof(number) AS asked, typeof(any) AS any", n).one();
+      return [half, row.number === n, row.asked, row.any];
+    });
 
     // An infinity is a number, and no NULL.
     const ends = [Infinity, -Infinity, -0].map((n) => {
@@ -44,8 +48,7 @@ export class Store {
       .exec("SELECT typeof(?) AS ty, hex(?) AS h", bytes, bytes)
       .one();
     return {
-      bigTy: bigRow.ty,
-      bigVal: bigRow.v,
+      whole,
       ends,
       blobTy: blobRow.ty,
       blobHex: blobRow.h,

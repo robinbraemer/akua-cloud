@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): cross-isolate RPC
 // stubs and streams; response bodies across events. Apache-2.0.
 //
@@ -68,6 +69,13 @@ class Capability extends RpcTarget {
 // A capability minted by an own-script facet: the facet runs in its
 // root's isolate, so a cross-isolate export must mint under the root's
 // scope, not the facet's unpublished one.
+// What an object left with its caller, and how often any of it ran.
+let leftRan = 0;
+class Left extends RpcTarget {
+  answer() { return ++leftRan; }
+  get label() { return ++leftRan; }
+  [Symbol.dispose]() { leftRan++; }
+}
 class FacetThing extends RpcTarget {
   async invoke(operation, args) {
     if (operation === "add") return args[0] + args[1];
@@ -76,6 +84,18 @@ class FacetThing extends RpcTarget {
 }
 
 export class Cap extends DurableObject {
+  leave() {
+    const pull = async (controller) => {
+      await scheduler.wait(1);
+      controller.enqueue(new Uint8Array([++leftRan]));
+    };
+    return { target: new Left(), call: () => ++leftRan, stream: new ReadableStream({ pull }, { highWaterMark: 0 }) };
+  }
+  leftRan() { return leftRan; }
+  end(how) {
+    if (how === "abort") this.ctx.abort("ended");
+    return this.ctx.blockConcurrencyWhile(() => { throw new Error("ended"); });
+  }
   constructor(ctx, env) {
     super(ctx, env);
     this.writes = [];
@@ -524,6 +544,36 @@ export default {
     }
 
     // The sandboxed exec shape: capability + pid/isPty + three streams.
+    // An object ends, and its caller still holds what it left.
+    if (url.pathname === "/ended-owner") {
+      const saw = {};
+      for (const how of ["abort", "block"]) {
+        const cap = () => env.CAP.getByName(`ended-${how}`);
+        const { target, call, stream } = await cap().leave();
+        const reader = stream.getReader();
+        const ways = {
+          target: () => target.answer(),
+          label: () => target.label,
+          dup: () => target.dup().answer(),
+          call: () => call(),
+          stream: async () => (await reader.read()).value[0],
+        };
+        const tried = async () => {
+          const out = {};
+          for (const [way, use] of Object.entries(ways))
+            out[way] = await use().then((n) => n > 0, (error) => error.message);
+          return out;
+        };
+        const alive = await tried();
+        await cap().end(how).catch(() => {});
+        const before = await cap().leftRan();
+        const ended = await tried();
+        target[Symbol.dispose]();
+        await scheduler.wait(50);
+        saw[how] = { alive, ended, ran: await cap().leftRan() - before };
+      }
+      return json(saw);
+    }
     if (url.pathname === "/exec-shape") {
       const wire = await stub("two").exec();
       const writer = wire.stdin.getWriter();

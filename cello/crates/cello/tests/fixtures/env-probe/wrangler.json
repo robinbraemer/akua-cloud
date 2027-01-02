@@ -10,7 +10,7 @@
     "ON": true,
     "NOTHING": null,
     "LIST": [7.796376436438697e152, "a\u2028\"\\"],
-    "OBJECT": { "a": { "b": 1.5 }, "__proto__": { "c": 1 } }
+    "OBJECT": { "z": 0, "a": { "b": 1.5 }, "__proto__": { "c": 1 } }
   },
   "worker_loaders": [{ "binding": "LOADER" }]
 }

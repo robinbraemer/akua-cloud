@@ -26,7 +26,6 @@ First step for anything else: type `akua`. It says what runs and what to do.
 | `Noch keine Cloud verbunden` | akua does not know where to send it | On a Mac `akua up` first. For Linux machines `akua deploy --server ADDRESS` |
 | `does not support these config keys: …` | A setting that cello does not know | Remove those lines. [Which ones, and why](guides/deploy.md#settings-to-take-out-first) |
 | `does not support these migration keys: new_classes` | Only SQLite objects exist here | Write `new_sqlite_classes` |
-| `var binding … must be a string` | A number or an object in `vars` | Write it as text |
 | `config sets no_bundle with define` (or `rules`) | These need a build | Add a `package.json` and `bun add -d wrangler` |
 | ``config `version_metadata` `id` must be a non-empty string`` | The usual form is not supported | Remove `version_metadata` |
 | `has no service` for `ai` or `send_email` | There is no model and no mail server here | [Workers features](reference/workers.md#bindings) |

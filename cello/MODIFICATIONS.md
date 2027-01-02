@@ -12,6 +12,7 @@ M Cargo.toml
 M crates/cello/src/actor/effects.rs
 M crates/cello/src/actor/mod.rs
 M crates/cello/src/actor/production.rs
+M crates/cello/src/cli/d1.rs
 M crates/cello/src/cli/invoke.rs
 M crates/cello/src/container/engine_manifest.rs
 M crates/cello/src/container/mod.rs
@@ -28,6 +29,7 @@ M crates/cello/src/durability/ownership_store.rs
 M crates/cello/src/fleet/dead_node_gc.rs
 M crates/cello/src/fleet/mod.rs
 A crates/cello/src/fleet/peer_clocks.rs
+M crates/cello/src/fleet/peer_failure.rs
 M crates/cello/src/fleet/peer_probe.rs
 M crates/cello/src/http/http_streams.rs
 M crates/cello/src/http/upload_table.rs
@@ -76,6 +78,7 @@ M crates/cello/src/runtime/host_channels.rs
 M crates/cello/src/runtime/isolate_pipe.rs
 M crates/cello/src/runtime/mod.rs
 A crates/cello/src/runtime/open_work.rs
+A crates/cello/src/runtime/peer_streams.rs
 M crates/cello/src/runtime/pool.rs
 M crates/cello/src/runtime/stub_table.rs
 M crates/cello/src/store/bucket/mod.rs
@@ -103,6 +106,7 @@ M crates/cello/tests/fixtures/do-sql-boolean/worker.js
 M crates/cello/tests/fixtures/do-ws/worker.js
 M crates/cello/tests/fixtures/env-probe/worker.js
 M crates/cello/tests/fixtures/env-probe/wrangler.json
+M crates/cello/tests/fixtures/exec-signal/worker.js
 A crates/cello/tests/fixtures/facet-abort/worker.js
 A crates/cello/tests/fixtures/facet-abort/wrangler.json
 M crates/cello/tests/fixtures/facet-reset/worker.js
@@ -112,6 +116,7 @@ A crates/cello/tests/fixtures/open-work/index.js
 A crates/cello/tests/fixtures/open-work/wrangler.json
 A crates/cello/tests/fixtures/rollback/worker.js
 A crates/cello/tests/fixtures/rollback/wrangler.json
+M crates/cello/tests/fixtures/rpc-stub/index.js
 A crates/cello/tests/fixtures/stopped-event/worker.js
 A crates/cello/tests/fixtures/stopped-event/wrangler.json
 M crates/cello/tests/fixtures/stream-budget/index.js
@@ -125,7 +130,9 @@ M crates/cello/tests/ops_lifecycle/shutdown_children_conformance.rs
 M crates/cello/tests/ops_lifecycle/staged_invoke.rs
 M crates/cello/tests/runtime_rpc/abort_drain_conformance.rs
 A crates/cello/tests/runtime_rpc/app_ends_server_conformance.rs
+M crates/cello/tests/runtime_rpc/exec_signal_conformance.rs
 M crates/cello/tests/runtime_rpc/main.rs
+M crates/cello/tests/runtime_rpc/rpc_stub_conformance.rs
 M crates/cello/tests/runtime_rpc/woken_outbound_conformance.rs
 M crates/cello/tests/staged_activation.rs
 A crates/cello/tests/staged_activation/every_order.rs

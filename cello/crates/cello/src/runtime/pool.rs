@@ -49,7 +49,7 @@ pub use crate::engine_api::PoolCensus;
 /// value as opaque, so its allocation order is not a deterministic decision.
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_heap_id() -> HeapId {
+pub(crate) fn next_heap_id() -> HeapId {
     let value = NEXT_HEAP_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
@@ -963,32 +963,35 @@ fn release_retired_heap_holds(heap: HeapId) {
     if orphaned.is_empty() {
         return;
     }
+    let released = orphaned.len();
+    let routed = route_stub_releases(orphaned);
+    tracing::info!(
+        isolate = %heap,
+        orphaned = released,
+        routed,
+        "isolate freed; released its held RPC stubs"
+    );
+}
+
+/// Tell each owner that nobody holds its stub any more. The sends are
+/// non-blocking and nobody waits for the answers. Returns how many went out.
+pub(crate) fn route_stub_releases(orphaned: Vec<crate::stub_table::OrphanedStub>) -> usize {
     let Some(tx) = crate::host_channels::STUB_CALL_TX.get() else {
-        return;
+        return 0;
     };
-    let mut routed = 0;
-    for orphan in &orphaned {
-        let (reply, _) = tokio::sync::oneshot::channel();
-        let request = crate::host_channels::RpcStubReq {
-            scope: orphan.scope.clone(),
-            stub_id: orphan.id.clone(),
+    let requests = orphaned
+        .into_iter()
+        .map(|orphan| crate::host_channels::RpcStubReq {
+            scope: orphan.scope,
+            stub_id: orphan.id,
             operation: crate::host_channels::StubOperation::Release {
                 epoch: orphan.epoch,
             },
             caller: None,
             order: None,
-            reply,
-        };
-        if tx.send(request).is_ok() {
-            routed += 1;
-        }
-    }
-    tracing::info!(
-        isolate = %heap,
-        orphaned = orphaned.len(),
-        routed,
-        "isolate freed; released its held RPC stubs"
-    );
+            reply: tokio::sync::oneshot::channel().0,
+        });
+    requests.filter_map(|request| tx.send(request).ok()).count()
 }
 
 /// The property the whole design rests on: an isolate and everything hanging

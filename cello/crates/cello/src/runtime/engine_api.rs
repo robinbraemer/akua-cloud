@@ -726,8 +726,6 @@ pub struct FailedInTurn {
     /// failing event was a cell's and `settle` could read its name. It rides
     /// here because `source()` deliberately hides the wrapped error's type.
     handler: Option<CellHandlerError>,
-    /// The failure aborted the cell rather than only its event (#267).
-    aborted: bool,
     source: anyhow::Error,
 }
 
@@ -788,6 +786,33 @@ pub struct CellHandlerError {
     /// A structured clone of a thrown non-Error object, so the caller gets
     /// the object rather than an `Error` around it.
     pub value: Option<Vec<u8>>,
+    /// The failure ended the object, not only its event. workerd keeps a stub
+    /// that saw this broken for the rest of its life, while an object that
+    /// merely had a failed event revives.
+    pub end: Option<ObjectEnd>,
+}
+
+/// What ended an object that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectEnd {
+    /// `ctx.abort()`, a failed `blockConcurrencyWhile`, or a limit. The error
+    /// says `durableObjectReset`, as in workerd.
+    Reset,
+    /// `process.exit()`, or the parent of a facet.
+    Stopped,
+}
+
+impl CellHandlerError {
+    /// The failure the host answers with when the object itself cannot.
+    pub fn object_ended(message: impl Into<String>, end: ObjectEnd) -> Self {
+        Self {
+            kind: CellHandlerKind::Primitive,
+            name: "Error".to_string(),
+            message: message.into(),
+            value: None,
+            end: Some(end),
+        }
+    }
 }
 
 impl std::fmt::Display for CellHandlerError {
@@ -802,13 +827,14 @@ impl std::error::Error for CellHandlerError {}
 /// shape `__cellHandlerThrow` reads, plus whether the object was aborted.
 /// Fetch and RPC share it, so a thrown `TypeError` crosses both paths with
 /// its class intact; the harness decides the `remote` marker per path.
-pub fn cell_failure_json(handler: &CellHandlerError, aborted: bool) -> serde_json::Value {
+pub fn cell_failure_json(handler: &CellHandlerError) -> serde_json::Value {
     serde_json::json!({
         "kind": handler.kind.as_str(),
         "name": handler.name,
         "message": handler.message,
         "value": handler.value,
-        "aborted": aborted,
+        "aborted": handler.end.is_some(),
+        "reset": handler.end == Some(ObjectEnd::Reset),
     })
 }
 
@@ -821,30 +847,11 @@ pub const RPC_FAILURE_PREFIX: &str = "__celloRpcFailure:";
 /// An RPC reply body for a handler failure: the marker plus the failure JSON.
 /// Uncapped like the fetch path -- truncating the clone here would change
 /// the value a big throw carries on RPC but not on fetch.
-pub fn rpc_failure_bytes(handler: &CellHandlerError, aborted: bool) -> Vec<u8> {
+pub fn rpc_failure_bytes(handler: &CellHandlerError) -> Vec<u8> {
     let mut body = RPC_FAILURE_PREFIX.as_bytes().to_vec();
-    body.extend_from_slice(cell_failure_json(handler, aborted).to_string().as_bytes());
+    body.extend_from_slice(cell_failure_json(handler).to_string().as_bytes());
     body
 }
-
-/// A cell event that was aborted because a `blockConcurrencyWhile` body threw
-/// or its limit expired (#267).
-///
-/// workerd breaks the event, resets the object and hands the stub caller the
-/// value the block threw, exactly as it does for an uncaught handler
-/// exception. The cell cannot run its own continuation to produce that answer
-/// -- a `catch` around the block must not see it -- so the termination carries
-/// the value here and every boundary reads it like any handler exception.
-#[derive(Debug)]
-pub struct CellAbort(pub CellHandlerError);
-
-impl std::fmt::Display for CellAbort {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.message)
-    }
-}
-
-impl std::error::Error for CellAbort {}
 
 /// The cell handler exception an error carries, when it has one.
 ///
@@ -854,27 +861,12 @@ pub fn cell_handler_error(error: &anyhow::Error) -> Option<&CellHandlerError> {
     if let Some(handler) = error.downcast_ref::<CellHandlerError>() {
         return Some(handler);
     }
-    if let Some(abort) = error.downcast_ref::<CellAbort>() {
-        return Some(&abort.0);
-    }
     if let Some(remote) = error.downcast_ref::<crate::peer_failure::RemoteHandlerFailure>() {
         return Some(&remote.0);
     }
     error
         .downcast_ref::<FailedInTurn>()
         .and_then(|failed| failed.handler.as_ref())
-}
-
-/// Whether the failure aborted the cell, so the caller's stub is finished with
-/// it -- workerd keeps a handle that observed an aborted object broken for the
-/// rest of its life, while an object that merely had a failed event revives.
-pub fn cell_aborted(error: &anyhow::Error) -> bool {
-    if error.downcast_ref::<CellAbort>().is_some() {
-        return true;
-    }
-    error
-        .downcast_ref::<FailedInTurn>()
-        .is_some_and(|failed| failed.aborted)
 }
 
 /// Attach the positions a failing handler's turn sampled, when it has either.
@@ -889,12 +881,10 @@ pub(crate) fn fail_in_turn_error(
         return error;
     }
     let handler = cell_handler_error(&error).cloned();
-    let aborted = cell_aborted(&error);
     anyhow::Error::new(FailedInTurn {
         write_position,
         observed_position,
         handler,
-        aborted,
         source: error,
     })
 }

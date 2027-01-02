@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): cross-isolate RPC
@@ -717,6 +718,25 @@ fn rpc_stub_reentrant_drives_keep_sibling_revives() {
     assert_eq!(drives["sumA"], 42, "{drives}");
     assert_eq!(drives["errorB"], Value::Null, "{drives}");
     assert_eq!(drives["sumB"], 42, "{drives}");
+}
+
+/// What an object left with its caller ends with the object: none of it runs
+/// again, or it would show and send what the reset took back. As in workerd.
+#[test]
+fn rpc_stub_ends_with_its_object() {
+    let fixture = copy_fixture("ended");
+    let node = TestNode::boot(fixture.path(), "ended");
+    let saw = get_json(&node, "/ended-owner");
+    let ended = "The execution context which hosts this callback is no longer running.";
+    let one = serde_json::json!({
+        "alive": { "target": true, "label": true, "dup": true, "call": true, "stream": true },
+        "ended": {
+            "target": ended, "label": ended, "dup": ended, "call": ended,
+            "stream": STREAM_DISCONNECT_ERROR,
+        },
+        "ran": 0,
+    });
+    assert_eq!(saw, serde_json::json!({ "abort": one, "block": one }));
 }
 
 #[test]

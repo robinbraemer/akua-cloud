@@ -214,6 +214,11 @@ impl State {
             .is_some_and(|ops| !ops.is_empty())
     }
 
+    pub(crate) fn cell_barriers(&self, cell: &str) -> impl Iterator<Item = &Barrier> {
+        let ops = self.barriers_by_cell.get(cell).into_iter().flatten();
+        ops.filter_map(|op| self.barriers.get(op))
+    }
+
     fn dec_barrier_request(&mut self, request: RequestId) {
         if let Some(count) = self.barrier_requests.get_mut(&request) {
             if *count <= 1 {

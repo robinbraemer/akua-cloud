@@ -135,8 +135,9 @@ const __bytesOf = (chunk) => {
 // The Fetcher `getTcpPort()` returns: `fetch()` speaks HTTP to the port over
 // the node's route to the container, and `connect()` is the raw socket.
 class ContainerPort {
-  constructor(scope, port) {
-    this._scope = scope;
+  #container;
+  constructor(container, port) {
+    this.#container = container;
     this._port = port;
   }
   async fetch(input, init) {
@@ -152,7 +153,7 @@ class ContainerPort {
     // refusals above leave the input untouched.
     take();
     const authority = url.host;
-    url.host = __container_address(this._scope, this._port);
+    url.host = __container_address(this.#container._scope, this._port);
     const forwarded = new Request(url.toString(), request);
     forwarded.headers.set("host", authority);
     try {
@@ -178,19 +179,27 @@ class ContainerPort {
         "unnecessary anyway, as the connection is already secure by default.",
       );
     return __cello.__cfSockets.connect(
-      __container_address(this._scope, this._port), options);
+      __container_address(this.#container._scope, this._port), options);
   }
 }
 const CONTAINER_IMAGES = Object.freeze({ default: "default" });
 
 class Container {
-  constructor(scope) {
-    this._scope = scope;
+  #state;
+  constructor(state) {
+    this.#state = state;
     this._destroyReason = undefined;
+  }
+  // Every effect takes the container's name from here. The container belongs to
+  // the object that took the place of a reset one, as in workerd, where the
+  // client behind this is the object's own I/O.
+  get _scope() {
+    __assertObjectCurrent(this.#state, "Container");
+    return this.#state._scope;
   }
   // The host's answer, not a JavaScript flag: a monitor() promise can be
   // dropped with its event, so the flag it would maintain could go stale.
-  get running() { return __container_running(this._scope); }
+  get running() { return __container_running(this.#state._scope); }
   // The class's images by name, as on Cloudflare (`ctx.container.images`).
   // Cello deploys one image per class, so `default` is the only entry, and
   // it is what `start({ image })` takes.
@@ -259,7 +268,7 @@ class Container {
   getTcpPort(port) {
     if (!(Number.isInteger(port) && port > 0 && port < 65536))
       throw new TypeError(`Invalid port number: ${port}`);
-    return new ContainerPort(this._scope, port);
+    return new ContainerPort(this, port);
   }
   setInactivityTimeout(durationMs) {
     if (!(durationMs > 0))
@@ -448,7 +457,7 @@ class DurableObjectState {
     this.facets = new DurableObjectFacets(this);
     // A class outside `containers` has no `ctx.container`; the property is
     // still own and enumerable, as workerd's is, so a key list matches.
-    this.container = __cell.containers[className] ? new Container(scope) : undefined;
+    this.container = __cell.containers[className] ? new Container(this) : undefined;
     this.storage = new DurableObjectStorage(scope, this);
     this.id = facet === undefined
       ? new DurableObjectId(
@@ -910,7 +919,6 @@ class DurableObjectState {
     __actorBreak(this._scope, error);
   }
   abort(reason) {
-    if (this._aborted) return;
     // It would stop the object that took this one's place.
     __assertObjectCurrent(this, "ActorCacheInterface");
     this._aborted = true;
@@ -1108,9 +1116,14 @@ function _instance(scope) {
     const state = new DurableObjectState(scope);
     // Only the instance below is the object: a constructor that threw left
     // none, and its state reads as one that was replaced.
+    // The event knows whose constructor it runs. A stop skips the `finally`,
+    // and the event is over then.
+    const event = __currentActorEvent();
+    if (event) event.constructing = state;
     try {
       inst = new cls(state, __cell.env);
     } finally {
+      if (event) event.constructing = undefined;
       state._constructed = true;
     }
     Object.defineProperty(inst, "__celloState", { value: state });

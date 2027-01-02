@@ -310,11 +310,14 @@ fn absent_compatibility_date_keeps_integer() {
     assert_binds(&route(&node.public, "/binds"), false);
     let edge = route(&node.public, "/edge-binds");
     assert_eq!(
-        text(&edge, &["bigTy"]),
-        "integer",
-        "2**53 must bind as INTEGER"
+        edge["whole"],
+        serde_json::json!([
+            [2.5, true, "integer", "real"],
+            [1_073_741_824, true, "integer", "real"],
+            [4_503_599_627_370_496_u64, true, "integer", "real"],
+        ]),
+        "a number binds as the double it is, as in workerd"
     );
-    assert_eq!(text(&edge, &["bigVal"]), "9007199254740992");
     assert_eq!(
         edge["ends"],
         serde_json::json!([true, true, true]),

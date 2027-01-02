@@ -399,9 +399,13 @@ pub(super) fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
         NEXT_STUB_ISOLATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let stub_id = v8::String::new(scope, &stub_id).unwrap();
+    let node = match crate::peer_streams::this_node() {
+        Some(node) => v8::String::new(scope, node).unwrap().into(),
+        None => v8::undefined(scope).into(),
+    };
     let recv = v8::undefined(scope).into();
     set_stub_isolate
-        .call(scope, recv, &[stub_id.into()])
+        .call(scope, recv, &[stub_id.into(), node])
         .ok_or_else(|| anyhow!("__setStubIsolate threw"))?;
     let finalize_temporal = internal_function(scope, "__finalizeTemporal")?;
     finalize_temporal

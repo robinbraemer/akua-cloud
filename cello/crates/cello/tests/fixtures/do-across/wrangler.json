@@ -2,6 +2,7 @@
   "name": "do-across",
   "main": "worker.js",
   "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
   "no_bundle": true,
   "durable_objects": { "bindings": [{ "name": "OBJECT", "class_name": "Across" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Across"] }]

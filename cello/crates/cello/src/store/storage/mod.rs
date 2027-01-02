@@ -1905,7 +1905,7 @@ pub(crate) fn json_to_sql(v: &serde_json::Value, boolean_text: bool) -> rusqlite
             Value::Text(if *b { "true" } else { "false" }.to_string())
         }
         serde_json::Value::Bool(b) => Value::Integer(*b as i64),
-        serde_json::Value::Number(n) if n.is_i64() => Value::Integer(n.as_i64().unwrap()),
+        // A JavaScript number is a double, and workerd binds it as one.
         serde_json::Value::Number(n) => Value::Real(n.as_f64().unwrap_or(0.0)),
         serde_json::Value::String(s) => Value::Text(s.clone()),
         serde_json::Value::Object(o) if o.contains_key(BYTES_KEY) => {
@@ -6099,6 +6099,8 @@ fn store_sql_critical_error(scope: &str, error: &str) {
 pub(crate) fn discard_uncommitted(scope: &str) {
     crate::ws_registry::ws_disown(scope);
     drop_queued_puts(scope);
+    // Nobody reads on. An open one locks its table for the next object.
+    close_sql_cursors(scope);
     let _ = transaction_control(scope, "rollback", false, "");
     dbs(|d| {
         if let Some(cell) = d.borrow_mut().get_mut(scope) {

@@ -29,9 +29,9 @@ const MAX_AGE_MS: u64 = 60_000;
 /// After this the core gives an operation up.
 const DEADLINE_MS: u64 = 15_000;
 
-/// How often something rare came: a late socket met one of the two known gaps,
-/// and a message on a sleeping socket waited for a cell that a deploy cut off.
-static GAPS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// How often a message on a sleeping socket waited for a cell that a deploy cut
+/// off.
+static WAITED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -249,24 +249,25 @@ struct Node {
     changed_ms: u64,
     /// The application reset these, and that waits for nothing.
     hurries: BTreeSet<String>,
+    /// These wait for their next isolate.
+    restarts: BTreeSet<String>,
     /// Requests and alarms that a deploy cut off already. It does so once.
     forced: BTreeSet<(bool, u64)>,
     /// Cells that a deploy only had to disconnect.
     disconnected: BTreeSet<String>,
     /// Sockets that the core wants closed.
     closing: BTreeSet<u64>,
-    /// Sockets whose news came while their cell was being evicted.
-    late: BTreeSet<u64>,
     /// When the core asked for what.
     asked: BTreeMap<u64, u64>,
     /// Since when a proof is under way, and for which cell.
     proofs: BTreeMap<u64, (String, u64)>,
-    /// Messages on sockets that need no isolate, until their cell takes them.
-    mail: BTreeMap<u64, u64>,
+    /// Messages on sockets, until their cell takes them.
+    mail: BTreeMap<u64, (u64, WebSocketKind)>,
     /// Isolates whose work a deploy cut off.
     replaced: BTreeSet<u64>,
     /// Cells that a drain disconnected, and that have not stopped since.
-    drained: BTreeSet<String>,
+    /// Whether the last proof began.
+    drained: BTreeMap<String, bool>,
     draining: bool,
 }
 
@@ -279,38 +280,13 @@ impl Node {
             self.draining || !self.replaced.contains(&isolate),
             "a request reaches the isolate that a deploy ends"
         );
-        if let Some(websocket) = self.mail.remove(&request) {
+        if let Some((websocket, _)) = self.mail.remove(&request) {
             let mut before = self.mail.range(..request);
             assert!(
-                self.draining || !before.any(|(_, on)| *on == websocket),
+                self.draining || !before.any(|(_, (on, _))| *on == websocket),
                 "a message overtakes the one before it"
             );
         }
-    }
-
-    /// The cell that this proof lets go.
-    fn evicted_by(&self, proof: u64) -> Option<String> {
-        let evicts = |cell: &&str| matches!(self.core.phase(cell), Some(Phase::EnsuringDurability { op, parked: false, .. }) if *op == proof);
-        CELLS.iter().copied().find(evicts).map(String::from)
-    }
-
-    /// The first known gap: a socket whose news comes during the last proof of
-    /// an eviction does not call it off, and the stop cuts it. Its client leaves
-    /// just before, and only if the cell really goes.
-    fn known_gap(&mut self, cell: &str) -> Option<Event> {
-        let mut late = self.late.iter().copied();
-        let on = |websocket: &u64| {
-            self.sockets
-                .get(websocket)
-                .is_some_and(|(on, _)| on == cell)
-        };
-        let websocket = late.find(on)?;
-        GAPS[0].fetch_add(1, Ordering::Relaxed);
-        self.sockets.remove(&websocket);
-        Some(Event::WebSocketClosed {
-            cell: cell.into(),
-            websocket,
-        })
     }
 
     /// Somebody waits for what this cell wrote: an answer, or its alarm.
@@ -444,15 +420,15 @@ impl World {
             generation: 0,
             changed_ms: 0,
             hurries: BTreeSet::new(),
+            restarts: BTreeSet::new(),
             forced: BTreeSet::new(),
             disconnected: BTreeSet::new(),
             closing: BTreeSet::new(),
-            late: BTreeSet::new(),
             asked: BTreeMap::new(),
             proofs: BTreeMap::new(),
             mail: BTreeMap::new(),
             replaced: BTreeSet::new(),
-            drained: BTreeSet::new(),
+            drained: BTreeMap::new(),
             draining: false,
         });
         let (now_ms, now_mono_ms) = (WALL_MS + self.now_ms, self.mono(n));
@@ -520,15 +496,6 @@ impl World {
             if let Event::DurableReached { op, .. } = &event {
                 node.proofs.remove(op);
             }
-            let leaves = match &event {
-                Event::DurabilityChecked { op, result: Ok(()) } => node.evicted_by(*op),
-                _ => None,
-            };
-            if let Some(closed) = leaves.and_then(|cell| node.known_gap(&cell)) {
-                events.push_front(event);
-                events.push_front(closed);
-                continue;
-            }
             let effects = on_event_at(&mut node.core, now_ms, now_mono_ms, event);
             node.core.validate().expect("state invariant");
             // What the client of a sleeping socket says finds its cell, unless
@@ -538,11 +505,26 @@ impl World {
                 if let Effect::Complete { request, result } = effect {
                     let refused = *result == Err(RequestError::NodeUnavailable);
                     assert!(
-                        goes || !refused || !node.mail.contains_key(request),
+                        goes || !refused
+                            || node
+                                .mail
+                                .get(request)
+                                .is_none_or(|(_, kind)| *kind != WebSocketKind::Hibernatable),
                         "a message gets lost: {result:?}"
                     );
                 }
             }
+            // A cell whose last proof fails did not get away. It is back in
+            // service until the next try.
+            let core = &node.core;
+            node.drained.retain(|cell, proof| match core.phase(cell) {
+                Some(Phase::EnsuringDurability { .. }) => {
+                    *proof = true;
+                    true
+                }
+                Some(Phase::Resident { .. }) => !*proof,
+                _ => true,
+            });
             for effect in effects {
                 if matches!(effect, Effect::Halt { .. }) {
                     self.nodes[n] = None;
@@ -653,6 +635,16 @@ impl World {
                     node.mail.remove(&request);
                     return;
                 }
+                // A deploy held it back and disconnected its socket since. It is
+                // lost, like everything that comes after that disconnect.
+                if node.mail.get(&request).is_some_and(|(websocket, kind)| {
+                    *kind != WebSocketKind::Hibernatable && !node.sockets.contains_key(websocket)
+                }) {
+                    node.mail.remove(&request);
+                    node.running.remove(at);
+                    events.push_back(Event::ActivityFinished { request });
+                    return;
+                }
                 let cell = node.running[at].cell.clone();
                 let open = node.open.get(&cell);
                 let isolate = open.expect("a cell serves with its data").isolate;
@@ -680,7 +672,11 @@ impl World {
                 if keep_hibernatable {
                     self.a_deploy_cuts(n, &cell, &requests, &websockets, alarm);
                 } else {
-                    self.node(n).drained.insert(cell.clone());
+                    // One that sleeps has no isolate to stop.
+                    let node = self.node(n);
+                    if node.open.get(&cell).is_some_and(|open| open.runs) {
+                        node.drained.insert(cell.clone(), false);
+                    }
                 }
                 let node = self.node(n);
                 node.running.retain(|one| !requests.contains(&one.request));
@@ -700,8 +696,14 @@ impl World {
                     });
                 }
             }
-            Effect::CloseWebSocket { websocket, .. } => {
+            Effect::CloseWebSocket {
+                websocket, leaves, ..
+            } => {
                 let (_, kind) = self.node(n).sockets.remove(&websocket).expect("a socket");
+                assert!(
+                    leaves || kind == WebSocketKind::Outbound,
+                    "a cell that stays loses a socket"
+                );
                 assert!(
                     kind != WebSocketKind::Hibernatable,
                     "a socket that needs no isolate was turned away"
@@ -821,6 +823,7 @@ impl World {
     /// that accepted it, and one that needs no isolate stays in any case.
     fn accepted(&mut self, n: usize, cell: String, websocket: u64, kind: WebSocketKind, by: u64) {
         let node = self.node(n);
+        let drained = node.drained.contains_key(&cell);
         node.sockets.insert(websocket, (cell.clone(), kind));
         let open = node.open.get(&cell);
         let (runs, replaced) = open.map_or((false, false), |open| {
@@ -839,41 +842,25 @@ impl World {
             return;
         };
         let holds = node.core.holds_websocket(&cell, websocket);
-        match kind {
-            WebSocketKind::Regular if runs => {
-                let phase = node.core.phase(&cell);
-                assert!(
-                    holds,
-                    "{cell} loses a socket while its isolate runs: {phase:?}"
-                );
-            }
-            WebSocketKind::Regular | WebSocketKind::Outbound if !runs && !replaced => {
-                assert!(!holds, "{cell} holds a socket that no isolate serves");
-            }
-            _ => {}
+        // A deploy, a reset or a drain may be taking the cell away.
+        let goes = node.draining
+            || node.restarts.contains(&cell)
+            || node.core.cell_generation(&cell) != Some(node.generation);
+        let stops = drained || !runs && !replaced;
+        if kind != WebSocketKind::Hibernatable {
+            assert!(!(holds && stops), "{cell} holds a socket on its way out");
+            let phase = node.core.phase(&cell);
+            let evicts = matches!(phase, Some(Phase::EnsuringDurability { .. }));
+            assert!(!(holds && evicts), "{cell} goes on leaving: {phase:?}");
+            // An outbound one can also be one too many.
+            let may_go = goes || stops || replaced || kind == WebSocketKind::Outbound;
+            assert!(
+                holds || may_go,
+                "{cell} loses a socket and stays: {phase:?}"
+            );
         }
         if !holds {
             node.sockets.remove(&websocket);
-            return;
-        }
-        if kind == WebSocketKind::Hibernatable {
-            return;
-        }
-        match node.core.phase(&cell) {
-            Some(Phase::EnsuringDurability { parked: false, .. }) => {
-                node.late.insert(websocket);
-            }
-            // The second known gap: the drain disconnected the cell already,
-            // and now waits for a socket that came late. It turns away only an
-            // outbound one. The client leaves at once here, and only here.
-            Some(Phase::Resident { .. })
-                if kind == WebSocketKind::Regular && node.drained.contains(&cell) =>
-            {
-                GAPS[1].fetch_add(1, Ordering::Relaxed);
-                node.sockets.remove(&websocket);
-                self.send(n, Event::WebSocketClosed { cell, websocket });
-            }
-            _ => {}
         }
     }
 
@@ -1079,6 +1066,7 @@ impl World {
                         Event::HandoffRequestAt {
                             request,
                             cell,
+                            released_epoch,
                             now_ms,
                             now_mono_ms,
                         },
@@ -1145,6 +1133,7 @@ impl World {
             Effect::StartRuntime { op, cell, .. } => {
                 let isolate = self.id();
                 self.node(n).hurries.remove(&cell);
+                self.node(n).restarts.remove(&cell);
                 if let Some(open) = self.node(n).open.get_mut(&cell) {
                     open.began = open.rows.len();
                     open.runs = good;
@@ -1395,22 +1384,25 @@ impl World {
         let cell = cell.to_string();
         let node = self.node(n);
         let on = websocket.and_then(|on| Some((on, node.sockets.get(&on)?.1)));
-        if let Some((websocket, WebSocketKind::Hibernatable)) = on {
-            node.mail.insert(request, websocket);
+        if let Some((websocket, kind)) = on {
+            node.mail.insert(request, (websocket, kind));
             let isolate = node.open.get(&cell).map(|open| open.isolate);
-            if isolate.is_some_and(|isolate| node.replaced.contains(&isolate)) {
-                GAPS[2].fetch_add(1, Ordering::Relaxed);
+            if kind == WebSocketKind::Hibernatable
+                && isolate.is_some_and(|isolate| node.replaced.contains(&isolate))
+            {
+                WAITED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        // While a deploy is only due, nothing of the cell is cut off yet, and its
-        // code can wait for what a client says.
+        // While a deploy is only due, nothing of the cell is cut off yet, and code
+        // that still runs can wait for what a client says.
         let runs = matches!(on, Some((_, WebSocketKind::Regular)))
             && !node.draining
             && node.core.node_authoritative()
             && matches!(node.core.phase(&cell), Some(Phase::Resident { .. }))
             && node.open.get(&cell).is_some_and(|open| {
                 open.runs && !open.ends && !node.replaced.contains(&open.isolate)
-            });
+            })
+            && (node.running.iter()).any(|one| one.cell == cell && one.serves && !one.answered);
         node.running.push(Running {
             request,
             cell: cell.clone(),
@@ -1594,6 +1586,7 @@ impl World {
             }
             Step::Restart(n, cell, now) if self.awake(n) => {
                 let cell: String = CELLS[cell].into();
+                self.node(n).restarts.insert(cell.clone());
                 if now {
                     self.node(n).hurries.insert(cell.clone());
                 }
@@ -1706,6 +1699,24 @@ impl World {
         }
     }
 
+    /// Every client says something, and the cell writes it down. So does
+    /// everything else that runs.
+    fn talk(&mut self, n: usize) {
+        if !self.awake(n) {
+            return;
+        }
+        let sockets = self.node(n).sockets.clone().into_iter();
+        for (websocket, (cell, _)) in sockets {
+            if self.awake(n) {
+                self.request(n, &cell, Some(websocket));
+            }
+        }
+        while self.running(n, 0).is_some() {
+            self.step(Step::Write(n, 0));
+            self.step(Step::Finish(n, 0));
+        }
+    }
+
     /// The core hears of the alarm that the cell has now.
     fn observe_alarm(&mut self, n: usize, cell: String, covered: bool) {
         let (now_ms, now_mono_ms) = (WALL_MS + self.now_ms, self.mono(n));
@@ -1795,15 +1806,9 @@ fn cases() -> u32 {
 #[test]
 fn what_was_confirmed_stays_and_every_cell_opens_again() {
     everything_that_can_happen();
-    // An exception for something that never happens would hide something else.
-    // The last one comes about three times in 4,096 cases, so fewer may miss it.
-    let gaps = GAPS.each_ref().map(|gap| gap.load(Ordering::Relaxed));
-    let enough = [4_096, 4_096, 65_536].map(|cases| self::cases() >= cases);
-    let missed = gaps
-        .iter()
-        .zip(enough)
-        .any(|(met, enough)| enough && *met == 0);
-    assert!(!missed, "never met: {gaps:?}");
+    // A rule for something that never happens would say nothing. This comes about
+    // three times in 4,096 cases, so fewer may miss it.
+    assert!(cases() < 65_536 || WAITED.load(Ordering::Relaxed) > 0);
 }
 
 proptest! {
@@ -1821,6 +1826,7 @@ proptest! {
         steps in prop::collection::vec(step(), 1..200),
         drains in any::<bool>(),
         endless in any::<bool>(),
+        talks in any::<bool>(),
     ) {
         let mut world = World { max_resident, max_releases, max_activations, order, ..World::default() };
         world.start(0);
@@ -1839,8 +1845,32 @@ proptest! {
         }
         // A new version reaches every cell that runs nothing, long before it is
         // forced there: no socket holds it up, and its cell answers again. Work
-        // that never ends holds it up until its time is over, and no longer.
+        // that never ends holds it up until its time is over, and no longer. A
+        // client that never stops writing does not, however slow the bucket is.
+        let talks = talks && !endless;
+        if talks {
+            world.request(1, CELLS[0], None);
+            world.settle();
+            world.step(Step::Socket(1, 0, WebSocketKind::Regular, false));
+            world.step(Step::Socket(1, 0, WebSocketKind::Hibernatable, false));
+        }
         world.step(Step::Generation(1));
+        for _ in 0..if talks { 40 } else { 0 } {
+            let before = world.nodes[1].as_ref().map_or(0, |node| node.flights.len());
+            world.talk(1);
+            for _ in 0..before {
+                if world.awake(1) {
+                    world.act(1, 0, How::Answers);
+                }
+            }
+            world.time(500);
+        }
+        if let Some(node) = world.nodes[1].as_ref().filter(|_| talks) {
+            for (cell, _) in node.sockets.values().filter(|(_, kind)| *kind == WebSocketKind::Regular) {
+                let on = node.core.cell_generation(cell);
+                prop_assert!(on == Some(node.generation), "{cell} only listens, on {on:?}");
+            }
+        }
         for _ in 0..if endless { 2 * MAX_AGE_MS / 1_000 + 8 } else { 8 } {
             while !endless && world.nodes[1].as_ref().is_some_and(|node| !node.running.is_empty())
                 && world.running(1, 0).is_some()
@@ -1876,7 +1906,7 @@ proptest! {
                 if node.running.iter().any(|one| one.request == request && one.serves) {
                     open = true;
                 }
-                while !world.node(1).running.is_empty() && world.running(1, 0).is_some() {
+                while world.running(1, 0).is_some() {
                     world.step(Step::Read(1, 0));
                     world.settle();
                     world.step(Step::Finish(1, 0));

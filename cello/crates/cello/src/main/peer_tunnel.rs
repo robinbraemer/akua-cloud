@@ -124,6 +124,7 @@ fn read_text(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
 enum TunnelKind {
     Do,
     Rpc,
+    Stream,
 }
 
 /// The control fields of one tunneled call, carried as inner-request headers
@@ -226,6 +227,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
     {
         Some(b"do") => TunnelKind::Do,
         Some(b"rpc") => TunnelKind::Rpc,
+        Some(b"stream") => TunnelKind::Stream,
         _ => {
             return peer_response(response(StatusCode::BAD_REQUEST, "unknown tunnel kind"));
         }
@@ -247,6 +249,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
         match kind {
             TunnelKind::Do => serve_do(upgraded, app, marker_aware, body_aware).await,
             TunnelKind::Rpc => serve_rpc(upgraded, app, marker_aware).await,
+            TunnelKind::Stream => serve_stream(upgraded).await,
         }
     });
     let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
@@ -347,8 +350,20 @@ async fn serve_do(
             // Streaming by construction: the inner body is handed to the
             // isolate as a stream whatever its size, bounded the way the
             // enveloped path bounded its frame.
-            let body = if has_body {
-                let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
+            let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
+            let body = if has_body && client_upgrade.is_some() {
+                // The socket gets the connection once the body is off it, and
+                // an object that answers with a socket may never read one.
+                match limited.collect().await {
+                    Ok(body) => cello::js::RequestBody::Bytes(body.to_bytes()),
+                    Err(error) => {
+                        return Ok(peer_response(response(
+                            StatusCode::BAD_REQUEST,
+                            format!("tunneled upgrade body: {error}"),
+                        )));
+                    }
+                }
+            } else if has_body {
                 let chunks: HttpChunkStream = Box::pin(
                     http_body_util::BodyStream::new(limited)
                         .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
@@ -810,6 +825,38 @@ pub(crate) async fn rpc(
         cello::js::RequestBody::Bytes(payload),
     )
     .await
+}
+
+/// Node B: the path names one stream of this node, the answer's body is it.
+async fn serve_stream(upgraded: hyper::upgrade::Upgraded) {
+    let service = service_fn(|inner: Request<Incoming>| async move {
+        let id = inner.uri().path().trim_start_matches('/');
+        Ok::<_, Infallible>(peer_response(match cello::peer_streams::serve(id) {
+            Some(chunks) => Response::new(stream_body(chunks)),
+            None => response(StatusCode::NOT_FOUND, "no such stream"),
+        }))
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(upgraded, service)
+        .await;
+}
+
+/// Node A: take the stream `id` of `peer`.
+pub(crate) async fn stream(peer: &Peer<'_>, id: &str) -> anyhow::Result<HttpChunkStream> {
+    let response = send_inner(
+        peer,
+        "stream",
+        |body| Ok(Request::builder().uri(format!("/{id}")).body(body)?),
+        cello::js::RequestBody::Absent,
+    )
+    .await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "peer {} answered {}",
+        peer.node,
+        response.status()
+    );
+    Ok(response_stream(response.into_body()))
 }
 
 /// Speak to the owner's socket from this node, as the client of the handshake

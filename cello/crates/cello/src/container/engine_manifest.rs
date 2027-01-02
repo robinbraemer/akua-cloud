@@ -54,29 +54,34 @@ fn sha256_hex(raw: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// sha256 over the canonical JSON bytes. `serde_json::Map` is a `BTreeMap`
-/// without `preserve_order`, so object keys sort and two generations of
-/// one value hash alike; arrays keep their written order.
+/// sha256 over the canonical JSON bytes: object keys sort, so two generations
+/// of one value hash alike; arrays keep their written order.
 fn sha256_canonical(value: &Value) -> String {
-    sha256_hex(&serde_json::to_string(value).expect("manifest values serialize"))
+    sha256_hex(&sorted(value).to_string())
+}
+
+fn sorted(value: &Value) -> Value {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    value
 }
 
 /// The canonical rendering: pretty JSON with stable key order plus one
 /// trailing newline, so the committed copy diffs cleanly and
 /// `cello engine-manifest` output is stable across runs.
 pub fn canonical(manifest: &Value) -> String {
-    let mut out = serde_json::to_string_pretty(manifest).expect("manifest values serialize");
+    let mut out = serde_json::to_string_pretty(&sorted(manifest)).expect("manifest values serialize");
     out.push('\n');
     out
 }
 
 fn sorted_keys(value: &Value) -> Vec<String> {
-    value
+    let fields = value
         .as_object()
-        .expect("manifest body template is an object")
-        .keys()
-        .cloned()
-        .collect()
+        .expect("manifest body template is an object");
+    let mut keys: Vec<String> = fields.keys().cloned().collect();
+    keys.sort();
+    keys
 }
 
 /// One request entry of the manifest.

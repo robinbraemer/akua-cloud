@@ -1,9 +1,11 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): exec-signal conformance fixture; exec kill delivery fixture; close/signal delivery fixture; failed-event signal fixture. Apache-2.0.
 import { DurableObject } from 'cloudflare:workers';
 
 const J = (o, st = 200) => Response.json(o, { status: st });
 
 let nextScope = 0;
+let held;
 
 // A cell fetch event that signals and then fails: the signal op is
 // already enqueued when the throw rejects the event, so only a
@@ -11,6 +13,26 @@ let nextScope = 0;
 // method will not do: the RPC layer answers throws as error
 // envelopes, so the event succeeds.)
 export class SignalDO extends DurableObject {
+  hold() { held = globalThis.__celloTestExecForTestOnly.container(this.ctx); }
+  reset() { this.ctx.abort("reset"); }
+  // The container of this object, by way of the one before it.
+  async reach() {
+    const test = globalThis.__celloTestExecForTestOnly;
+    const own = test.container(this.ctx), saw = {};
+    const ways = {
+      signal: () => held.signal(15),
+      exec: () => held.exec(["sh"]),
+      destroy: () => held.destroy(),
+      monitor: () => held.monitor(),
+      timeout: () => held.setInactivityTimeout(1),
+      fetch: () => held.getTcpPort(80).fetch("http://x/"),
+      connect: () => held.getTcpPort(80).connect("x:80"),
+    };
+    for (const [way, reach] of Object.entries(ways))
+      try { saw[way] = ["reached", await reach()]; } catch (e) { saw[way] = e.message.split(".")[0]; }
+    own.signal(2);
+    return { saw, running: own.running, signals: test.signals(this.ctx._scope), started: test.ids(this.ctx._scope) };
+  }
   async fetch() {
     const test = globalThis.__celloTestExecForTestOnly;
     const fixed = 'signal-fail';
@@ -32,6 +54,12 @@ export default {
       const scope = `exec-signal:${t}:${nextScope++}`;
       test.attach(scope);
       switch (t) {
+        case 'replaced': {
+          const object = () => env.SIGNAL_DO.getByName('replaced');
+          await object().hold();
+          await object().reset().catch(() => {});
+          return object().reach();
+        }
         // Control: an exec without a signal through the same fake path
         // settles, proving the fake engine itself is sound.
         case 'control': {

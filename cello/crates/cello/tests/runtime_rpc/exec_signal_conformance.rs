@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): container exec AbortSignal
@@ -264,6 +265,28 @@ fn exec_signal_conformance() {
     assert_eq!(exited["ok"], true, "{exited}");
     assert_eq!(exited["result"]["exitCode"], 0, "{exited}");
     assert_eq!(exited["result"]["kills"], serde_json::json!([]), "{exited}");
+}
+
+/// A reset object may not reach the container of the one that took its place.
+#[test]
+fn a_reset_object_does_not_reach_the_container() {
+    let dir = tempfile::Builder::new()
+        .prefix("cello-exec-replaced-")
+        .tempdir()
+        .expect("tempdir");
+    let app_project = dir.path().join("app");
+    copy_dir(&fixture_dir(), &app_project);
+    let node = TestNode::boot(&app_project);
+
+    let refused = "Cannot perform I/O on behalf of a different Durable Object";
+    let expected = serde_json::json!({
+        "saw": {
+            "signal": refused, "exec": refused, "destroy": refused, "monitor": refused,
+            "timeout": refused, "fetch": refused, "connect": refused,
+        },
+        "running": true, "signals": [2], "started": [],
+    });
+    assert_eq!(get_json(&node, "/replaced")["result"], expected);
 }
 
 /// A fire-and-forget `kill()` (sync, returns void) still runs its op:

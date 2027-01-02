@@ -1,0 +1,405 @@
+<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar data-astro-cid-g5ptsecz><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Status and roadmap | akua</title><link rel="canonical" href="https://robinbraemer.github.io/akua-cloud/status/"/><link rel="shortcut icon" href="/akua-cloud/favicon.svg" type="image/svg+xml"/><meta name="generator" content="Astro v7.5.2"/><meta name="generator" content="Starlight v0.43.3"/><meta property="og:title" content="Status and roadmap"/><meta property="og:type" content="article"/><meta property="og:url" content="https://robinbraemer.github.io/akua-cloud/status/"/><meta property="og:locale" content="en"/><meta property="og:description" content="What is tested, what is missing, what comes next, and every number."/><meta property="og:site_name" content="akua"/><meta name="twitter:card" content="summary_large_image"/><meta name="description" content="What is tested, what is missing, what comes next, and every number."/><meta name="robots" content="noindex, nofollow"/><script>
+	(() => {
+		const storedTheme =
+			typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+		const theme =
+			storedTheme ||
+			(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+	})();
+</script><link rel="stylesheet" href="/akua-cloud/_astro/print.C9eyqPGL.css" media="print"><link rel="stylesheet" href="/akua-cloud/_astro/common.BUi0ns4L.css"><script type="module" src="/akua-cloud/_astro/page.DAczVPFL.js"></script></head><body data-astro-cid-g5ptsecz><a class="sl-skip-link" href="#_top" data-astro-cid-qb7clj6f>Skip to content</a><div class="page sl-flex" data-astro-cid-yntsjkba><header class="header" data-astro-cid-yntsjkba><div class="bar" data-astro-cid-nen7h5rs><a class="home" href="/akua-cloud/" data-astro-cid-nen7h5rs><img src="/akua-cloud/favicon.svg" alt="" width="34" height="34" data-astro-cid-nen7h5rs><span translate="no" data-astro-cid-nen7h5rs>akua</span></a><nav class="areas" aria-label="Areas" data-astro-cid-nen7h5rs><a href="/akua-cloud/start/find-your-way/" data-astro-cid-nen7h5rs>Docs</a><a href="/akua-cloud/how-it-works/" data-astro-cid-nen7h5rs>How it works</a><a href="/akua-cloud/ideas/" data-astro-cid-nen7h5rs>Ideas</a><a href="/akua-cloud/stories/a-machine-dies/" data-astro-cid-nen7h5rs>Stories</a><a href="/akua-cloud/decisions/never-wait/" data-astro-cid-nen7h5rs>Decisions</a><a href="/akua-cloud/status/what-works/" aria-current="true" data-astro-cid-nen7h5rs>Status</a></nav><div class="tools" data-astro-cid-nen7h5rs><site-search data-translations="{&quot;placeholder&quot;:&quot;Search&quot;}" data-astro-cid-b5kgnn7o="true"><button data-open-modal disabled aria-label="Search" aria-keyshortcuts="Control+K" data-astro-cid-b5kgnn7o><svg data-astro-cid-b5kgnn7o="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z"/></svg><span class="sl-hidden md:sl-block" aria-hidden="true" data-astro-cid-b5kgnn7o>Search</span><kbd class="sl-hidden md:sl-flex" style="display: none" data-astro-cid-b5kgnn7o><kbd data-astro-cid-b5kgnn7o>Ctrl</kbd><kbd data-astro-cid-b5kgnn7o>K</kbd></kbd></button><dialog style="padding: 0" aria-label="Search" data-astro-cid-b5kgnn7o><div class="dialog-frame sl-flex" data-astro-cid-b5kgnn7o><button data-close-modal class="sl-flex md:sl-hidden" data-astro-cid-b5kgnn7o>Cancel</button><div class="search-container" data-astro-cid-b5kgnn7o><div id="starlight__search" data-astro-cid-b5kgnn7o></div></div></div></dialog></site-search><script>
+	(() => {
+		const openBtn = document.querySelector('button[data-open-modal]');
+		const shortcut = openBtn?.querySelector('kbd');
+		if (!openBtn || !(shortcut instanceof HTMLElement)) return;
+		const platformKey = shortcut.querySelector('kbd');
+		if (platformKey && /(Mac|iPhone|iPod|iPad)/i.test(navigator.platform)) {
+			platformKey.textContent = '⌘';
+			openBtn.setAttribute('aria-keyshortcuts', 'Meta+K');
+		}
+		shortcut.style.display = '';
+	})();
+</script><script type="module" src="/akua-cloud/_astro/Search.astro_astro_type_script_index_0_lang.BldCcLjj.js"></script><theme-switch data-astro-cid-hds7qqbe="true"><button type="button" aria-label="Switch between light and dark" data-astro-cid-hds7qqbe><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" data-astro-cid-hds7qqbe><g class="sun" data-astro-cid-hds7qqbe><circle cx="12" cy="12" r="4" data-astro-cid-hds7qqbe></circle><path d="M12 3v1.5M12 19.5V21M3 12h1.5M19.5 12H21M5.6 5.6l1.1 1.1M17.3 17.3l1.1 1.1M18.4 5.6l-1.1 1.1M6.7 17.3l-1.1 1.1" data-astro-cid-hds7qqbe></path></g><path class="moon" d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" data-astro-cid-hds7qqbe></path></svg></button></theme-switch><script type="module">var e=`starlight-theme`,t=matchMedia(`(prefers-color-scheme: light)`),n=e=>{document.documentElement.dataset.theme=e};t.addEventListener(`change`,()=>localStorage.getItem(e)||n(t.matches?`light`:`dark`)),customElements.define(`theme-switch`,class extends HTMLElement{connectedCallback(){this.querySelector(`button`).addEventListener(`click`,()=>{let r=document.documentElement.dataset.theme===`dark`?`light`:`dark`,i=r===(t.matches?`light`:`dark`);localStorage.setItem(e,i?``:r),n(r)})}});</script></div></div></header><nav class="sidebar print:hidden" aria-label="Main" data-astro-cid-yntsjkba><button popovertarget="starlight__sidebar" class="sl-menu-button sl-flex md:sl-hidden print:hidden" data-astro-cid-r2osgdlg><svg class="open-menu" data-astro-cid-r2osgdlg="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M3 8h18a1 1 0 1 0 0-2H3a1 1 0 0 0 0 2Zm18 8H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Zm0-5H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Z"/></svg><svg class="close-menu" data-astro-cid-r2osgdlg="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="m13.41 12 6.3-6.29a1.004 1.004 0 1 0-1.42-1.42L12 10.59l-6.29-6.3a1.004 1.004 0 0 0-1.42 1.42l6.3 6.29-6.3 6.29a1 1 0 0 0 0 1.42.998.998 0 0 0 1.42 0l6.29-6.3 6.29 6.3a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.42L13.41 12Z"/></svg><span class="sr-only" data-astro-cid-r2osgdlg>Menu</span></button><script type="module">var e=class extends HTMLElement{constructor(){super();let e=matchMedia(`(min-width: 50em)`),t=()=>{this.popover=e.matches?null:`auto`};t(),e.addEventListener(`change`,()=>t()),this.addEventListener(`toggle`,({newState:e})=>this.trapFocus(e===`open`))}trapFocus(e){document.querySelectorAll(`.main-frame, .sl-skip-link`).forEach(t=>{t.toggleAttribute(`inert`,e)})}};customElements.define(`sl-sidebar-pane`,e);</script><sl-sidebar-pane popover id="starlight__sidebar" class="sidebar-pane" data-astro-cid-yntsjkba="true"><div class="sidebar-content sl-flex" data-astro-cid-yntsjkba><nav class="areas" aria-label="Areas" data-astro-cid-wv7whodv><a href="/akua-cloud/start/find-your-way/" data-astro-cid-wv7whodv>Docs</a><a href="/akua-cloud/how-it-works/" data-astro-cid-wv7whodv>How it works</a><a href="/akua-cloud/ideas/" data-astro-cid-wv7whodv>Ideas</a><a href="/akua-cloud/stories/a-machine-dies/" data-astro-cid-wv7whodv>Stories</a><a href="/akua-cloud/decisions/never-wait/" data-astro-cid-wv7whodv>Decisions</a><a href="/akua-cloud/status/what-works/" aria-current="true" data-astro-cid-wv7whodv>Status</a></nav><sl-sidebar-state-persist data-hash="06y421n" data-astro-cid-ipdry5cl="true"><script aria-hidden="true">
+		(() => {
+			try {
+				if (!matchMedia('(min-width: 50em)').matches) return;
+				/** @type {HTMLElement | null} */
+				const target = document.querySelector('sl-sidebar-state-persist');
+				const state = JSON.parse(sessionStorage.getItem('sl-sidebar-state') || '0');
+				if (!target || !state || target.dataset.hash !== state.hash) return;
+				window._starlightScrollRestore = state.scroll;
+				customElements.define(
+					'sl-sidebar-restore',
+					class SidebarRestore extends HTMLElement {
+						connectedCallback() {
+							try {
+								const idx = parseInt(this.dataset.index || '');
+								const details = this.closest('details');
+								if (details && typeof state.open[idx] === 'boolean') details.open = state.open[idx];
+							} catch {}
+						}
+					}
+				);
+			} catch {}
+		})();
+	</script><ul class="top-level" data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Where it stands</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="0"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/status/what-works/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>What works today</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/status/" aria-current="page" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Status and roadmap</span></a></li></ul></details></li></ul><script aria-hidden="true">
+		(() => {
+			const scroller = document.getElementById('starlight__sidebar');
+			if (!window._starlightScrollRestore || !scroller) return;
+			scroller.scrollTop = window._starlightScrollRestore;
+			delete window._starlightScrollRestore;
+		})();
+	</script></sl-sidebar-state-persist><div class="md:sl-hidden"></div><dl class="legend" data-astro-cid-wv7whodv></dl></div></sl-sidebar-pane></nav><div class="main-frame" data-astro-cid-yntsjkba><script type="module">var e=document.getElementById(`starlight__sidebar`),t=e?.querySelector(`sl-sidebar-state-persist`),n=`sl-sidebar-state`,r=()=>{let r=[],i=t?.dataset.hash||``;try{let e=sessionStorage.getItem(n),t=JSON.parse(e||`{}`);Array.isArray(t.open)&&t.hash===i&&(r=t.open)}catch{}return{hash:i,open:r,scroll:e?.scrollTop||0}},i=e=>{try{sessionStorage.setItem(n,JSON.stringify(e))}catch{}},a=()=>i(r()),o=(e,t)=>{let n=r();n.open[t]=e,i(n)};t?.addEventListener(`click`,e=>{if(!(e.target instanceof Element))return;let t=e.target.closest(`summary`)?.closest(`details`);if(!t)return;let n=t.querySelector(`sl-sidebar-restore`),r=parseInt(n?.dataset.index||``);isNaN(r)||o(!t.open,r)}),addEventListener(`visibilitychange`,()=>{document.visibilityState===`hidden`&&a()});</script><div class="lg:sl-flex" data-astro-cid-lrzkfocr><aside class="right-sidebar-container print:hidden" data-astro-cid-lrzkfocr><div class="right-sidebar" data-astro-cid-lrzkfocr><div class="lg:sl-hidden" data-astro-cid-qok35upx><mobile-starlight-toc data-min-h="2" data-max-h="3" data-astro-cid-66cqc7ze="true"><nav aria-labelledby="starlight__on-this-page--mobile" data-astro-cid-66cqc7ze><details id="starlight__mobile-toc" data-astro-cid-66cqc7ze><summary id="starlight__on-this-page--mobile" class="sl-flex" data-astro-cid-66cqc7ze><span class="toggle sl-flex" data-astro-cid-66cqc7ze>On this page<svg class="caret" data-astro-cid-66cqc7ze="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></span><span class="display-current" data-astro-cid-66cqc7ze></span></summary><div class="dropdown" data-astro-cid-66cqc7ze><ul class="isMobile" style="--depth: 0;" data-astro-cid-jugkfwgx><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#_top" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Overview</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#what-works" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>What works</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#tried-in-experiments" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Tried in experiments</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#roadmap" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Roadmap</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#known-limits" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Known limits</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#measurements" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Measurements</span></a></li></ul></div></details></nav></mobile-starlight-toc><script type="module" src="/akua-cloud/_astro/MobileTableOfContents.astro_astro_type_script_index_0_lang.C3fM4Kra.js"></script></div><div class="right-sidebar-panel sl-hidden lg:sl-block" data-astro-cid-qok35upx><div class="sl-container" data-astro-cid-qok35upx><starlight-toc data-min-h="2" data-max-h="3"><nav aria-labelledby="starlight__on-this-page"><h2 id="starlight__on-this-page">On this page</h2><ul style="--depth: 0;" data-astro-cid-jugkfwgx><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#_top" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Overview</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#what-works" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>What works</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#tried-in-experiments" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Tried in experiments</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#roadmap" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Roadmap</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#known-limits" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Known limits</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#measurements" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Measurements</span></a></li></ul></nav></starlight-toc><script type="module" src="/akua-cloud/_astro/TableOfContents.astro_astro_type_script_index_0_lang.BpJaGz7G.js"></script></div></div></div></aside><div class="main-pane" data-astro-cid-lrzkfocr><main data-pagefind-body lang="en" dir="ltr" data-astro-cid-g5ptsecz><div class="content-panel" data-astro-cid-a7po4psb><div class="sl-container" data-astro-cid-a7po4psb><div class="above" data-astro-cid-u72m6wot><span data-astro-cid-u72m6wot>Where it stands</span><copy-page data-from="/akua-cloud/status.md" data-astro-cid-u72m6wot="true"><button type="button" data-astro-cid-u72m6wot>Copy page</button><a href="/akua-cloud/status.md" data-astro-cid-u72m6wot>Markdown</a></copy-page></div><h1 id="_top" data-astro-cid-u72m6wot>Status and roadmap</h1><script type="module">customElements.define(`copy-page`,class extends HTMLElement{connectedCallback(){let e=this.querySelector(`button`);e.addEventListener(`click`,()=>{let t=fetch(this.dataset.from).then(e=>e.blob()).then(e=>new Blob([e],{type:`text/plain`})),n=t=>{e.textContent=t,setTimeout(()=>{e.textContent=`Copy page`},1800)};navigator.clipboard.write([new ClipboardItem({"text/plain":t})]).then(()=>n(`Copied`),()=>n(`Not allowed here`))})}});</script></div></div><div class="content-panel" data-astro-cid-a7po4psb><div class="sl-container" data-astro-cid-a7po4psb><div class="sl-markdown-content"><p>As of January 1, 2027. Nobody uses akua in production, not even us. This page says what we have tried, what we have not, and what comes next.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="what-works">What works</h2><a class="sl-anchor-link" href="#what-works"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “What works”</span></a></div>
+<p>Each point but the last two has an automatic test that uses akua the way a person would.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Tested on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A whole cloud on one machine, without an account</td>
+<td>Mac with Apple silicon</td>
+</tr>
+<tr>
+<td>Bring an app online, replace it while people use it</td>
+<td>Linux, Mac</td>
+</tr>
+<tr>
+<td>Add a machine with an invitation</td>
+<td>Linux</td>
+</tr>
+<tr>
+<td>Lose a machine without losing a confirmed write</td>
+<td>Linux</td>
+</tr>
+<tr>
+<td>See what is running and what to do next, as text and JSON</td>
+<td>Linux, Mac</td>
+</tr>
+<tr>
+<td>Many apps side by side, staging, <code dir="auto">script_name</code>, WebSockets, Cron in every app</td>
+<td>Linux</td>
+</tr>
+<tr>
+<td>A service that apps use through a binding: <a href="https://github.com/robinbraemer/akua-cloud/blob/main/examples/database"><code dir="auto">examples/database</code></a> and <a href="https://github.com/robinbraemer/akua-cloud/blob/main/examples/orders"><code dir="auto">examples/orders</code></a></td>
+<td>Mac, by hand</td>
+</tr>
+<tr>
+<td>Most features of Cloudflare Workers: <a href="/akua-cloud/reference/workers/">the list</a></td>
+<td>Mac, by hand, a few calls each</td>
+</tr>
+</tbody>
+</table>
+<p>“Linux” means three ARM machines in OrbStack on one Mac, with a small S3 server on a fourth. Machines in a data center, a real storage provider, x86-64 and Intel Macs have not been tried.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="tried-in-experiments">Tried in experiments</h2><a class="sl-anchor-link" href="#tried-in-experiments"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Tried in experiments”</span></a></div>
+<p>These things ran, but they are not in akua. The code of the experiments is not in this repository. They were small, and they show that something can be done, not that it is done. How they could become apps of your own: <a href="/akua-cloud/ideas/">Build your own …</a>.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>What ran</th>
+<th>Runs</th>
+<th>What it does not show</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>An app that handles new versions</strong></td>
+<td>It noted a preview, waited for a yes, and only then noted the new version as live. We killed it with <code dir="auto">kill -9</code> while it was waiting, and it went on waiting</td>
+<td>2</td>
+<td>Preview and switch to live were a stand-in that only took notes. One Mac. Nobody checked who gave the yes</td>
+</tr>
+<tr>
+<td><strong>Your own GitHub</strong></td>
+<td>We pushed with the normal <code dir="auto">git</code>. An app tested the code, made a preview for each branch, and listed them on a page of its own. <code dir="auto">main</code> went live after a yes. If a test failed, nothing came out</td>
+<td>3</td>
+<td>A stand-in served the previews and the live app. One Mac, small projects, no containers</td>
+</tr>
+<tr>
+<td><strong>Kubernetes, as an app</strong></td>
+<td>A whole Kubernetes 1.38 as one Worker on cello 0.8, with the state of each cluster in a Durable Object. 465 of the 467 official conformance tests passed. We killed cello and deleted the container and its local data on that server. The same pod ran again 12 to 26 seconds later, and a later version with a safeguard took longer</td>
+<td>1 of each test</td>
+<td>The two that failed need a second machine in the cluster. This is no official certificate. One rented server, and not with akua. cello still needs changes for it, which our test code imitated. Sleeping when nobody needs it: we only measured parts of that</td>
+</tr>
+<tr>
+<td><strong>Private networks</strong></td>
+<td>Two networks with the same addresses and names across two Linux machines. Neither saw the other, and a removed one was gone at once</td>
+<td>2</td>
+<td>Set up by a script as root, not by an app. No firewall inside a network. Virtual machines</td>
+</tr>
+<tr>
+<td><strong>Moving a small cloud</strong></td>
+<td>Stopped on one Linux machine, copied, started on another. 200 of 200 entries were there, and it went on writing</td>
+<td>3</td>
+<td>From a Mac to Linux. While it is running. Large data</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="roadmap">Roadmap</h2><a class="sl-anchor-link" href="#roadmap"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Roadmap”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>When</th>
+<th>What</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Next</strong></td>
+<td><strong>Storage on your own machines.</strong> They keep all data and agree among themselves. R2 or S3 become a copy that you may have, always encrypted. <strong>Taking a machine out</strong> with <code dir="auto">akua host remove</code>: it hands over what it holds, and has no access any more. <strong>Growing from any machine</strong>, also from the Mac you started on.</td>
+</tr>
+<tr>
+<td><strong>Before real use</strong></td>
+<td>Dangerous steps only with your fingerprint, and a second way on paper. Remove an app. Secrets. Rebuild everything from a copy, and go back to an earlier moment. Logs, metrics, warnings</td>
+</tr>
+<tr>
+<td><strong>What goes on top</strong></td>
+<td>Scripts that run commands on machines and open connections between them. With these: a public entrance with your own domain and rules for who may enter, private networks. The whole cloud described in one file. Your own rules for who may deploy. Propose and approve versions</td>
+</tr>
+<tr>
+<td><strong>Containers</strong></td>
+<td>For everything that cannot be a script, such as Postgres or Kubernetes. An object starts its container next to itself on the same machine, and looks after it. No script has to run commands on the machine for that</td>
+</tr>
+<tr>
+<td><strong>Apps that manage the cloud</strong></td>
+<td>How a new version goes live, who may do what, when a server is added. The code of an app in a Git repository next to it, and an app that reacts to a push. Servers that such an app orders and gives back</td>
+</tr>
+<tr>
+<td><strong>By itself</strong></td>
+<td>Updates that nobody notices. A replacement for a lost machine, after you said yes. Machines at home without an open port</td>
+</tr>
+<tr>
+<td><strong>For others</strong></td>
+<td>Code of strangers behind a wall of its own. Clouds that sleep as a whole and wake up for a request. Your software in the cloud of a customer, who says yes to each version</td>
+</tr>
+<tr>
+<td><strong>Only an idea so far</strong></td>
+<td>Playing an error of yesterday again, with the code and the data of that moment</td>
+</tr>
+</tbody>
+</table>
+<p>An order, not a promise. There are no dates.</p>
+<p><strong>On purpose not:</strong> volumes in the base, and sending a percentage of traffic to a new version. Both can be built on top.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="known-limits">Known limits</h2><a class="sl-anchor-link" href="#known-limits"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Known limits”</span></a></div>
+<p><strong>Data</strong></p>
+<ul>
+<li><strong>A cloud from before January 1, 2027, does not open with this version.</strong> The data has a new format, and nothing converts it. Your data stays as it is, and the old akua still opens it. <a href="/akua-cloud/reference/troubleshooting/#a-cloud-of-an-older-version">What to do</a></li>
+<li><strong>If two machines go down and only one returns, confirmed writes can be missing.</strong> It waits five minutes for the other one, then starts alone, and <code dir="auto">akua</code> says so for a week. In our tests 2 of 9,173 and 245 of 885 were gone. What only the other one had is given up then, even if it returns later. If both return, nothing was missing any more.</li>
+<li><strong>An object can be closed.</strong> If every copy of a confirmed write that can be reached is damaged, its object does not open. <code dir="auto">akua</code> names it and says what to switch on. If two good copies of the same write differ, you have to decide: <a href="/akua-cloud/reference/commands/#akua-reopen"><code dir="auto">akua reopen</code></a>. This never came up by itself. We forged a copy to see it. If the forged copy is the only one left, cello cannot tell, and takes it.</li>
+<li><strong>A machine that is sick, but not dead, keeps its objects.</strong> While the disk of one machine hung for 30 seconds, requests to objects there waited just as long, in 3 of 3 runs, although the other machine was fine. With its memory full, 28 of 60 failed or took 8 seconds and more. No confirmed write was missing.</li>
+<li><strong>A machine whose clocks all stood still,</strong> for example a paused virtual machine, can answer with old values for a moment after it wakes up, up to 1.6 seconds in our tests. No confirmed write was missing. In a model it can be, if the other machine loses its disk in the same pause.</li>
+<li><strong>Did an app of yours store numbers in a column of type <code dir="auto">TEXT</code> with an older version?</strong> Then look at them once. A <code dir="auto">5</code> was stored as <code dir="auto">5</code> there. Since January 2 it is <code dir="auto">5.0</code>, as at Cloudflare’s workerd, and a search for the number 5 no longer finds the old row, without an error. Write such rows again, or search for the text <code dir="auto">'5'</code>. This is only about the SQL of an object. Other columns and D1 stay as they were. Decimal numbers that an older version stored with a wrong last digit stay as they are, too.</li>
+<li><strong>Be careful with a resizable or shared <code dir="auto">ArrayBuffer</code>.</strong> SQL stores it with its bytes now. In a <code dir="auto">Response</code>, a <code dir="auto">Blob</code>, <code dir="auto">TextDecoder</code> and <code dir="auto">IdentityTransformStream</code> it still behaves differently than at Cloudflare. A copy is safe: <code dir="auto">buffer.slice(0)</code>.</li>
+<li><strong>Something you deleted can stay in the bucket.</strong> This happens if an app deletes a facet inside <code dir="auto">transactionSync()</code>. The app does not see it any more, but whoever can read the bucket does.</li>
+<li>Several machines need a bucket at a provider for now. If it is out of reach for more than about five seconds, apps stop until it is back. It is not encrypted.</li>
+<li>There is no backup command, and no way back to an earlier moment.</li>
+</ul>
+<p><strong>Machines</strong></p>
+<ul>
+<li>One machine alone works on a Mac, several machines on Linux. The two cannot be mixed yet, and data does not move from one to the other.</li>
+<li><code dir="auto">akua invite</code> does not work for a cloud on a Mac yet, although <code dir="auto">akua</code> suggests it there.</li>
+<li><strong>A machine that was part of the cloud cannot be shut out again.</strong> <a href="/akua-cloud/how-it-works/security/#known-gaps">What that means</a>. There is no command to remove an app either.</li>
+<li><strong>If all machines get new addresses at the same time, they do not find each other any more.</strong> We only know this from the code. There is no command for it yet. One that moves alone tells the others by itself.</li>
+<li>While a machine is gone, <code dir="auto">akua</code> takes about a second longer to answer.</li>
+</ul>
+<p><strong>Apps</strong></p>
+<ul>
+<li>Static files need <a href="/akua-cloud/build/deploy/#static-files">one line of code</a>.</li>
+<li>Common lines in a wrangler file, such as <code dir="auto">observability</code>, <a href="/akua-cloud/build/deploy/#settings-to-take-out-first">stop the deploy</a>. No template of Cloudflare works without a change.</li>
+<li>A <code dir="auto">build</code> command in the wrangler file does not find the tools of the project <a href="/akua-cloud/build/deploy/#a-build-command-of-your-own">by itself</a>.</li>
+<li><strong>Calls to an object on another machine can arrive in a different order.</strong> If you make several calls with the same stub and do not wait for each one, they got mixed up in 40 of 40 tests with 20 calls. At Cloudflare they arrive in order, and here they do too if the object is on the same machine. Your app does not choose the machine, so write <code dir="auto">await</code> before each call if the order matters.</li>
+<li><strong>An app that fills its memory is started again.</strong> The request that did it fails, and the objects of this app that share its memory start again with everything they had confirmed. Other apps go on. But one single call ends only when it is done: <code dir="auto">JSON.parse</code> of a 90 MB text took 3.3 GB and 23 seconds first. So look at <code dir="auto">Content-Length</code> before you read a body.</li>
+<li><strong>A few single calls on huge data stop the machine too.</strong> With many millions of entries or characters, <code dir="auto">flat()</code>, <code dir="auto">split("")</code>, <code dir="auto">match()</code> and a very large <code dir="auto">RegExp</code> made cello stop: 6 of 63 calls we tried, one run each. The JavaScript engine itself gives up there, and Cloudflare’s workerd stops in 11 of the same 63. Limiting how much an app accepts helps here as well.</li>
+<li><strong>A Worker cannot hand a callback to an object.</strong> A function, an <code dir="auto">RpcTarget</code> or a stub as an argument fails with “cannot cross isolate boundaries yet”. From object to object it works, as far as we tried it on one machine. Instead, keep a <code dir="auto">fetch()</code> to the object open and send messages both ways over its streams.</li>
+<li><strong>With several machines, an object can only return a function if it is on the same machine as the Worker.</strong> Your app does not choose the machine, so it can work at first and fail with the second machine. The error is clear, and nothing stored is lost. Plain data, streams and WebSockets work everywhere. We tried it with two cello on one Mac.</li>
+<li><strong>An object cannot keep a function for later.</strong> If it gets a function or an <code dir="auto">RpcTarget</code> from another object, it can call it only until the request that got it is done. After that the call fails with “RPC stub used after being disposed”, with <code dir="auto">dup()</code> too. At Cloudflare’s workerd it goes on working. So get it again each time you need it. A fix is planned.</li>
+<li><strong>A WebSocket can be open with nobody behind it.</strong> This happens if a deploy comes in the very moment in which an object takes the WebSocket, and the visitor came in through another machine: 8 of 8 when we aimed for it. The browser sees it open and never gets an answer. So let your page ask now and then, and connect again if nothing comes back. A fix is being worked on.</li>
+<li><strong>A deploy does not wait for work after the answer.</strong> It waits for requests, alarms, transactions and <code dir="auto">blockConcurrencyWhile()</code>. It ends what goes on in <code dir="auto">waitUntil()</code>, a timer or the rest of a callback, and the log of the app says so. WebSockets that an object took with <code dir="auto">accept()</code> are cut with code 1012, those of the hibernation API stay open. A visitor whose program never answers the cut keeps a dead connection, we saw one after 45 seconds. Waiting would mean that the object answers nobody meanwhile. So save your progress, and go on with an alarm.</li>
+<li><strong>If long requests to an object overlap without a pause, a deploy can hold it up</strong> for as long as a minute. It waits for a moment in which none is running.</li>
+<li><code dir="auto">unhandledrejection</code> events never arrive. Tools that report errors miss them.</li>
+<li><strong>Half of a group of writes can stay if the CPU limit hits in between.</strong> If an object writes several things without an <code dir="auto">await</code> in between, Cloudflare stores all of them or none. Here, with <code dir="auto">storage.kv.put()</code> and <code dir="auto">sql.exec()</code>, what was written before the limit hit stays. Everything inside <code dir="auto">transactionSync()</code> is all or nothing, so use it for writes that belong together. A fix is planned.</li>
+<li><code dir="auto">txn.rollback()</code> does not exist. Throw an error in the transaction instead. If your code catches the error of the missing call, everything the transaction wrote stays.</li>
+<li>Secrets cannot be set.</li>
+<li>A sleeping Durable Object gives back its JavaScript, not everything. A little memory and a few open files stay for each one.</li>
+<li>Old states are deleted only by an object that is awake and has written something itself. Those of facets, small extra databases inside an object, are never deleted yet.</li>
+<li>What hangs on <code dir="auto">AbortSignal.timeout()</code> alone does not keep an object awake, <code dir="auto">setTimeout()</code> does.</li>
+<li>While an app has a WebSocket open to somebody outside, stopping cello takes about half a minute.</li>
+<li>If no other machine is there, stopping cello takes 15 seconds as soon as one object was used. With a second machine it took 0.1 seconds. Everything is saved long before that, cello only looks for somebody to take over. A fix is planned.</li>
+<li>After a planned restart, the first write to an object uploads its database again in full.</li>
+<li>After a hard crash, a Durable Object that waits for an alarm may wake up late. If nothing else calls it, that took more than 150 seconds in our tests. The alarm is not lost.</li>
+<li>D1, KV and queues move with every deploy, which can repeat or interrupt a running query.</li>
+<li>An app has to be deployed after the services it binds to.</li>
+<li>Functions of a service can take and return plain data, but no streams, functions or objects with methods yet.</li>
+</ul>
+<p>The program speaks German. Its messages and some comments in the code still have to be translated.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="measurements">Measurements</h2><a class="sl-anchor-link" href="#measurements"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Measurements”</span></a></div>
+<p>All on one Mac, so they compare things with each other and say little about machines in a data center. “Runs” says how often we repeated it.</p>
+<p><strong>Which version?</strong> The code here is from January 2. Since December 31 we changed when something counts as saved, and what happens when an object is stopped. Its automatic tests pass. On one Mac we also ran it with two cello at once. The tests that need several machines have not run again. The machines in this table ran older versions. Where it matters, the row names the day. Rows without one are from December 30 or before.</p>
+<table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Result</th>
+<th>Setup</th>
+<th>Runs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>How long does the first build take?</td>
+<td>6 min 38 s, almost 3 GB of disk</td>
+<td>Busy Mac with 12 cores, <code dir="auto">JOBS=2</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td>How long from <code dir="auto">akua up</code> to the first page?</td>
+<td>1.1 and 2.3 s</td>
+<td>Mac, <code dir="auto">akua</code> already built, sample app, nothing running before</td>
+<td>2</td>
+</tr>
+<tr>
+<td>How long until a first Linux machine and its app are online?</td>
+<td>1.0 s</td>
+<td>Linux machine in OrbStack, bucket next door, <code dir="auto">akua</code> already there</td>
+<td>1</td>
+</tr>
+<tr>
+<td>Do confirmed writes survive if both machines die at once?</td>
+<td>0 of 12,937 missing. Before the fix: 1,097 of 7,353</td>
+<td>Two machines, both off for 30 s, back at once, 4 and 15 s apart. December 31</td>
+<td>3 rounds each</td>
+</tr>
+<tr>
+<td>The same, and then they cannot reach each other</td>
+<td>0 of 5,215 missing. Before the fix, in a similar test: 277 of 1,359</td>
+<td>the same, with the line between them cut. December 31</td>
+<td>2, and 1 before</td>
+</tr>
+<tr>
+<td>The same, and only one returns</td>
+<td>It starts alone after 304 s. 2 of 9,173 missing, and <code dir="auto">akua</code> says that something may be</td>
+<td>the same. Night to December 31</td>
+<td>1</td>
+</tr>
+<tr>
+<td>Do they survive damaged data on one machine?</td>
+<td>0 of 4,517 missing. Before the fix: 626 of 1,672</td>
+<td>Two machines, eight objects, five of them damaged by hand. December 31</td>
+<td>3, and 1 before</td>
+</tr>
+<tr>
+<td>The same, and the other machine has lost its disk</td>
+<td>0 of 3,468 missing. Before the fix: 839 of 1,335</td>
+<td>the same</td>
+<td>3, and 1 before</td>
+</tr>
+<tr>
+<td>Are deleted facets gone, and new ones with the same name right?</td>
+<td>940 deleted, 3,842 writes confirmed, 0 wrong</td>
+<td>Two machines, 72 facets, cello killed in the middle. December 31</td>
+<td>3</td>
+</tr>
+<tr>
+<td>What if the clock of one machine is 3 or 6 s ahead?</td>
+<td>nobody takes over too early, no old values, no confirmed write missing. Before the fix: old values in 6 of 8</td>
+<td>Two machines. December 30</td>
+<td>12, and 8 before</td>
+</tr>
+<tr>
+<td>Do confirmed writes survive one dead machine?</td>
+<td>4,563 orders confirmed, 0 missing, longest pause 6.2 s</td>
+<td>Two machines. Orders without a pause, then network off, processes killed, virtual machine stopped</td>
+<td>1</td>
+</tr>
+<tr>
+<td>The same with the changes of December 29</td>
+<td>5,329 confirmed, 0 missing, longest pause 6.1 s</td>
+<td>the same. What we changed about open work the night after is not in it</td>
+<td>1</td>
+</tr>
+<tr>
+<td>The same with an earlier version</td>
+<td>3,771 confirmed, 0 missing, longest pause 6.0 s</td>
+<td>the same</td>
+<td>1</td>
+</tr>
+<tr>
+<td>Does a normal restart lose confirmed writes, right after an object was stopped or got new code?</td>
+<td>0 lost in 120 runs. Before the fix, in a similar test: 10 of 24 runs lost some</td>
+<td>One Mac, two cello, one of them is ended while objects are written to, for six reasons to stop. January 1</td>
+<td>20 per reason</td>
+</tr>
+<tr>
+<td>Do confirmed writes survive if requests are stopped at a random moment?</td>
+<td>0 lost in 1,080 made-up programs. In an older version, 79 of 320 runs of the worst ones lost some</td>
+<td>One Mac, one cello, then <code dir="auto">kill -9</code>. January 1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>Is this version slower?</td>
+<td>No clear difference: 74,016 small requests a second (70,321 before), 33,648 reads (36,453), 7,078 and 9,382 confirmed writes in two tests (8,257 and 9,568)</td>
+<td>Busy Mac, cello alone. Less than about 15 percent is not visible in this test. January 1</td>
+<td>3, and 8 for the last one</td>
+</tr>
+<tr>
+<td>Do visitors notice deploys of other apps and broken deploys?</td>
+<td>6,028 and 488 pages in two tests, 0 errors</td>
+<td>One and two machines, page loaded over and over</td>
+<td>1 each</td>
+</tr>
+<tr>
+<td>What does one write cost on a Mac?</td>
+<td>median 5.7 to 5.9 ms, longest 68 ms</td>
+<td>100 orders, one after another, written through to the drive</td>
+<td>3</td>
+</tr>
+<tr>
+<td>What happens when the disk is full?</td>
+<td>nothing confirmed while full, back 1 s after space is freed, 20 of 20 orders there</td>
+<td>Mac, 260 MB disk image</td>
+<td>1</td>
+</tr>
+<tr>
+<td>What if the bucket is away for 8 s?</td>
+<td>cello stops itself, nothing confirmed is missing</td>
+<td>cello without akua, one machine, bucket cut off</td>
+<td>2</td>
+</tr>
+<tr>
+<td>Does a service keep its data when cello is killed or the service is replaced?</td>
+<td>yes, all rows there</td>
+<td>Mac, <code dir="auto">examples/orders</code> with <code dir="auto">examples/database</code>, by hand</td>
+<td>1 each</td>
+</tr>
+<tr>
+<td>How much memory does cello need when idle?</td>
+<td>about 40 MB</td>
+<td>Linux machine in OrbStack</td>
+<td>2 readings</td>
+</tr>
+<tr>
+<td>What do sleeping objects save?</td>
+<td>929 MB without sleep, 191, 226 and 272 MB with it</td>
+<td>Mac, cello alone, 400 objects that each remember 1 MB</td>
+<td>1, and 3 with it</td>
+</tr>
+<tr>
+<td>How long does an object need to wake up?</td>
+<td>median 1.4 ms, against 0.8 ms awake</td>
+<td>Mac, cello alone, small objects</td>
+<td>1</td>
+</tr>
+<tr>
+<td>Does deleting old states take anything that counts?</td>
+<td>0 confirmed writes missing, also with <code dir="auto">kill -9</code> in the middle</td>
+<td>Mac, cello alone, 10 objects that change their owner again and again, with a deadline of seconds instead of 30 days</td>
+<td>6</td>
+</tr>
+</tbody>
+</table>
+<p>What these numbers do not show: this very version on several machines, operation over a long time, a real power cut, the real 30 days and 15 minutes, many machines, large databases, high load, a bucket far away.</p>
+</div><footer data-astro-cid-jo6i4kqk><div class="pagination-links print:hidden" dir="ltr" data-astro-cid-b5raizh3><a href="/akua-cloud/status/what-works/" rel="prev" data-astro-cid-b5raizh3><svg data-astro-cid-b5raizh3="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;" data-astro-cid-hkc32dio><path d="M17 11H9.41l3.3-3.29a1.004 1.004 0 1 0-1.42-1.42l-5 5a1 1 0 0 0-.21.33 1 1 0 0 0 0 .76 1 1 0 0 0 .21.33l5 5a1.002 1.002 0 0 0 1.639-.325 1 1 0 0 0-.219-1.095L9.41 13H17a1 1 0 0 0 0-2Z"/></svg><span data-astro-cid-b5raizh3>Previous<br data-astro-cid-b5raizh3><span class="link-title" data-astro-cid-b5raizh3>What works today</span></span></a></div><p data-astro-cid-jo6i4kqk>akua stands on <a href="https://github.com/ryuzcorp/cello" data-astro-cid-jo6i4kqk>cello</a> and <a href="https://github.com/n0-computer/iroh" data-astro-cid-jo6i4kqk>iroh</a>, and its programming model is Cloudflare's. None of them is involved in this project or endorses it.</p></footer></div></div></main></div></div></div></div></body></html>

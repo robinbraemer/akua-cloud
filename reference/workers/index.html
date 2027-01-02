@@ -1,0 +1,359 @@
+<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar data-astro-cid-g5ptsecz><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Workers features | akua</title><link rel="canonical" href="https://robinbraemer.github.io/akua-cloud/reference/workers/"/><link rel="shortcut icon" href="/akua-cloud/favicon.svg" type="image/svg+xml"/><meta name="generator" content="Astro v7.5.2"/><meta name="generator" content="Starlight v0.43.3"/><meta property="og:title" content="Workers features"/><meta property="og:type" content="article"/><meta property="og:url" content="https://robinbraemer.github.io/akua-cloud/reference/workers/"/><meta property="og:locale" content="en"/><meta property="og:description" content="Which parts of Cloudflare Workers work, which do not, and which nobody has tried."/><meta property="og:site_name" content="akua"/><meta name="twitter:card" content="summary_large_image"/><meta name="description" content="Which parts of Cloudflare Workers work, which do not, and which nobody has tried."/><meta name="robots" content="noindex, nofollow"/><script>
+	(() => {
+		const storedTheme =
+			typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+		const theme =
+			storedTheme ||
+			(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+	})();
+</script><link rel="stylesheet" href="/akua-cloud/_astro/print.C9eyqPGL.css" media="print"><link rel="stylesheet" href="/akua-cloud/_astro/common.BUi0ns4L.css"><script type="module" src="/akua-cloud/_astro/page.DAczVPFL.js"></script></head><body data-astro-cid-g5ptsecz><a class="sl-skip-link" href="#_top" data-astro-cid-qb7clj6f>Skip to content</a><div class="page sl-flex" data-astro-cid-yntsjkba><header class="header" data-astro-cid-yntsjkba><div class="bar" data-astro-cid-nen7h5rs><a class="home" href="/akua-cloud/" data-astro-cid-nen7h5rs><img src="/akua-cloud/favicon.svg" alt="" width="34" height="34" data-astro-cid-nen7h5rs><span translate="no" data-astro-cid-nen7h5rs>akua</span></a><nav class="areas" aria-label="Areas" data-astro-cid-nen7h5rs><a href="/akua-cloud/start/find-your-way/" aria-current="true" data-astro-cid-nen7h5rs>Docs</a><a href="/akua-cloud/how-it-works/" data-astro-cid-nen7h5rs>How it works</a><a href="/akua-cloud/ideas/" data-astro-cid-nen7h5rs>Ideas</a><a href="/akua-cloud/stories/a-machine-dies/" data-astro-cid-nen7h5rs>Stories</a><a href="/akua-cloud/decisions/never-wait/" data-astro-cid-nen7h5rs>Decisions</a><a href="/akua-cloud/status/what-works/" data-astro-cid-nen7h5rs>Status</a></nav><div class="tools" data-astro-cid-nen7h5rs><site-search data-translations="{&quot;placeholder&quot;:&quot;Search&quot;}" data-astro-cid-b5kgnn7o="true"><button data-open-modal disabled aria-label="Search" aria-keyshortcuts="Control+K" data-astro-cid-b5kgnn7o><svg data-astro-cid-b5kgnn7o="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z"/></svg><span class="sl-hidden md:sl-block" aria-hidden="true" data-astro-cid-b5kgnn7o>Search</span><kbd class="sl-hidden md:sl-flex" style="display: none" data-astro-cid-b5kgnn7o><kbd data-astro-cid-b5kgnn7o>Ctrl</kbd><kbd data-astro-cid-b5kgnn7o>K</kbd></kbd></button><dialog style="padding: 0" aria-label="Search" data-astro-cid-b5kgnn7o><div class="dialog-frame sl-flex" data-astro-cid-b5kgnn7o><button data-close-modal class="sl-flex md:sl-hidden" data-astro-cid-b5kgnn7o>Cancel</button><div class="search-container" data-astro-cid-b5kgnn7o><div id="starlight__search" data-astro-cid-b5kgnn7o></div></div></div></dialog></site-search><script>
+	(() => {
+		const openBtn = document.querySelector('button[data-open-modal]');
+		const shortcut = openBtn?.querySelector('kbd');
+		if (!openBtn || !(shortcut instanceof HTMLElement)) return;
+		const platformKey = shortcut.querySelector('kbd');
+		if (platformKey && /(Mac|iPhone|iPod|iPad)/i.test(navigator.platform)) {
+			platformKey.textContent = '⌘';
+			openBtn.setAttribute('aria-keyshortcuts', 'Meta+K');
+		}
+		shortcut.style.display = '';
+	})();
+</script><script type="module" src="/akua-cloud/_astro/Search.astro_astro_type_script_index_0_lang.BldCcLjj.js"></script><theme-switch data-astro-cid-hds7qqbe="true"><button type="button" aria-label="Switch between light and dark" data-astro-cid-hds7qqbe><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" data-astro-cid-hds7qqbe><g class="sun" data-astro-cid-hds7qqbe><circle cx="12" cy="12" r="4" data-astro-cid-hds7qqbe></circle><path d="M12 3v1.5M12 19.5V21M3 12h1.5M19.5 12H21M5.6 5.6l1.1 1.1M17.3 17.3l1.1 1.1M18.4 5.6l-1.1 1.1M6.7 17.3l-1.1 1.1" data-astro-cid-hds7qqbe></path></g><path class="moon" d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" data-astro-cid-hds7qqbe></path></svg></button></theme-switch><script type="module">var e=`starlight-theme`,t=matchMedia(`(prefers-color-scheme: light)`),n=e=>{document.documentElement.dataset.theme=e};t.addEventListener(`change`,()=>localStorage.getItem(e)||n(t.matches?`light`:`dark`)),customElements.define(`theme-switch`,class extends HTMLElement{connectedCallback(){this.querySelector(`button`).addEventListener(`click`,()=>{let r=document.documentElement.dataset.theme===`dark`?`light`:`dark`,i=r===(t.matches?`light`:`dark`);localStorage.setItem(e,i?``:r),n(r)})}});</script></div></div></header><nav class="sidebar print:hidden" aria-label="Main" data-astro-cid-yntsjkba><button popovertarget="starlight__sidebar" class="sl-menu-button sl-flex md:sl-hidden print:hidden" data-astro-cid-r2osgdlg><svg class="open-menu" data-astro-cid-r2osgdlg="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M3 8h18a1 1 0 1 0 0-2H3a1 1 0 0 0 0 2Zm18 8H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Zm0-5H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Z"/></svg><svg class="close-menu" data-astro-cid-r2osgdlg="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="m13.41 12 6.3-6.29a1.004 1.004 0 1 0-1.42-1.42L12 10.59l-6.29-6.3a1.004 1.004 0 0 0-1.42 1.42l6.3 6.29-6.3 6.29a1 1 0 0 0 0 1.42.998.998 0 0 0 1.42 0l6.29-6.3 6.29 6.3a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.42L13.41 12Z"/></svg><span class="sr-only" data-astro-cid-r2osgdlg>Menu</span></button><script type="module">var e=class extends HTMLElement{constructor(){super();let e=matchMedia(`(min-width: 50em)`),t=()=>{this.popover=e.matches?null:`auto`};t(),e.addEventListener(`change`,()=>t()),this.addEventListener(`toggle`,({newState:e})=>this.trapFocus(e===`open`))}trapFocus(e){document.querySelectorAll(`.main-frame, .sl-skip-link`).forEach(t=>{t.toggleAttribute(`inert`,e)})}};customElements.define(`sl-sidebar-pane`,e);</script><sl-sidebar-pane popover id="starlight__sidebar" class="sidebar-pane" data-astro-cid-yntsjkba="true"><div class="sidebar-content sl-flex" data-astro-cid-yntsjkba><nav class="areas" aria-label="Areas" data-astro-cid-wv7whodv><a href="/akua-cloud/start/find-your-way/" aria-current="true" data-astro-cid-wv7whodv>Docs</a><a href="/akua-cloud/how-it-works/" data-astro-cid-wv7whodv>How it works</a><a href="/akua-cloud/ideas/" data-astro-cid-wv7whodv>Ideas</a><a href="/akua-cloud/stories/a-machine-dies/" data-astro-cid-wv7whodv>Stories</a><a href="/akua-cloud/decisions/never-wait/" data-astro-cid-wv7whodv>Decisions</a><a href="/akua-cloud/status/what-works/" data-astro-cid-wv7whodv>Status</a></nav><sl-sidebar-state-persist data-hash="0kw0ynf" data-astro-cid-ipdry5cl="true"><script aria-hidden="true">
+		(() => {
+			try {
+				if (!matchMedia('(min-width: 50em)').matches) return;
+				/** @type {HTMLElement | null} */
+				const target = document.querySelector('sl-sidebar-state-persist');
+				const state = JSON.parse(sessionStorage.getItem('sl-sidebar-state') || '0');
+				if (!target || !state || target.dataset.hash !== state.hash) return;
+				window._starlightScrollRestore = state.scroll;
+				customElements.define(
+					'sl-sidebar-restore',
+					class SidebarRestore extends HTMLElement {
+						connectedCallback() {
+							try {
+								const idx = parseInt(this.dataset.index || '');
+								const details = this.closest('details');
+								if (details && typeof state.open[idx] === 'boolean') details.open = state.open[idx];
+							} catch {}
+						}
+					}
+				);
+			} catch {}
+		})();
+	</script><ul class="top-level" data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Start</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="0"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/start/find-your-way/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Find your way</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/start/getting-started/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Your first cloud</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/start/what-belongs-where/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>What belongs where</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Build apps</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="1"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/deploy/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Deploy your project</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/staging/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Staging</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/shared-database/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Share a database between apps</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/logs/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>See what your app prints</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/ship-akua/" data-sign="tried" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>akua inside your own program</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/remember/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Remember things</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/later/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Do something later</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/ask-a-person/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Wait for a yes</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/live/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Show changes at once</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/build/secrets/" data-sign="coming" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Passwords and API keys</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Run your cloud</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="2"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/run/machines/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Several machines</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/run/without-internet/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Without internet</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/run/backup/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Keep a copy</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/run/update/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Update akua</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Shape your cloud</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="3"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/who-may-do-what/" data-sign="coming" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Who may do what</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/approvals/" data-sign="tried" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>See it before it goes live</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/react-to-a-push/" data-sign="tried" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>React to a push</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/servers-from-code/" data-sign="coming" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Servers from code</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/grow/" data-sign="coming" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Grow when it gets busy</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/containers/" data-sign="coming" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Decide where containers run</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/shape/front-door/" data-sign="coming" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Let the outside in</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Reference</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="4"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/commands/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Commands</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/workers/" aria-current="page" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Workers features</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/files/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Files, ports and limits</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/api/" data-sign="coming" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>The API</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/hosts/" data-sign="coming" data-empty data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>HOSTS</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/troubleshooting/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Troubleshooting</span></a></li><li data-astro-cid-rmhv4bp6><a href="/akua-cloud/reference/cello-changes/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>What we changed in cello</span></a></li></ul></details></li></ul><script aria-hidden="true">
+		(() => {
+			const scroller = document.getElementById('starlight__sidebar');
+			if (!window._starlightScrollRestore || !scroller) return;
+			scroller.scrollTop = window._starlightScrollRestore;
+			delete window._starlightScrollRestore;
+		})();
+	</script></sl-sidebar-state-persist><div class="md:sl-hidden"></div><dl class="legend" data-astro-cid-wv7whodv><div data-astro-cid-wv7whodv><dt data-sign="tried" data-astro-cid-wv7whodv></dt><dd data-astro-cid-wv7whodv>ran in an experiment</dd></div><div data-astro-cid-wv7whodv><dt data-sign="coming" data-astro-cid-wv7whodv></dt><dd data-astro-cid-wv7whodv>coming</dd></div><div data-astro-cid-wv7whodv><dt data-empty data-astro-cid-wv7whodv>grey</dt><dd data-astro-cid-wv7whodv>not written yet</dd></div></dl></div></sl-sidebar-pane></nav><div class="main-frame" data-astro-cid-yntsjkba><script type="module">var e=document.getElementById(`starlight__sidebar`),t=e?.querySelector(`sl-sidebar-state-persist`),n=`sl-sidebar-state`,r=()=>{let r=[],i=t?.dataset.hash||``;try{let e=sessionStorage.getItem(n),t=JSON.parse(e||`{}`);Array.isArray(t.open)&&t.hash===i&&(r=t.open)}catch{}return{hash:i,open:r,scroll:e?.scrollTop||0}},i=e=>{try{sessionStorage.setItem(n,JSON.stringify(e))}catch{}},a=()=>i(r()),o=(e,t)=>{let n=r();n.open[t]=e,i(n)};t?.addEventListener(`click`,e=>{if(!(e.target instanceof Element))return;let t=e.target.closest(`summary`)?.closest(`details`);if(!t)return;let n=t.querySelector(`sl-sidebar-restore`),r=parseInt(n?.dataset.index||``);isNaN(r)||o(!t.open,r)}),addEventListener(`visibilitychange`,()=>{document.visibilityState===`hidden`&&a()});</script><div class="lg:sl-flex" data-astro-cid-lrzkfocr><aside class="right-sidebar-container print:hidden" data-astro-cid-lrzkfocr><div class="right-sidebar" data-astro-cid-lrzkfocr><div class="lg:sl-hidden" data-astro-cid-qok35upx><mobile-starlight-toc data-min-h="2" data-max-h="3" data-astro-cid-66cqc7ze="true"><nav aria-labelledby="starlight__on-this-page--mobile" data-astro-cid-66cqc7ze><details id="starlight__mobile-toc" data-astro-cid-66cqc7ze><summary id="starlight__on-this-page--mobile" class="sl-flex" data-astro-cid-66cqc7ze><span class="toggle sl-flex" data-astro-cid-66cqc7ze>On this page<svg class="caret" data-astro-cid-66cqc7ze="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></span><span class="display-current" data-astro-cid-66cqc7ze></span></summary><div class="dropdown" data-astro-cid-66cqc7ze><ul class="isMobile" style="--depth: 0;" data-astro-cid-jugkfwgx><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#_top" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Overview</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#handlers-and-entrypoints" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Handlers and entrypoints</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#bindings" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Bindings</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#durable-objects-in-detail" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Durable Objects in detail</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#in-your-code" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>In your code</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#other-settings-in-the-wrangler-file" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Other settings in the wrangler file</span></a></li></ul></div></details></nav></mobile-starlight-toc><script type="module" src="/akua-cloud/_astro/MobileTableOfContents.astro_astro_type_script_index_0_lang.C3fM4Kra.js"></script></div><div class="right-sidebar-panel sl-hidden lg:sl-block" data-astro-cid-qok35upx><div class="sl-container" data-astro-cid-qok35upx><starlight-toc data-min-h="2" data-max-h="3"><nav aria-labelledby="starlight__on-this-page"><h2 id="starlight__on-this-page">On this page</h2><ul style="--depth: 0;" data-astro-cid-jugkfwgx><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#_top" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Overview</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#handlers-and-entrypoints" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Handlers and entrypoints</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#bindings" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Bindings</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#durable-objects-in-detail" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Durable Objects in detail</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#in-your-code" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>In your code</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#other-settings-in-the-wrangler-file" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Other settings in the wrangler file</span></a></li></ul></nav></starlight-toc><script type="module" src="/akua-cloud/_astro/TableOfContents.astro_astro_type_script_index_0_lang.BpJaGz7G.js"></script></div></div></div></aside><div class="main-pane" data-astro-cid-lrzkfocr><main data-pagefind-body lang="en" dir="ltr" data-astro-cid-g5ptsecz><div class="content-panel" data-astro-cid-a7po4psb><div class="sl-container" data-astro-cid-a7po4psb><div class="above" data-astro-cid-u72m6wot><span data-astro-cid-u72m6wot>Reference</span><copy-page data-from="/akua-cloud/reference/workers.md" data-astro-cid-u72m6wot="true"><button type="button" data-astro-cid-u72m6wot>Copy page</button><a href="/akua-cloud/reference/workers.md" data-astro-cid-u72m6wot>Markdown</a></copy-page></div><h1 id="_top" data-astro-cid-u72m6wot>Workers features</h1><script type="module">customElements.define(`copy-page`,class extends HTMLElement{connectedCallback(){let e=this.querySelector(`button`);e.addEventListener(`click`,()=>{let t=fetch(this.dataset.from).then(e=>e.blob()).then(e=>new Blob([e],{type:`text/plain`})),n=t=>{e.textContent=t,setTimeout(()=>{e.textContent=`Copy page`},1800)};navigator.clipboard.write([new ClipboardItem({"text/plain":t})]).then(()=>n(`Copied`),()=>n(`Not allowed here`))})}});</script></div></div><div class="content-panel" data-astro-cid-a7po4psb><div class="sl-container" data-astro-cid-a7po4psb><div class="sl-markdown-content"><p>Which parts of Cloudflare Workers work in akua, as of December 31, 2026.</p>
+<table>
+<thead>
+<tr>
+<th>Sign</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>✓ <strong>tried</strong></td>
+<td>A small app used it through akua, on one Mac. One or a few calls, not a full test</td>
+</tr>
+<tr>
+<td>○ <strong>not tried</strong></td>
+<td><a href="https://github.com/robinbraemer/akua-cloud/blob/main/cello">cello</a>, the runtime inside akua, says it can do it. Nobody has tried it through akua</td>
+</tr>
+<tr>
+<td>✗ <strong>no</strong></td>
+<td>It is refused or fails</td>
+</tr>
+</tbody>
+</table>
+<p>What works on a Mac should work on several Linux machines too, because it is the same cello. There we have only tried Durable Objects, service bindings, <code dir="auto">script_name</code>, WebSockets, Cron, staging and one Workflow step.</p>
+<p>What cello does not know stops the deploy, with the name of the setting. For the finer differences of each API, see <a href="https://github.com/robinbraemer/akua-cloud/blob/main/cello/website/docs/reference/cloudflare-compat.md">cello’s own comparison</a>.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="handlers-and-entrypoints">Handlers and entrypoints</h2><a class="sl-anchor-link" href="#handlers-and-entrypoints"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Handlers and entrypoints”</span></a></div>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">fetch</code></td>
+<td>✓</td>
+<td>Streamed answers too</td>
+</tr>
+<tr>
+<td><code dir="auto">scheduled</code> (Cron)</td>
+<td>✓</td>
+<td>Runs in every app, also in several with the same name for their classes</td>
+</tr>
+<tr>
+<td><code dir="auto">queue</code></td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td><code dir="auto">WorkerEntrypoint</code>, <code dir="auto">ctx.waitUntil()</code>, <code dir="auto">ctx.exports</code></td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td><code dir="auto">ctx.props</code> from a service binding</td>
+<td>✗</td>
+<td>Arrives empty</td>
+</tr>
+<tr>
+<td><code dir="auto">ctx.passThroughOnException()</code></td>
+<td>✗</td>
+<td>Does nothing</td>
+</tr>
+<tr>
+<td><code dir="auto">email</code>, <code dir="auto">tail</code></td>
+<td>✗</td>
+<td>Accepted in your code without a word, but nothing calls them</td>
+</tr>
+<tr>
+<td>Python Workers</td>
+<td>✗</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="bindings">Bindings</h2><a class="sl-anchor-link" href="#bindings"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Bindings”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>In the wrangler file</th>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">durable_objects</code></td>
+<td>✓</td>
+<td>SQLite, key-value storage, transactions, alarms, calls, streams, sleeping WebSockets, facets, <code dir="auto">script_name</code>. With several machines, <a href="/akua-cloud/status/#known-limits">some calls fail</a></td>
+</tr>
+<tr>
+<td><code dir="auto">kv_namespaces</code></td>
+<td>✓</td>
+<td>Also values over 1 MB. Reads are never stale</td>
+</tr>
+<tr>
+<td><code dir="auto">r2_buckets</code></td>
+<td>✓</td>
+<td>Metadata, ranges, conditions, multipart. No public or signed links</td>
+</tr>
+<tr>
+<td><code dir="auto">d1_databases</code></td>
+<td>✓</td>
+<td><code dir="auto">batch()</code>, <code dir="auto">exec()</code>, <code dir="auto">withSession()</code>. No <code dir="auto">dump()</code>, no migrations command, no Time Travel</td>
+</tr>
+<tr>
+<td><code dir="auto">queues</code></td>
+<td>✓</td>
+<td>Delay, retries, dead letter queue. No pull consumers</td>
+</tr>
+<tr>
+<td><code dir="auto">workflows</code></td>
+<td>✓</td>
+<td><code dir="auto">step.do</code>, <code dir="auto">step.sleep</code>, <code dir="auto">step.waitForEvent</code>. Only in the app that declares it, no <code dir="auto">script_name</code></td>
+</tr>
+<tr>
+<td><code dir="auto">services</code></td>
+<td>✓</td>
+<td><code dir="auto">fetch()</code>, and functions that return data. No streams, functions, <code dir="auto">Response</code> or <code dir="auto">RpcTarget</code> in either direction. The other app has to be there first</td>
+</tr>
+<tr>
+<td><code dir="auto">assets</code></td>
+<td>✓</td>
+<td>Only through <code dir="auto">env.ASSETS.fetch()</code>, not by themselves. <a href="/akua-cloud/build/deploy/#static-files">What to do</a></td>
+</tr>
+<tr>
+<td><code dir="auto">worker_loaders</code> (Dynamic Workers)</td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td><code dir="auto">artifacts</code> (Git)</td>
+<td>✓</td>
+<td>Creating and listing repositories. The address it returns is only reachable on the machine itself</td>
+</tr>
+<tr>
+<td><code dir="auto">vars</code></td>
+<td>✓</td>
+<td>Text, numbers, lists and objects. With several machines, update akua on all of them first: an older one leaves out everything but text, without a word</td>
+</tr>
+<tr>
+<td><code dir="auto">limits</code></td>
+<td>✓</td>
+<td><code dir="auto">cpu_ms</code> stops an app that takes longer</td>
+</tr>
+<tr>
+<td><code dir="auto">version_metadata</code></td>
+<td>✗</td>
+<td>cello wants <code dir="auto">id</code>, <code dir="auto">tag</code> and <code dir="auto">timestamp</code> written in the file, so the usual form is refused</td>
+</tr>
+<tr>
+<td><code dir="auto">ai</code>, <code dir="auto">send_email</code></td>
+<td>○</td>
+<td>Only with a <code dir="auto">service</code> of your own that does the work</td>
+</tr>
+<tr>
+<td><code dir="auto">containers</code></td>
+<td>○</td>
+<td>Experimental, and only on a Mac with Docker so far. One image started there, another could not be stored. <a href="/akua-cloud/status/#roadmap">Planned</a></td>
+</tr>
+<tr>
+<td><code dir="auto">oidc_tokens</code>, <code dir="auto">federated_credentials</code></td>
+<td>○</td>
+<td></td>
+</tr>
+<tr>
+<td>Secrets</td>
+<td>✗</td>
+<td>No way to set them yet</td>
+</tr>
+<tr>
+<td><code dir="auto">analytics_engine_datasets</code>, <code dir="auto">browser</code>, <code dir="auto">dispatch_namespaces</code>, <code dir="auto">hyperdrive</code>, <code dir="auto">images</code>, <code dir="auto">mtls_certificates</code>, <code dir="auto">pipelines</code>, <code dir="auto">ratelimits</code>, <code dir="auto">secrets_store_secrets</code>, <code dir="auto">tail_consumers</code>, <code dir="auto">vectorize</code>, <code dir="auto">vpc_services</code></td>
+<td>✗</td>
+<td>Refused</td>
+</tr>
+</tbody>
+</table>
+<p><code dir="auto">kv_namespaces</code>, <code dir="auto">r2_buckets</code>, <code dir="auto">d1_databases</code> and <code dir="auto">queues</code> with the same id or name are <strong>shared by all apps</strong> of a cloud, as in one Cloudflare account.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="durable-objects-in-detail">Durable Objects in detail</h2><a class="sl-anchor-link" href="#durable-objects-in-detail"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Durable Objects in detail”</span></a></div>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">new_sqlite_classes</code></td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td><code dir="auto">new_classes</code>, <code dir="auto">renamed_classes</code>, <code dir="auto">deleted_classes</code>, <code dir="auto">transferred_classes</code></td>
+<td>✗</td>
+<td>Refused</td>
+</tr>
+<tr>
+<td><code dir="auto">locationHint</code></td>
+<td>✓</td>
+<td>Accepted, the cloud decides by itself</td>
+</tr>
+<tr>
+<td><code dir="auto">jurisdiction()</code></td>
+<td>✗</td>
+<td></td>
+</tr>
+<tr>
+<td>Going back in time (<code dir="auto">getBookmarkForTime</code>, …)</td>
+<td>✗</td>
+<td>Planned</td>
+</tr>
+<tr>
+<td>Alarms in facets</td>
+<td>✗</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="in-your-code">In your code</h2><a class="sl-anchor-link" href="#in-your-code"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “In your code”</span></a></div>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">fetch()</code> to the internet</td>
+<td>✓</td>
+<td>Not to private addresses or the machine itself</td>
+</tr>
+<tr>
+<td><code dir="auto">connect()</code> for TCP, also with TLS</td>
+<td>✓</td>
+<td>The same rule</td>
+</tr>
+<tr>
+<td>WebSockets, in and out</td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td>Streams, <code dir="auto">CompressionStream</code>, <code dir="auto">HTMLRewriter</code>, Web Crypto</td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td>WebAssembly from a <code dir="auto">.wasm</code> file</td>
+<td>✓</td>
+<td></td>
+</tr>
+<tr>
+<td><code dir="auto">caches.default</code></td>
+<td>✓</td>
+<td>Kept in memory on each machine. <code dir="auto">fetch()</code> does not use it</td>
+</tr>
+<tr>
+<td><code dir="auto">request.cf</code></td>
+<td>✗</td>
+<td>Is there, but empty. <code dir="auto">cf-connecting-ip</code> is missing too</td>
+</tr>
+<tr>
+<td><code dir="auto">BroadcastChannel</code></td>
+<td>✗</td>
+<td></td>
+</tr>
+<tr>
+<td><code dir="auto">eval</code>, <code dir="auto">new Function</code></td>
+<td>✗</td>
+<td>As on Cloudflare</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Node.js with <code dir="auto">nodejs_compat</code>:</strong> <code dir="auto">node:crypto</code>, <code dir="auto">node:buffer</code>, <code dir="auto">node:fs</code> (<code dir="auto">/tmp</code>), <code dir="auto">node:async_hooks</code> and <code dir="auto">process.env</code> ✓. cello lists <code dir="auto">assert</code>, <code dir="auto">diagnostics_channel</code>, <code dir="auto">events</code>, <code dir="auto">os</code>, <code dir="auto">path</code>, <code dir="auto">stream</code>, <code dir="auto">util</code> and parts of <code dir="auto">zlib</code> ○. <code dir="auto">setTimeout</code> from <code dir="auto">node:timers</code> and <code dir="auto">parse</code> from <code dir="auto">node:url</code> do not work, use the global <code dir="auto">setTimeout</code> and <code dir="auto">URL</code> ✗. All others, among them <code dir="auto">node:http</code> and <code dir="auto">node:net</code>, can be imported but fail when you call them ✗.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="other-settings-in-the-wrangler-file">Other settings in the wrangler file</h2><a class="sl-anchor-link" href="#other-settings-in-the-wrangler-file"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Other settings in the wrangler file”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>What happens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">name</code>, <code dir="auto">main</code>, <code dir="auto">compatibility_date</code>, <code dir="auto">compatibility_flags</code>, <code dir="auto">migrations</code>, <code dir="auto">triggers</code>, <code dir="auto">no_bundle</code>, <code dir="auto">env</code>, <code dir="auto">$schema</code></td>
+<td>Used</td>
+</tr>
+<tr>
+<td><code dir="auto">build</code>, <code dir="auto">define</code>, <code dir="auto">rules</code></td>
+<td>Used by wrangler when the project has a <code dir="auto">package.json</code>, refused without</td>
+</tr>
+<tr>
+<td><code dir="auto">account_id</code>, <code dir="auto">dev</code>, <code dir="auto">keep_vars</code>, <code dir="auto">logpush</code>, <code dir="auto">minify</code>, <code dir="auto">observability</code>, <code dir="auto">placement</code>, <code dir="auto">preview_urls</code>, <code dir="auto">route</code>, <code dir="auto">routes</code>, <code dir="auto">secrets</code>, <code dir="auto">upload_source_maps</code>, <code dir="auto">workers_dev</code></td>
+<td>Refused. Take them out</td>
+</tr>
+<tr>
+<td>A flag or date cello does not know</td>
+<td>Accepted without a word</td>
+</tr>
+</tbody>
+</table>
+</div><footer data-astro-cid-jo6i4kqk><div class="pagination-links print:hidden" dir="ltr" data-astro-cid-b5raizh3><a href="/akua-cloud/reference/commands/" rel="prev" data-astro-cid-b5raizh3><svg data-astro-cid-b5raizh3="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;" data-astro-cid-hkc32dio><path d="M17 11H9.41l3.3-3.29a1.004 1.004 0 1 0-1.42-1.42l-5 5a1 1 0 0 0-.21.33 1 1 0 0 0 0 .76 1 1 0 0 0 .21.33l5 5a1.002 1.002 0 0 0 1.639-.325 1 1 0 0 0-.219-1.095L9.41 13H17a1 1 0 0 0 0-2Z"/></svg><span data-astro-cid-b5raizh3>Previous<br data-astro-cid-b5raizh3><span class="link-title" data-astro-cid-b5raizh3>Commands</span></span></a><a href="/akua-cloud/reference/files/" rel="next" data-astro-cid-b5raizh3><svg data-astro-cid-b5raizh3="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;" data-astro-cid-hkc32dio><path d="M17.92 11.62a1.001 1.001 0 0 0-.21-.33l-5-5a1.003 1.003 0 1 0-1.42 1.42l3.3 3.29H7a1 1 0 0 0 0 2h7.59l-3.3 3.29a1.002 1.002 0 0 0 .325 1.639 1 1 0 0 0 1.095-.219l5-5a1 1 0 0 0 .21-.33 1 1 0 0 0 0-.76Z"/></svg><span data-astro-cid-b5raizh3>Next<br data-astro-cid-b5raizh3><span class="link-title" data-astro-cid-b5raizh3>Files, ports and limits</span></span></a></div><p data-astro-cid-jo6i4kqk>akua stands on <a href="https://github.com/ryuzcorp/cello" data-astro-cid-jo6i4kqk>cello</a> and <a href="https://github.com/n0-computer/iroh" data-astro-cid-jo6i4kqk>iroh</a>, and its programming model is Cloudflare's. None of them is involved in this project or endorses it.</p></footer></div></div></main></div></div></div></div></body></html>

@@ -1,0 +1,147 @@
+# akua
+
+akua makes one private cloud out of the computers you already have. This site describes it the way it will be. What has no sign runs today. These signs mark the rest:
+
+- **tried**: It ran in an experiment. Nobody relies on it yet.
+- **coming**: Decided, and not built yet. This page shows how it will be.
+- **open question**: A proposal. Nobody has decided this yet.
+- **idea**: Thought through. Nobody has built it yet.
+
+Everything in one file: https://robinbraemer.github.io/akua-cloud/llms-full.txt
+
+## Docs
+
+- [Documentation](https://robinbraemer.github.io/akua-cloud/start/find-your-way.md): What you want to do, and the page that helps.
+- [Getting started](https://robinbraemer.github.io/akua-cloud/start/getting-started.md): Build akua once, start a cloud on your Mac and put an app on it.
+- [What belongs where](https://robinbraemer.github.io/akua-cloud/start/what-belongs-where.md): When akua fits, when something else does, and how it works together with Cloudflare and Kubernetes.
+- [Deploy your project](https://robinbraemer.github.io/akua-cloud/build/deploy.md): Bring a Workers project you already have.
+- [Staging](https://robinbraemer.github.io/akua-cloud/build/staging.md): Try a change next to the live app.
+- [Share a database between apps](https://robinbraemer.github.io/akua-cloud/build/shared-database.md): Give two apps the same database.
+- [See what your app prints](https://robinbraemer.github.io/akua-cloud/build/logs.md): See what your app prints.
+- [akua inside your own program](https://robinbraemer.github.io/akua-cloud/build/ship-akua.md) (tried): You sell software, and your customer wants it on their own computer. Give them one file and one command. They never have to hear the word akua.
+- [Remember things](https://robinbraemer.github.io/akua-cloud/build/remember.md): Give every list, customer or game an object with a database of its own. Thirty lines, and it survives a restart.
+- [Do something later](https://robinbraemer.github.io/akua-cloud/build/later.md): An alarm for one thing, and a cron for every morning. Both ring even if the machine was off in between.
+- [Wait for a yes](https://robinbraemer.github.io/akua-cloud/build/ask-a-person.md): Work in steps that survives a crash and can wait a week for a person.
+- [Show changes at once](https://robinbraemer.github.io/akua-cloud/build/live.md): Two people have the same page open. One clicks, both see it. And it goes on by itself after a restart.
+- [Passwords and API keys](https://robinbraemer.github.io/akua-cloud/build/secrets.md) (coming, not written yet): A place for what must not be in your code. An app uses a key without showing it to anybody.
+- [Several machines](https://robinbraemer.github.io/akua-cloud/run/machines.md): Use more than one machine, so that one may fail.
+- [What needs the internet](https://robinbraemer.github.io/akua-cloud/run/without-internet.md): A hospital, a factory, a ship. What works there without any line to the outside, what does not yet, and what you have to do yourself.
+- [Keep a copy](https://robinbraemer.github.io/akua-cloud/run/backup.md): What to copy, and how, until there is a command for it.
+- [Update akua](https://robinbraemer.github.io/akua-cloud/run/update.md): Run a newer akua.
+- [Who may do what](https://robinbraemer.github.io/akua-cloud/shape/who-may-do-what.md) (coming): Two small apps decide it, and you can change both. One says yes or no to every deploy. The other one opens a shell for twenty minutes.
+- [See it before it goes live](https://robinbraemer.github.io/akua-cloud/shape/approvals.md) (tried, not written yet): Two lines in one small app, and every new version waits for your yes.
+- [React to a push](https://robinbraemer.github.io/akua-cloud/shape/react-to-a-push.md) (tried, not written yet): Your code lives next to your app. When somebody pushes, an app of yours decides what happens. No file name and no pipeline is expected.
+- [Servers from code](https://robinbraemer.github.io/akua-cloud/shape/servers-from-code.md) (coming): Your app runs a command on one of your machines, the way it would in a container. No SSH, no open port.
+- [Grow when it gets busy](https://robinbraemer.github.io/akua-cloud/shape/grow.md) (coming, not written yet): An example, not a feature: an app looks at the load every minute, orders machines within your limits, and gives them back.
+- [Decide where containers run](https://robinbraemer.github.io/akua-cloud/shape/containers.md) (coming, not written yet): Write the script that answers when an app asks for a container.
+- [Let the outside in](https://robinbraemer.github.io/akua-cloud/shape/front-door.md) (coming, not written yet): A domain of your own with HTTPS, without an open port, and a rule for who may enter.
+- [Commands](https://robinbraemer.github.io/akua-cloud/reference/commands.md): Every command, option and variable, and the JSON for programs and agents.
+- [Workers features](https://robinbraemer.github.io/akua-cloud/reference/workers.md): Which parts of Cloudflare Workers work, which do not, and which nobody has tried.
+- [Files, ports and limits](https://robinbraemer.github.io/akua-cloud/reference/files.md): Where things are, which ports are open, and the limits.
+- [The API](https://robinbraemer.github.io/akua-cloud/reference/api.md) (coming, not written yet): Everything akua can do, for any program. The same calls as Cloudflare where they exist, so wrangler works without a change.
+- [HOSTS](https://robinbraemer.github.io/akua-cloud/reference/hosts.md) (coming, not written yet): Every call to work on a machine from code, with its options and its errors.
+- [Troubleshooting](https://robinbraemer.github.io/akua-cloud/reference/troubleshooting.md): Get past an error.
+- [What we changed in cello](https://robinbraemer.github.io/akua-cloud/reference/cello-changes.md): What we changed in the runtime inside akua, and why.
+
+## How it works
+
+- [How it works](https://robinbraemer.github.io/akua-cloud/how-it-works.md): The parts, a request, a failure, a deploy, and what goes by itself.
+- [Three levels](https://robinbraemer.github.io/akua-cloud/how-it-works/three-levels.md) (tried): A few primitives at the bottom, the apps people use on top, and in between the apps that decide how your cloud behaves.
+- [App, object, data](https://robinbraemer.github.io/akua-cloud/how-it-works/app-object-data.md): An app is code that answers. An object is one thing it remembers. The data is a small database that only this object opens.
+- [Somebody opens a page](https://robinbraemer.github.io/akua-cloud/how-it-works/request.md): The way of one request, from the browser to the object and back, and what you see when a step breaks.
+- [You deploy](https://robinbraemer.github.io/akua-cloud/how-it-works/deploy.md): Upload, rehearse, and one single write that makes it count on every machine. And what happens when somebody pulls the plug in the middle.
+- [A machine fails](https://robinbraemer.github.io/akua-cloud/how-it-works/failure.md): How the others notice, who takes over, and why nobody writes twice.
+- [Containers](https://robinbraemer.github.io/akua-cloud/how-it-works/containers.md) (coming): The app says what it needs. The cloud says how it runs.
+- [Storage on your machines](https://robinbraemer.github.io/akua-cloud/how-it-works/storage.md) (coming, not written yet): Your machines keep all data and agree among themselves. A bucket becomes a copy that you may have.
+- [The network](https://robinbraemer.github.io/akua-cloud/how-it-works/network.md): How machines find each other by their keys, and why only one port is open.
+- [Keys and rights](https://robinbraemer.github.io/akua-cloud/how-it-works/keys.md) (coming, not written yet): Everybody is a key. What the owner, a machine, an agent and an app may do, and what needs a finger.
+- [Security](https://robinbraemer.github.io/akua-cloud/how-it-works/security.md): Who may do what, and the gaps we know.
+
+## Ideas
+
+- [Build your own ...](https://robinbraemer.github.io/akua-cloud/ideas.md): Fifteen ideas, the three patterns behind them, and what is hard about each.
+- [Google Docs or Figma](https://robinbraemer.github.io/akua-cloud/ideas/google-docs.md) (tried, not written yet): Everybody in the document sees every change at once.
+- [Zapier or Temporal](https://robinbraemer.github.io/akua-cloud/ideas/zapier.md) (idea, not written yet): Work in steps that asks the boss and goes on at the right place after a crash.
+- [Tailscale](https://robinbraemer.github.io/akua-cloud/ideas/tailscale.md) (tried, not written yet): Laptop, server and office in one private network, with names instead of addresses.
+- [Okta or Cloudflare Access](https://robinbraemer.github.io/akua-cloud/ideas/okta.md) (coming, not written yet): A door in front of every app.
+- [An agent of your own](https://robinbraemer.github.io/akua-cloud/ideas/agent.md) (tried, not written yet): Always there, remembers everything, and uses almost nothing while it does not work.
+- [boat.dev](https://robinbraemer.github.io/akua-cloud/ideas/boat.md) (coming, not written yet): One call, and an agent has a Linux computer of its own.
+- [Lovable or v0](https://robinbraemer.github.io/akua-cloud/ideas/lovable.md) (coming, not written yet): One sentence, one app, private and with its own data.
+- [An AI of your own](https://robinbraemer.github.io/akua-cloud/ideas/ai.md) (coming, not written yet): The computer with the graphics card under the desk answers the whole team.
+- [GitHub and Vercel](https://robinbraemer.github.io/akua-cloud/ideas/github.md) (tried, not written yet): You push, the tests run, every branch gets a preview, and a yes brings it live.
+- [A Kubernetes service](https://robinbraemer.github.io/akua-cloud/ideas/kubernetes.md) (tried, not written yet): One call, one cluster.
+- [Neon](https://robinbraemer.github.io/akua-cloud/ideas/neon.md) (coming, not written yet): A Postgres that sleeps when nobody asks it anything.
+- [Autoscaling](https://robinbraemer.github.io/akua-cloud/ideas/autoscaling.md) (coming, not written yet): Ten rented machines on Black Friday, gone on Monday.
+- [Shopify](https://robinbraemer.github.io/akua-cloud/ideas/shopify.md) (idea, not written yet): Every shop has a database of its own, and a busy one hardly slows down the others.
+- [A till that sells offline](https://robinbraemer.github.io/akua-cloud/ideas/till.md) (coming, not written yet): The internet is gone, the shop goes on selling.
+- [Cloudflare](https://robinbraemer.github.io/akua-cloud/ideas/cloudflare.md) (coming, not written yet): An agency gives every customer a small cloud.
+
+## Stories
+
+- [One command, one app online](https://robinbraemer.github.io/akua-cloud/stories/first-app.md): You have a small idea and a laptop. Three commands later it is a page in your browser, without an account and without a server.
+- [Many apps, all private](https://robinbraemer.github.io/akua-cloud/stories/many-apps.md): The second app needs no second cloud. Every app has its own name and its own data, and a broken one disturbs nobody.
+- [One look tells you everything](https://robinbraemer.github.io/akua-cloud/stories/at-a-glance.md): You type one word. You see what runs, whether a machine may fail right now, and what to do next.
+- [Start on a laptop, leave it later](https://robinbraemer.github.io/akua-cloud/stories/from-laptop-to-server.md) (coming, not written yet): Your cloud begins on the laptop. A server joins, the laptop goes, and nothing is missing.
+- [A machine dies, the shop keeps selling](https://robinbraemer.github.io/akua-cloud/stories/a-machine-dies.md): Ana runs a small shop on two computers in the office. On Friday evening somebody trips over a cable. She finds out from her cloud, not from her customers.
+- [Add a machine](https://robinbraemer.github.io/akua-cloud/stories/add-a-machine.md): One command where you sit, one on the new machine. It joins, takes its share, and from then on one of the two may fail.
+- [The provider is down, the shop is not](https://robinbraemer.github.io/akua-cloud/stories/provider-gone.md) (coming, not written yet): Your apps go on while the storage outside is out of reach.
+- [Undo a bad day](https://robinbraemer.github.io/akua-cloud/stories/undo-a-bad-day.md) (coming, not written yet): Put the data of one object back to any moment of the last 30 days.
+- [Everything gone, everything back](https://robinbraemer.github.io/akua-cloud/stories/rebuild.md) (coming, not written yet): A sheet of paper and a copy bring the same cloud back on new machines.
+- [Updates nobody notices](https://robinbraemer.github.io/akua-cloud/stories/updates.md) (coming, not written yet): A new akua arrives under full load. A broken one goes back by itself.
+- [Ten machines, three copies](https://robinbraemer.github.io/akua-cloud/stories/three-copies.md) (coming, not written yet): From the fourth machine on, a new one brings more room, and everything still exists three times.
+- [Nobody reads along](https://robinbraemer.github.io/akua-cloud/stories/nobody-reads.md) (coming, not written yet): What leaves your machines is encrypted, and only you have the key.
+- [Dangerous steps need my finger](https://robinbraemer.github.io/akua-cloud/stories/my-finger.md) (coming, not written yet): Everyday work goes without it. Deleting, new owners and more rights do not.
+- [My own domain](https://robinbraemer.github.io/akua-cloud/stories/my-domain.md) (coming, not written yet): shop.example.com shows my app, and a rule says who may enter.
+- [My rules, as a program](https://robinbraemer.github.io/akua-cloud/stories/my-rules.md) (coming): An agent looks after Ana's shop. She decides what it may do, and she does not have to be there when it asks.
+- [Propose, look, approve](https://robinbraemer.github.io/akua-cloud/stories/propose.md) (coming, not written yet): Somebody suggests a version. I see what changes and which rights it wants, and I say yes or no.
+- [A machine at home](https://robinbraemer.github.io/akua-cloud/stories/at-home.md) (coming, not written yet): It joins from behind an ordinary router, without an open port.
+- [An agent finds the code and changes it](https://robinbraemer.github.io/akua-cloud/stories/code-next-to-the-app.md) (tried, not written yet): The code of an app lives next to it. A fresh agent finds it, changes it, and ships it the way you decided.
+- [Every tool may do it too](https://robinbraemer.github.io/akua-cloud/stories/open-api.md) (coming, not written yet): One open API for akua, your agent, wrangler and your own apps. Nobody gets a better one.
+- [The whole cloud in one file](https://robinbraemer.github.io/akua-cloud/stories/one-file.md) (coming, not written yet): Machines, storage, names and apps in one file. You see what will change before it does.
+- [See what is going on](https://robinbraemer.github.io/akua-cloud/stories/see-what-happens.md) (coming, not written yet): Logs, numbers and warnings, for you in a window and for your agent as a command.
+- [Work on a machine from code](https://robinbraemer.github.io/akua-cloud/stories/machines-as-a-part.md) (coming, not written yet): A script runs a command on a machine and opens a line to it, and every step is written down.
+- [Containers](https://robinbraemer.github.io/akua-cloud/stories/containers.md) (coming, not written yet): What cannot be a script runs in a container next to its object, behind a wall of its own.
+- [A Postgres for every app](https://robinbraemer.github.io/akua-cloud/stories/own-bindings.md) (coming, not written yet): One app offers a database, others use it through a binding and never see a shell.
+- [Order a new machine by yourself](https://robinbraemer.github.io/akua-cloud/stories/replace-a-machine.md) (coming, not written yet): An example that replaces a dead machine within the limits you set.
+- [A network for every customer](https://robinbraemer.github.io/akua-cloud/stories/private-networks.md) (tried, not written yet): As many private networks as you like, each with its own addresses and names.
+- [Kubernetes when you need it](https://robinbraemer.github.io/akua-cloud/stories/kubernetes.md) (tried, not written yet): An app starts a whole cluster when you need one.
+- [Terabytes of video](https://robinbraemer.github.io/akua-cloud/stories/large-files.md) (coming, not written yet): A storage service on top that needs less room than three full copies.
+- [Move old things to the attic](https://robinbraemer.github.io/akua-cloud/stories/archive.md) (coming, not written yet): What nobody has used for half a year moves to a cheap place, encrypted, and comes back when somebody asks.
+- [Put in the stick, switch it on](https://robinbraemer.github.io/akua-cloud/stories/ready-image.md) (coming, not written yet): An image that starts, sets itself up and joins.
+- [A hospital with no line to the outside](https://robinbraemer.github.io/akua-cloud/stories/without-internet.md) (coming): The software comes on a stick. One command, three machines, and half a year later the update takes the same way. Nothing ever leaves the house.
+- [Run the code of strangers](https://robinbraemer.github.io/akua-cloud/stories/strangers.md) (coming, not written yet): Each customer behind a wall of their own, with limits, asleep while nobody comes.
+- [Send a bill](https://robinbraemer.github.io/akua-cloud/stories/bill.md) (coming, not written yet): Count what each customer used, and share an extension with others.
+- [Many clouds at one glance](https://robinbraemer.github.io/akua-cloud/stories/many-clouds.md) (coming, not written yet): See all your clouds in one place. Each of them goes on without it.
+
+## Decisions
+
+- [The small print of containers](https://robinbraemer.github.io/akua-cloud/open/container-details.md) (open question, not written yet): How the cloud makes sure that two never run for one object, and what exactly the script is told.
+- [New kinds of virtual machines](https://robinbraemer.github.io/akua-cloud/open/kinds-of-walls.md) (open question, not written yet): The proposal: a kind is something you install on your machines, like any other program.
+- [Where does the second copy go?](https://robinbraemer.github.io/akua-cloud/open/copies.md) (open question, not written yet): How often, to which place, and how much may be missing.
+- [Machines that may see less](https://robinbraemer.github.io/akua-cloud/open/fewer-rights.md) (open question, not written yet): How a machine can work for the cloud without holding all of its data.
+- [Write programs, not server files](https://robinbraemer.github.io/akua-cloud/decisions/programs-not-servers.md): An app is a script with objects, and not a list of pods, disks and services.
+- [The same code as on Cloudflare](https://robinbraemer.github.io/akua-cloud/decisions/like-cloudflare.md): Where our runtime differs, we change the runtime, and not your app.
+- [What a script can do is not in the base](https://robinbraemer.github.io/akua-cloud/decisions/small-base.md): One question decides what we build into akua and what stays an app.
+- [Apps never wait for the control plane](https://robinbraemer.github.io/akua-cloud/decisions/never-wait.md) (coming): The part that manages a cloud can break. When it does, nobody who visits your shop should notice.
+- [akua and the runtime are two programs](https://robinbraemer.github.io/akua-cloud/decisions/two-programs.md): Three reasons for a wall between two parts, and no fourth.
+- [The app says what, the cloud says how](https://robinbraemer.github.io/akua-cloud/decisions/what-and-how.md) (coming): An app only names its container. The owner of the cloud decides where it runs, and behind which wall.
+- [Containers without Docker](https://robinbraemer.github.io/akua-cloud/decisions/no-docker.md) (coming): Your machines get containerd and a small service of ours, and no Docker.
+- [No volumes](https://robinbraemer.github.io/akua-cloud/decisions/no-volumes.md): Any machine may go at any time, so nothing that counts may hang on one disk.
+- [Saved means two have it](https://robinbraemer.github.io/akua-cloud/decisions/two-have-it.md): When a write counts, and what that costs.
+- [Your machines keep the data](https://robinbraemer.github.io/akua-cloud/decisions/own-storage.md) (coming): Why the rented bucket stops being necessary, and why we write this part ourselves.
+- [Rehearse first, then switch](https://robinbraemer.github.io/akua-cloud/decisions/rehearse.md): A new version starts once where nobody sees it, and then counts with one single write.
+- [What leaves is encrypted](https://robinbraemer.github.io/akua-cloud/decisions/encrypt.md) (coming): Only akua has the key, and not the runtime that executes your code.
+- [Closed until you open it](https://robinbraemer.github.io/akua-cloud/decisions/closed.md): A new app has no public address. Opening it is a step of its own.
+- [Rules are a program](https://robinbraemer.github.io/akua-cloud/decisions/rules-are-code.md) (coming): There is no list of rights in the base. An app of yours decides, and you can change it.
+- [A finger for the dangerous steps](https://robinbraemer.github.io/akua-cloud/decisions/finger.md) (coming): Why a key in a chip, why always a second way, and why paper.
+- [Passes only between clouds](https://robinbraemer.github.io/akua-cloud/decisions/passes.md) (coming): Inside one cloud every agent has its own key and one line that says what it may do. Signed passes are for clouds that do not know each other.
+- [Strangers never share a process](https://robinbraemer.github.io/akua-cloud/decisions/strangers-apart.md) (coming): One account, one runtime. Only the owner may loosen that.
+- [No rollout by percent](https://robinbraemer.github.io/akua-cloud/decisions/no-percentages.md): A new version is live everywhere or nowhere.
+- [No standard pipeline](https://robinbraemer.github.io/akua-cloud/decisions/no-pipeline.md): Your cloud looks for no file and expects no steps after a push.
+- [No built-in autoscaler](https://robinbraemer.github.io/akua-cloud/decisions/no-autoscaler.md): Ordering machines will be an example and not a feature.
+- [Free to use, not free to resell](https://robinbraemer.github.io/akua-cloud/decisions/license.md): The code is open to read, to change and to run your company on. Only selling the cloud itself is off limits, and that ends after two years.
+
+## Status
+
+- [What works today](https://robinbraemer.github.io/akua-cloud/status/what-works.md): Every story of this site, and how far it is.
+- [Status and roadmap](https://robinbraemer.github.io/akua-cloud/status.md): What is tested, what is missing, what comes next, and every number.

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): reaction-aware request resources.
 //! HTMLRewriter host ops over the `lol_html` crate — the same parser
 //! Workerd embeds.
@@ -210,6 +211,26 @@ fn content_type(cmd: &serde_json::Value) -> ContentType {
 
 fn text_arg<'v>(cmd: &'v serde_json::Value, key: &str) -> &'v str {
     cmd[key].as_str().unwrap_or("")
+}
+
+/// The selector parser calls itself for every `:not(` inside another, some
+/// kilobytes of stack each time, and JavaScript may call from the far end of
+/// its own stack. Nobody nests this deep; a full stack ends the process.
+const MAX_SELECTOR_DEPTH: usize = 50;
+
+fn nests_too_deep(selector: &str) -> bool {
+    // A `)` in a string, an escape or a comment closes nothing. Where one could
+    // hide, every `(` counts as nested.
+    let closes = !selector.contains(['"', '\'', '\\']) && !selector.contains("/*");
+    let mut depth = 0usize;
+    selector.bytes().any(|byte| {
+        match byte {
+            b'(' => depth += 1,
+            b')' if closes => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > MAX_SELECTOR_DEPTH
+    })
 }
 
 /// "Parser error: " is Workerd's prefix for every error `lol_html`
@@ -585,6 +606,9 @@ pub(super) fn op_hr_create(
         );
     };
     for entry in &config.selectors {
+        if nests_too_deep(&entry.selector) {
+            return loader_throw(scope, &parser_error("The selector is nested too deeply."));
+        }
         if let Err(error) = entry.selector.parse::<Selector>() {
             return loader_throw(scope, &parser_error(error));
         }
@@ -753,7 +777,7 @@ pub(super) fn op_hr_cmd(
         .recv_timeout(Duration::from_secs(10));
     match reply {
         Ok(reply) => {
-            let value = v8::String::new(scope, &reply).unwrap();
+            let value = v8_strings::app_text(scope, &reply);
             rv.set(value.into());
         }
         Err(_) => loader_throw(scope, "HTMLRewriter command timed out"),

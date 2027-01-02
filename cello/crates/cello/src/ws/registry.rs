@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): WebSocket ownership and join tokens; isolate-join senders for loaded-worker 101s (upstream #305). Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -48,12 +49,50 @@ pub struct OutboundWsReq {
     /// subrequest whose caller kept the client end, so there is no handshake
     /// to run and no connection to open: the host only has to carry frames
     /// between two isolates.
-    pub target: Option<WsTarget>,
+    pub target: Option<WsBind>,
     /// The facet that dialed, when `scope` names a Durable Object facet. The
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.
     pub facet: Option<FacetSocket>,
     pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
+}
+
+impl OutboundWsReq {
+    /// A bind that nobody reads: the host tells the target that its client is
+    /// gone.
+    pub(crate) fn release(target: WsTarget) -> Self {
+        Self {
+            scope: target.scope.clone(),
+            id: 0,
+            url: String::new(),
+            protocols: Vec::new(),
+            activation: None,
+            pull: None,
+            headers: Vec::new(),
+            want_response: false,
+            target: Some(WsBind {
+                target,
+                tunnel: None,
+                outputs: tokio::sync::mpsc::unbounded_channel().1,
+                budget: WsPipeBudget::new(0),
+            }),
+            facet: None,
+            reply: tokio::sync::oneshot::channel().0,
+        }
+    }
+}
+
+/// The caller's end of a bind, ready before the request leaves the JS thread.
+///
+/// A caller may send its last frame and finish before the connector picks the
+/// bind up. Its frames and the close that ends them wait in `outputs`, so the
+/// pipe still delivers both, in order.
+pub struct WsBind {
+    pub target: WsTarget,
+    /// Present when the target's object is on another node.
+    pub tunnel: Option<hyper::upgrade::OnUpgrade>,
+    pub outputs: tokio::sync::mpsc::UnboundedReceiver<WsOut>,
+    pub budget: WsPipeBudget,
 }
 
 /// The ordinary HTTP response a server sent instead of upgrading. `fetch()`
@@ -560,7 +599,8 @@ pub fn ws_pull_set_cleanup_scope(id: u64, scope: &str) {
 /// by its read owner or by the cleanup scope bind recorded for it, so a
 /// cell-bound target stays readable by its original owner until the sweep
 /// takes it. Dropping an endpoint frees its queued frames. Returns the
-/// count removed, so tests and callers observe the sweep. Locking stays
+/// count removed, so tests and callers observe the sweep. Upgrades the cell
+/// was handed and never joined disconnect too. Locking stays
 /// sequential (registry, then pull), never nested, matching the existing
 /// registry-then-pull order.
 pub fn ws_pull_unregister_cell(scope: &str) -> usize {
@@ -576,6 +616,9 @@ pub fn ws_pull_unregister_cell(scope: &str) -> usize {
             }
         }
     }
+    scopes
+        .iter()
+        .for_each(|scope| crate::ws::unjoined::release_object(scope));
     let pull = ws_pull();
     let mut pull = pull.lock().unwrap();
     let owned: Vec<u64> = pull
@@ -875,6 +918,8 @@ pub struct WsRegistry {
     /// isolate. Hidden from getWebSockets() while their 1006 close event is
     /// being delivered.
     pub(crate) orphaned: std::collections::HashSet<u64>,
+    /// Sockets of an object that was reset or left. See [`Self::disown`].
+    pub(crate) disowned: std::collections::HashSet<u64>,
     /// Per-socket `allowHalfOpen` reply policy: true means a received Close
     /// is not auto-answered (workerd's manual-reply mode).
     pub(crate) allow_half_open: HashMap<u64, bool>,
@@ -942,11 +987,37 @@ impl WsRegistry {
         } else {
             Vec::new()
         };
-        for frame in pending {
-            let _ = tx.send(frame);
+        // Dropped, the channel ends the transport: its object was reset before
+        // the connection stood.
+        if !self.disowned.contains(&id) {
+            for frame in pending {
+                let _ = tx.send(frame);
+            }
+            self.outputs.insert(id, tx);
         }
-        self.outputs.insert(id, tx);
         effective
+    }
+
+    /// Take this socket away from the object that holds it. Its next life never
+    /// accepted it, and the JavaScript that did is gone with the one before: no
+    /// frame reaches it any more, and none leaves.
+    ///
+    /// The host's task of the socket ends when its output channel closes, and
+    /// unregisters the socket. Until then the socket belongs to nobody.
+    fn disown(&mut self, id: u64) {
+        let Some(meta) = self.metadata.get_mut(&id) else {
+            return;
+        };
+        if !meta.hibernatable {
+            decrement_regular_ws(&meta.scope);
+        }
+        meta.scope.clear();
+        meta.owner = WsOwner::Request(std::sync::Weak::new());
+        meta.hibernatable = false;
+        meta.pending.clear();
+        meta.bind_token = None;
+        self.disowned.insert(id);
+        self.outputs.remove(&id);
     }
 
     /// Admit one frame onto `tx`, charging the direction's budget when it has
@@ -1001,6 +1072,7 @@ impl WsRegistry {
         self.transports.remove(&id);
         self.outgoing_close.remove(&id);
         self.orphaned.remove(&id);
+        self.disowned.remove(&id);
         self.allow_half_open.remove(&id);
         self.host_auto_replied.remove(&id);
         self.terminal_unhandled.remove(&id);
@@ -1016,6 +1088,8 @@ impl WsRegistry {
             tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
             let tx = tx.clone();
             self.admit(id, out, &tx);
+        } else if self.disowned.contains(&id) {
+            tracing::debug!(ws_id = id, "dropped a frame of a reset Durable Object");
         } else if let Some(meta) = self.metadata.get_mut(&id) {
             match out {
                 // A terminal stays bufferable when the byte budget is full.
@@ -1221,7 +1295,7 @@ pub(crate) fn ws_release_unanswered(id: u64, scope: &str) {
 /// f64 it crosses V8 and JSON as. Script names sockets by number, so a
 /// sequential counter lets any script adopt any socket; randomness closes
 /// the guessing, and per-socket ownership closes the replay of a leaked id.
-fn random_socket_number() -> u64 {
+pub(crate) fn random_socket_number() -> u64 {
     const F64_SAFE: u64 = 0x1FFF_FFFF_FFFF; // 2^53 - 1
     loop {
         let id = crate::OsRng.next_u64() & F64_SAFE;
@@ -2386,6 +2460,49 @@ pub fn ws_close(id: u64, code: u16, reason: &str) {
         .emit(id, WsOut::Close(code, reason.to_string()));
 }
 
+/// Take these closed sockets away from an object whose runtime goes. Their
+/// clients still talk until they hear of the close, and the next runtime would
+/// take that for a message of a socket of its own.
+pub(crate) fn ws_disown_closed(ids: &[u64]) {
+    for id in ids {
+        let registry = ws_registry();
+        let mut registry = registry.lock().unwrap();
+        if registry.transports.contains(id) {
+            registry.disown(*id);
+        } else {
+            // No task of the host would forget it.
+            drop(registry);
+            ws_unregister(*id);
+        }
+    }
+}
+
+/// Take every socket away from the object `scope`, which was reset. The other
+/// side sees its peer disconnect, as in workerd.
+pub(crate) fn ws_disown(scope: &str) {
+    ws_pull_unregister_cell(scope);
+    let registry = ws_registry();
+    let mut registry = registry.lock().unwrap();
+    let held = |meta: &WsMeta| {
+        let of_facet = meta.facet.as_ref().is_some_and(|facet| facet.root == scope);
+        meta.scope == scope || of_facet
+    };
+    let ids: Vec<u64> = registry
+        .metadata
+        .iter()
+        .filter(|(_, meta)| held(meta))
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        registry.disown(id);
+    }
+}
+
+/// Whether the object that held this socket was reset or left.
+pub(crate) fn ws_is_disowned(id: u64) -> bool {
+    ws_registry().lock().unwrap().disowned.contains(&id)
+}
+
 /// Break a cell's sockets: the output gate could not prove a write durable, so
 /// close every socket the cell owns rather than let a client keep a connection
 /// whose acknowledged effects may not have persisted (a reset DO).
@@ -2519,17 +2636,17 @@ mod join_handoff_tests {
     /// the joined target under a cell bind would close the peer when the
     /// request ends. Reverting to unconditional tracking fails this.
     #[test]
-    fn bind_tracks_joined_target_only_for_request_binds() {
+    fn bind_tracks_joined_worker_only_for_request_binds() {
         use crate::js::websocket::track_bind_for_retirement;
         let sockets = std::sync::Mutex::new(Vec::new());
-        track_bind_for_retirement(&sockets, 7, 8, "");
+        track_bind_for_retirement(&sockets, 7, Some(8), "");
         assert_eq!(
             *sockets.lock().unwrap(),
             vec![7, 8],
             "a request-owned bind tracks both ids"
         );
         let sockets = std::sync::Mutex::new(Vec::new());
-        track_bind_for_retirement(&sockets, 7, 8, "cell-scope");
+        track_bind_for_retirement(&sockets, 7, Some(8), "cell-scope");
         assert!(
             sockets.lock().unwrap().is_empty(),
             "a cell-owned bind tracks neither id"

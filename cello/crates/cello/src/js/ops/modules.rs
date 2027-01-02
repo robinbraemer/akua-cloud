@@ -2194,7 +2194,7 @@ pub(super) fn resolve_external<'s>(
             Ok(url) => url,
             Err(()) => {
                 let message =
-                    v8::String::new(scope, &format!("Invalid module specifier: {spec}")).unwrap();
+                    v8_strings::app_text(scope, &format!("Invalid module specifier: {spec}"));
                 let exception = v8::Exception::type_error(scope, message);
                 scope.throw_exception(exception);
                 return None;
@@ -2215,7 +2215,7 @@ pub(super) fn resolve_external<'s>(
             }
             tracing::warn!(spec, "resolve: no stub for specifier");
         }
-        let message = v8::String::new(scope, &format!("Module not found: {resolved}")).unwrap();
+        let message = v8_strings::app_text(scope, &format!("Module not found: {resolved}"));
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
         return None;
@@ -2245,7 +2245,7 @@ pub(super) fn resolve_external<'s>(
         // resolve callback with the importing module's name attached.
         let referrer_name = registry.source_name(scope, referrer).unwrap_or_default();
         let message = format!("No such module \"{key}\".\n  imported from \"{referrer_name}\"");
-        let message = v8::String::new(scope, &message).unwrap();
+        let message = v8_strings::app_text(scope, &message);
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     }
@@ -2625,7 +2625,7 @@ pub(super) fn host_import_module_dynamically<'s>(
             Ok(url) => url,
             Err(()) => {
                 let message =
-                    v8::String::new(scope, &format!("Invalid module specifier: {spec}")).unwrap();
+                    v8_strings::app_text(scope, &format!("Invalid module specifier: {spec}"));
                 let exception = v8::Exception::type_error(scope, message);
                 resolver.reject(scope, exception);
                 return Some(promise);
@@ -2654,7 +2654,7 @@ pub(super) fn host_import_module_dynamically<'s>(
                 let caught = tc.exception();
                 tc.reset();
                 let exception = caught.unwrap_or_else(|| {
-                    let message = v8::String::new(tc, &error.to_string()).unwrap();
+                    let message = v8_strings::app_text(tc, &error.to_string());
                     v8::Exception::error(tc, message)
                 });
                 resolver.reject(tc, exception);
@@ -2665,7 +2665,7 @@ pub(super) fn host_import_module_dynamically<'s>(
     if external.is_none() {
         if let Some(mapped) = &mapped {
             let target = ModuleRegistry::canonical_builtin_url(mapped);
-            let message = v8::String::new(scope, &format!("No such module \"{target}\".")).unwrap();
+            let message = v8_strings::app_text(scope, &format!("No such module \"{target}\"."));
             let exception = v8::Exception::error(scope, message);
             resolver.reject(scope, exception);
             return Some(promise);
@@ -2684,7 +2684,7 @@ pub(super) fn host_import_module_dynamically<'s>(
                 || modules.contains_key(&format!("dyn:./{spec}"))
         };
         if !exists {
-            let message = v8::String::new(scope, &format!("No such module \"{spec}\".")).unwrap();
+            let message = v8_strings::app_text(scope, &format!("No such module \"{spec}\"."));
             let exception = v8::Exception::error(scope, message);
             resolver.reject(scope, exception);
             return Some(promise);
@@ -2698,7 +2698,7 @@ pub(super) fn host_import_module_dynamically<'s>(
             let caught = tc.exception();
             tc.reset();
             let exception = caught.unwrap_or_else(|| {
-                let message = v8::String::new(tc, &error.to_string()).unwrap();
+                let message = v8_strings::app_text(tc, &error.to_string());
                 v8::Exception::error(tc, message)
             });
             resolver.reject(tc, exception);
@@ -2708,13 +2708,13 @@ pub(super) fn host_import_module_dynamically<'s>(
 }
 
 fn throw_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
 fn throw_type_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -2749,7 +2749,7 @@ fn import_meta_resolve(
     };
     match base.join(&spec) {
         Ok(resolved) => {
-            let value = v8::String::new(scope, resolved.as_str()).unwrap();
+            let value = v8_strings::app_text(scope, resolved.as_str());
             rv.set(value.into());
         }
         Err(_) => throw_type_error(scope, &format!("Invalid module specifier: {spec}")),

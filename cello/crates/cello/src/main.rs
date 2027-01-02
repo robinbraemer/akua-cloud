@@ -1791,10 +1791,10 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     let status = response.status().as_u16();
                     if status == 101 {
                         // A tunneled upgrade: the inner 101 is the cell's
-                        // own handshake for this client's key. Park the
-                        // inner upgrade; once this node's client socket
-                        // upgrades, the two splice and the hop copies
-                        // bytes. The handshake fields are dropped because
+                        // own handshake for this client's key. Once this
+                        // node's client socket upgrades, the two splice and
+                        // the hop copies bytes. The handshake fields are
+                        // dropped because
                         // the client-facing 101 regenerates them.
                         let response_headers = response
                             .headers()
@@ -1814,17 +1814,14 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .collect();
                         abort.disarm();
                         let mut response = response;
-                        let parked = peer_tunnel::park_upgrade(hyper::upgrade::on(&mut response));
                         return Ok(HttpResponse {
                             status,
                             headers: response_headers,
                             body: Vec::new(),
-                            websocket: Some(HttpResponseWebSocket::Cell(cello::js::WsTarget {
-                                id: 0,
+                            websocket: Some(HttpResponseWebSocket::Tunnel {
                                 scope: scope.clone(),
-                                tunnel: Some(parked),
-                                bind: None,
-                            })),
+                                upgrade: hyper::upgrade::on(&mut response),
+                            }),
                             stream: None,
                             write_position: None,
                             observed_position: None,
@@ -2865,10 +2862,11 @@ pub(crate) struct ForwardedFetch {
 pub(crate) enum ForwardedFetchOutcome {
     /// A plain application response, headers truthful — no sidecars.
     Reply(HttpReply),
-    /// The cell accepted a WebSocket, already registered with the core.
-    /// The transport decides how the 101 reaches the caller.
+    /// The cell answered with a WebSocket. One it accepted itself is already
+    /// registered with the core. The transport decides how the 101 reaches the
+    /// caller.
     WebSocket {
-        target: cello::js::WsTarget,
+        websocket: HttpResponseWebSocket,
         headers: Vec<(String, String)>,
     },
 }
@@ -2951,10 +2949,13 @@ pub(crate) async fn dispatch_forwarded_fetch(
                     let response = result?;
                     if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
                         accepted = Some(target.clone());
-                        // The same object-level check as a local call, so a
-                        // caller sees one answer whichever node owns the cell.
-                        anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
                     }
+                    // The same object-level check as a local call, so a caller
+                    // sees one answer whichever node owns the cell.
+                    anyhow::ensure!(
+                        upgrade || response.websocket.is_none(),
+                        "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}"
+                    );
                     Ok(response)
                 })
                 .await;
@@ -2998,13 +2999,11 @@ pub(crate) async fn dispatch_forwarded_fetch(
                             )));
                         }
                     }
-                    if let Some(HttpResponseWebSocket::Cell(target)) =
-                        worker_response.websocket.take()
-                    {
+                    if let Some(websocket) = worker_response.websocket.take() {
                         abort.disarm();
                         drop(activity);
                         return ForwardedFetchOutcome::WebSocket {
-                            target,
+                            websocket,
                             headers: worker_response.headers,
                         };
                     }

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): process.env population regression test (upstream #296).
@@ -202,6 +203,36 @@ fn worker_vars_populate_process_env() {
         Some("set-in-vars"),
         "String(env.FROM_VARS)"
     );
+}
+
+/// A var that is no string keeps its type in `env` and is its JSON in
+/// `process.env`, as in workerd. Many configs hold a number or a flag.
+#[test]
+fn vars_keep_their_json_type() {
+    let project = fixture_tempdir("cello-env-probe-");
+    copy_dir(&fixture_dir(), project.path());
+    let node = TestNode::boot(project.path());
+    let (status, body) = get(&node.public, "/json").expect("GET /json");
+    assert_eq!(status, 200, "GET /json: {body}");
+    let probe: serde_json::Value = serde_json::from_str(&body).expect("probe JSON");
+    // The number as JavaScript prints it: a parser that is off in the last bit
+    // would read both sides the same way.
+    assert!(
+        body.contains("[7.796376436438697e+152,"),
+        "GET /json: {body}"
+    );
+    let list = serde_json::json!([7.796376436438697e152, "a\u{2028}\"\\"]);
+    assert_eq!(probe["handlerEnv"][0], serde_json::json!(["number", 5]));
+    assert_eq!(probe["handlerEnv"][1], serde_json::json!(["boolean", true]));
+    assert_eq!(probe["handlerEnv"][2], serde_json::json!(["object", null]));
+    assert_eq!(probe["handlerEnv"][3], serde_json::json!(["object", list]));
+    assert_eq!(probe["handlerEnv"][4][1]["a"]["b"], 1.5);
+    assert_eq!(probe["handlerEnv"][4][1]["__proto__"]["c"], 1);
+    assert_eq!(probe["protoIntact"], true, "{body}");
+    assert_eq!(probe["procEnv"][0], "5");
+    assert_eq!(probe["procEnv"][1], "true");
+    assert_eq!(probe["procEnv"][2], "null");
+    assert_eq!(probe["procEnv"][3], list.to_string());
 }
 
 /// A dynamically loaded Worker's loader-supplied strings reach the handler's

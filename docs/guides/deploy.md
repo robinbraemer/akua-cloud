@@ -40,7 +40,6 @@ akua refuses what it does not know, so that nothing is missing without you notic
 | --- | --- |
 | `observability`, `upload_source_maps`, `workers_dev`, `preview_urls`, `routes`, `account_id`, `placement`, `minify` | Remove it. It has no meaning here yet |
 | `new_classes` in `migrations` | Write `new_sqlite_classes`. Every Durable Object here has SQLite |
-| Numbers or objects in `vars` | Write them as text, and use `JSON.parse` in your code |
 
 If you deploy the same project to Cloudflare too, keep a second folder or file for that. akua always takes the first it finds of `wrangler.jsonc`, `wrangler.json` and `wrangler.toml`.
 

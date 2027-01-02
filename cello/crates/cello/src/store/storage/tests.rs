@@ -2563,6 +2563,46 @@ mod statement_timeout_tests {
 #[cfg(test)]
 mod json_to_sql_tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn number() -> impl Strategy<Value = String> {
+        let finite = any::<u64>().prop_map(f64::from_bits);
+        let finite = finite.prop_filter("JSON has no such number", |number| number.is_finite());
+        prop_oneof![
+            finite.prop_map(|number| format!("{number:?}")),
+            (-1e6..1e6).prop_map(|number: f64| number.to_string()),
+            "-?(0|[1-9][0-9]{0,30})(\\.[0-9]{1,30})?([eE][+-]?[0-9]{1,2})?",
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: ProptestConfig::default().cases.max(20_000),
+            failure_persistence: None,
+            ..Default::default()
+        })]
+
+        /// What JavaScript reads from the text, SQL and `vars` get: to the
+        /// last bit. Rust's own parser rounds as JavaScript's does.
+        #[test]
+        fn a_number_arrives_as_javascript_reads_it(text in number()) {
+            let expected = text.parse::<f64>().expect("a number");
+            let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            let real = |value| match value {
+                rusqlite::types::Value::Integer(number) => number as f64,
+                rusqlite::types::Value::Real(number) => number,
+                other => panic!("{other:?}"),
+            };
+            let var = value.to_string().parse::<f64>().expect("a number");
+            for arrived in [
+                real(json_to_sql(&value, false)),
+                real(d1_bind_value(&value).ok().expect("a bind")),
+                var,
+            ] {
+                prop_assert_eq!(arrived.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn blob_json_decodes() {

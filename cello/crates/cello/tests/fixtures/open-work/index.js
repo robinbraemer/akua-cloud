@@ -76,6 +76,13 @@ export class Works extends DurableObject {
     this.ctx.waitUntil(new Promise(() => {}));
     return new Response('answered');
   }
+  // It never accepted a socket that sleeps, so nobody can speak here.
+  webSocketMessage(_, text) {
+    this.log(`a stranger said ${text}`);
+  }
+  webSocketClose() {
+    this.log('a stranger left');
+  }
   async start(kind, ms, port) {
     const done = () => this.log('done');
     switch (kind) {

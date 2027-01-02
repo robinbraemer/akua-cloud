@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // URLPattern -- WHATWG URLPattern over the Rust `urlpattern` crate, split
 // the way Deno splits it: the host ops ($$urlPatternParse /
 // $$urlPatternMatchInput) do pattern parsing and match-input
@@ -19,7 +20,8 @@ const usv = (v) => String(v).toWellFormed();
 function toInput(v) {
   if (v === undefined || v === null) return {};
   if (typeof v !== 'object') return usv(v);
-  const init = {};
+  // No prototype: JSON.stringify would call a `toJSON` the app put there.
+  const init = { __proto__: null };
   for (const k of [...KEYS, 'baseURL'])
     if (v[k] !== undefined) init[k] = usv(v[k]);
   return init;

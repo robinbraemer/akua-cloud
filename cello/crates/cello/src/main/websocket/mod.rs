@@ -310,18 +310,14 @@ pub(super) async fn retire_local_websocket(app: &AppHandle, scope: String, id: u
 /// count before the Worker's response reaches this code, and `WsTarget` is plain
 /// data: dropping it releases nothing. A rejection that only returns an error
 /// status therefore leaks the registration and the count for the life of the
-/// process, and the Worker never sees a close. A remote target is registered on
-/// the owner node instead, so the entry node has nothing to release — the same
-/// split that the upgrade-failure path makes. 1006 is the code for a connection
+/// process, and the Worker never sees a close. 1006 is the code for a connection
 /// that closed without a close frame, which is exactly what happened.
 pub(super) async fn reject_accepted_websocket(
     app: &AppHandle,
     target: &cello::js::WsTarget,
     reason: &str,
 ) {
-    if target.tunnel.is_none() {
-        finish_websocket(app, target, 1006, reason.to_string(), false).await;
-    }
+    finish_websocket(app, target, 1006, reason.to_string(), false).await;
 }
 
 /// Answer a Worker response on a connection that did not upgrade.
@@ -347,7 +343,7 @@ pub(super) async fn reply_without_upgrade(
 
 /// Release a socket on a path that cannot upgrade, and answer with a 500.
 ///
-/// Dropping a Worker socket or a tunnel claim releases it, and a local cell
+/// Dropping a Worker socket or a tunnel releases it, and a local cell
 /// socket needs the explicit close. workerd's 500 has an empty body; cello
 /// names the `TypeError` in the body, as it does for any other Worker failure.
 pub(super) async fn refuse_websocket_without_upgrade(
@@ -355,50 +351,13 @@ pub(super) async fn refuse_websocket_without_upgrade(
     websocket: HttpResponseWebSocket,
 ) -> HttpReply {
     let error = format!("TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
-    if let Ok(PendingWebSocket::Cell(target)) = PendingWebSocket::new(websocket) {
+    if let HttpResponseWebSocket::Cell(target) = websocket {
         reject_accepted_websocket(app, &target, &error).await;
     }
     response(
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("Worker failed: {error}"),
     )
-}
-
-/// One accepted WebSocket response after it returns from JavaScript.
-///
-/// Keep the response shape in one value through every validation and executor
-/// exit. A tunneled response attaches its parked connection lifetime here,
-/// so dropping an unfinished response cannot leave host state behind.
-enum PendingWebSocket {
-    Worker(cello::js::websocket::WorkerWebSocket),
-    Cell(cello::js::WsTarget),
-    Tunnel {
-        target: cello::js::WsTarget,
-        upgrade: super::peer_tunnel::TunnelUpgradeClaim,
-    },
-}
-
-impl PendingWebSocket {
-    fn new(websocket: HttpResponseWebSocket) -> anyhow::Result<Self> {
-        Ok(match websocket {
-            HttpResponseWebSocket::Worker(worker) => Self::Worker(worker),
-            HttpResponseWebSocket::Cell(target) => match target.tunnel {
-                Some(parked) => Self::Tunnel {
-                    target,
-                    upgrade: super::peer_tunnel::claim_upgrade(parked)?,
-                },
-                None => Self::Cell(target),
-            },
-        })
-    }
-
-    fn target(&self) -> Option<&cello::js::WsTarget> {
-        match self {
-            Self::Worker(_) => None,
-            Self::Cell(target) => Some(target),
-            Self::Tunnel { target, .. } => Some(target),
-        }
-    }
 }
 
 enum OutboundWebSocketSink {
@@ -543,29 +502,28 @@ impl OutboundWebSocketSink {
 /// queue drain.
 async fn local_isolate_websocket_pipe(
     id: u64,
-    target: cello::js::WsTarget,
+    bind: cello::js::WsBind,
     worker: cello::js::WorkerWebSocket,
     pull: cello::js::WsPullSender,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<cello::js::OutboundWsOpen>>,
 ) -> anyhow::Result<()> {
+    let cello::js::WsBind {
+        outputs: from_caller,
+        budget: caller_budget,
+        ..
+    } = bind;
     let inbound = worker.inbound();
     let loaded_id = worker.id();
     let _loaded_hold = WsHoldGuard(loaded_id);
-    // Both registrations flush whatever each end queued before it had
+    // The registration flushes whatever the loaded end queued before it had
     // anywhere to send, as in the cell pipe above. Each direction carries
     // an admission budget for its output channel, so neither the backlog
     // flushed here nor live sends can stage more than the cap before the
     // forwarder runs.
-    let (caller_tx, from_caller) = mpsc::unbounded_channel();
     let (loaded_tx, from_loaded) = mpsc::unbounded_channel();
     // The registration returns the budget the direction is policed by: a
     // backlog buffered before registration keeps the budget it was charged
     // against, and the forwarder must release against that same one.
-    let caller_budget = cello::js::ws_register_budgeted(
-        id,
-        caller_tx,
-        cello::js::WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
-    );
     let loaded_budget = cello::js::ws_register_budgeted(
         loaded_id,
         loaded_tx,
@@ -667,45 +625,44 @@ async fn local_isolate_websocket_pipe(
     // joining request tracks from bind time.
     cello::js::ws_unregister(id);
     worker.drop_handoff();
-    let _ = target;
     Ok(())
 }
 
 async fn local_websocket_pipe(
     app: AppHandle,
     id: u64,
-    target: cello::js::WsTarget,
+    bind: cello::js::WsBind,
     pull: Option<cello::js::WsPullSender>,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<cello::js::OutboundWsOpen>>,
 ) -> anyhow::Result<()> {
     let Some(pull) = pull else {
-        let _ = reply.send(Err(anyhow::anyhow!(
-            "a bound WebSocket target needs an isolate queue"
-        )));
+        // `OutboundWsReq::release`: the caller went without joining.
+        let reason = WS_DISCONNECTED_REASON.to_string();
+        finish_websocket(&app, &bind.target, 1006, reason, false).await;
         return Ok(());
     };
     // A loaded worker's own 101 joins isolate-to-isolate: the stash holds
     // its handoff, and only the single-use bind token could have authorized
     // this request. A cell target has no stash and takes the cell pipe.
-    if let Some(worker) = cello::js::ws_take_join_handoff(target.id) {
-        return local_isolate_websocket_pipe(id, target, worker, pull, reply).await;
+    if let Some(worker) = cello::js::ws_take_join_handoff(bind.target.id) {
+        return local_isolate_websocket_pipe(id, bind, worker, pull, reply).await;
     }
-    // Both registrations flush whatever each end queued before it had
-    // anywhere to send: the cell's greeting frame is queued while its own
-    // fetch handler still runs, and the caller can send the moment it
-    // accepts. Each direction carries an admission budget for its output
-    // channel, so neither the backlog flushed here nor live sends can stage
-    // more than the cap before the forwarder runs.
+    let cello::js::WsBind {
+        target,
+        outputs: from_caller,
+        budget: caller_budget,
+        ..
+    } = bind;
+    // The registration flushes what the cell queued before it had anywhere
+    // to send: its greeting frame is queued while its own fetch handler
+    // still runs. The caller's frames wait in the bind's own queue. Each
+    // direction carries an admission budget for its output channel, so
+    // neither the backlog nor live sends can stage more than the cap before
+    // the forwarder runs.
     let socket = SocketRoute::of(&target);
-    let (caller_tx, from_caller) = mpsc::unbounded_channel();
     let (cell_tx, from_cell) = mpsc::unbounded_channel();
     // The registration returns the budget the direction is policed by, as
     // in the isolate pipe above.
-    let caller_budget = cello::js::ws_register_budgeted(
-        id,
-        caller_tx,
-        cello::js::WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
-    );
     let cell_budget = cello::js::ws_register_budgeted(
         target.id,
         cell_tx,
@@ -873,6 +830,12 @@ async fn local_websocket_pipe(
     } else if let Some((code, reason)) = cell_close {
         // A close the cell sent ends at the caller: the cell already knows.
         let _ = pull.send_close(code, reason, true);
+    } else {
+        // One end is gone without a close, as an object that was reset. The
+        // other one hears of it, and the one that is gone has no one to hear.
+        let reason = WS_DISCONNECTED_REASON.to_string();
+        let _ = pull.send_close(1006, reason.clone(), false);
+        let _ = dispatch_ws_closed(&app, &socket, target.id, 1006, reason, false).await;
     }
     app.websocket_closed(socket.cell().to_string(), target.id);
     cello::js::ws_unregister(target.id);
@@ -936,8 +899,12 @@ pub(crate) async fn outbound_websocket_task(
         facet,
         reply,
     } = request;
-    if let Some(target) = target {
-        return local_websocket_pipe(app, id, target, pull, reply).await;
+    if let Some(bind) = target {
+        return if bind.tunnel.is_some() {
+            tunnel_websocket_pipe(app, id, bind, pull, reply).await
+        } else {
+            local_websocket_pipe(app, id, bind, pull, reply).await
+        };
     }
     // Read before `app` moves into the cell sink below: a draining node
     // flushes and half-closes the client socket without waiting on a drain.
@@ -1117,6 +1084,69 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
+    let node_restarts = cello::container::kept_socket_ends(&url);
+    run_outbound_pump(sink, id, socket, outputs, budget, draining, node_restarts).await;
+    Ok(())
+}
+
+/// Carry frames between the socket of an object on another node and a client
+/// end an isolate here kept, after a `stub.fetch` upgrade.
+///
+/// The object's node serves its end as it serves any client, so this node is
+/// that client: the same pump a dialed socket gets, on the connection the
+/// tunneled upgrade left open.
+async fn tunnel_websocket_pipe(
+    app: AppHandle,
+    id: u64,
+    bind: cello::js::WsBind,
+    pull: Option<cello::js::WsPullSender>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<cello::js::OutboundWsOpen>>,
+) -> anyhow::Result<()> {
+    let opened = async {
+        let pull = pull.context("a bound WebSocket needs a pull queue")?;
+        let tunnel = bind.tunnel.context("the target has no tunnel")?;
+        let socket = super::peer_tunnel::into_socket(tunnel).await?;
+        anyhow::Ok((pull, socket))
+    };
+    let (pull, socket) = match opened.await {
+        Ok(opened) => opened,
+        Err(error) => {
+            cello::js::ws_unregister(id);
+            let _ = reply.send(Err(error));
+            return Ok(());
+        }
+    };
+    let _ = reply.send(Ok(cello::js::OutboundWsOpen {
+        protocol: None,
+        declined: None,
+    }));
+    run_outbound_pump(
+        OutboundWebSocketSink::Isolate(pull),
+        id,
+        socket,
+        bind.outputs,
+        bind.budget,
+        app.is_draining(),
+        std::future::pending(),
+    )
+    .await;
+    Ok(())
+}
+
+/// Run a socket whose client end is on this node until it closes, then tell
+/// the sink and unregister it. `node_restarts` ends it early as an abnormal
+/// close.
+async fn run_outbound_pump<S>(
+    sink: OutboundWebSocketSink,
+    id: u64,
+    socket: fastwebsockets::WebSocket<S>,
+    outputs: mpsc::UnboundedReceiver<cello::js::WsOut>,
+    budget: cello::js::WsPipeBudget,
+    draining: bool,
+    node_restarts: impl Future<Output = ()>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     // The pump keeps reading after the application's Close until the peer's
     // Close frame or a transport failure, and auto-replies only under the
     // socket's reply policy.
@@ -1137,7 +1167,7 @@ pub(crate) async fn outbound_websocket_task(
         );
         cello::asyncrt::select! {
             pumped = pump => Some(pumped),
-            _ = cello::container::kept_socket_ends(&url) => None,
+            () = node_restarts => None,
         }
     };
     let Some((close, writer, mut outputs, budget)) = pumped else {
@@ -1147,7 +1177,7 @@ pub(crate) async fn outbound_websocket_task(
             .closed(id, 1006, "the node is restarting".into(), false, false)
             .await;
         cello::js::ws_unregister(id);
-        return Ok(());
+        return;
     };
     let auto_replied =
         close.initiator == CloseInitiator::Peer && cello::js::ws_host_auto_replied(id);
@@ -1226,7 +1256,6 @@ pub(crate) async fn outbound_websocket_task(
         writer.linger_close(!draining && !cell_retired).await;
     }
     cello::js::ws_unregister(id);
-    Ok(())
 }
 
 /// End a handshake whose dialing runtime is gone with the close its peer
@@ -2929,15 +2958,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     };
     let worker_dispatch_us = worker_started.elapsed().as_micros() as u64;
     let websocket = match worker_response.websocket.take() {
-        Some(websocket) => match PendingWebSocket::new(websocket) {
-            Ok(websocket) => websocket,
-            Err(error) => {
-                return response(
-                    StatusCode::BAD_GATEWAY,
-                    format!("tunneled WebSocket upgrade: {error}"),
-                );
-            }
-        },
+        Some(websocket) => websocket,
         None => {
             emit_websocket_connection_timing(
                 runtime,
@@ -2955,7 +2976,15 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
             return runtime_response(worker_response, false);
         }
     };
-    let target = websocket.target();
+    let target = match &websocket {
+        HttpResponseWebSocket::Cell(target) => Some(target),
+        _ => None,
+    };
+    let (route, scope) = match &websocket {
+        HttpResponseWebSocket::Worker(_) => ("worker", ""),
+        HttpResponseWebSocket::Cell(target) => ("local", target.scope.as_str()),
+        HttpResponseWebSocket::Tunnel { scope, .. } => ("remote", scope.as_str()),
+    };
     if worker_response.status != 101 {
         emit_websocket_connection_timing(
             runtime,
@@ -2966,7 +2995,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
             WebSocketConnectionOutcome {
                 outcome: "rejected",
                 route: "",
-                scope: target.map_or("", |target| target.scope.as_str()),
+                scope,
                 status: worker_response.status,
             },
         );
@@ -2998,7 +3027,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
                 WebSocketConnectionOutcome {
                     outcome: "rejected",
                     route: "",
-                    scope: target.map_or("", |target| target.scope.as_str()),
+                    scope,
                     status: StatusCode::BAD_GATEWAY.as_u16(),
                 },
             );
@@ -3020,12 +3049,8 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
         worker_dispatch_us,
         WebSocketConnectionOutcome {
             outcome: "accepted",
-            route: match target {
-                Some(target) if target.tunnel.is_some() => "remote",
-                Some(_) => "local",
-                None => "worker",
-            },
-            scope: target.map_or("", |target| target.scope.as_str()),
+            route,
+            scope,
             status: 101,
         },
     );
@@ -3043,31 +3068,31 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
 /// Finish the client upgrade through the same owned response value that
 /// survives validation. Keeping this work in one future makes a failed client
 /// upgrade and a cancelled executor task drop the same owned response.
-async fn run_websocket_upgrade(
+pub(super) async fn run_websocket_upgrade(
     task_app: AppHandle,
     upgrade: fastwebsockets::upgrade::UpgradeFut,
-    websocket: PendingWebSocket,
+    websocket: HttpResponseWebSocket,
 ) {
     match (upgrade.await, websocket) {
-        (Ok(socket), PendingWebSocket::Worker(worker)) => {
+        (Ok(socket), HttpResponseWebSocket::Worker(worker)) => {
             worker_websocket_task(worker, socket).await;
         }
-        (Ok(socket), PendingWebSocket::Tunnel { upgrade, .. }) => {
+        (Ok(socket), HttpResponseWebSocket::Tunnel { upgrade, .. }) => {
             if let Err(error) = super::peer_tunnel::splice(socket.into_inner(), upgrade).await {
                 cello::diagnostic!("cello tunneled WebSocket splice ended: {error:#}");
             }
         }
-        (Ok(socket), PendingWebSocket::Cell(target)) => {
+        (Ok(socket), HttpResponseWebSocket::Cell(target)) => {
             websocket_task(task_app, target, socket).await;
         }
-        (Err(error), PendingWebSocket::Worker(_)) => {
+        (Err(error), HttpResponseWebSocket::Worker(_)) => {
             cello::diagnostic!("cello Worker WebSocket upgrade failed: {error}");
         }
-        (Err(error), PendingWebSocket::Cell(target)) => {
+        (Err(error), HttpResponseWebSocket::Cell(target)) => {
             cello::diagnostic!("cello WebSocket upgrade failed: {error}");
             finish_websocket(&task_app, &target, 1006, String::new(), false).await;
         }
-        (Err(error), PendingWebSocket::Tunnel { .. }) => {
+        (Err(error), HttpResponseWebSocket::Tunnel { .. }) => {
             cello::diagnostic!("cello tunneled WebSocket upgrade failed: {error}");
         }
     }

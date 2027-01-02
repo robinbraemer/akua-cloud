@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): reaction-aware request resources; unrefed websocket bind wait; binding-forgery enforcement; WebSocket ownership; post-response DO dial keeps its cell scope (upstream #254).
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -15,6 +16,7 @@
 //! and registration-ops (accept, connect, upgrade, bind, handoff) refuse an
 //! id another owner holds.
 use super::*;
+use crate::ws::unjoined;
 pub use crate::ws_registry::*;
 
 /// The scope this socket-registry op may address: the executing cell's
@@ -928,13 +930,61 @@ pub(super) fn op_ws_connect(
 pub(crate) fn track_bind_for_retirement(
     sockets: &std::sync::Mutex<Vec<u64>>,
     id: u64,
-    target_id: u64,
+    joined_worker: Option<u64>,
     cell: &str,
 ) {
     if cell.is_empty() {
         let mut sockets = sockets.lock().unwrap();
         sockets.push(id);
-        sockets.push(target_id);
+        sockets.extend(joined_worker);
+    }
+}
+
+/// The event whose JavaScript gets to hold the client end of an upgrade.
+pub(crate) struct SocketHolder(Weak<IoContext>);
+
+impl SocketHolder {
+    pub(super) fn of(scope: &mut v8::PinScope) -> Self {
+        Self(
+            event_context(scope)
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Hand `websocket` to the event, or disconnect it when the event is gone.
+    pub(crate) fn hand_out(&self, websocket: HttpResponseWebSocket) -> Option<WsTarget> {
+        let target = unjoined::hand_out(websocket)?;
+        match self.0.upgrade() {
+            Some(event) => event.unjoined.lock().unwrap().push(target.clone()),
+            None => unjoined::release(&target),
+        }
+        Some(target)
+    }
+}
+
+/// An object takes an upgrade over from the event that was handed it.
+pub(super) fn op_ws_keep_target(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let target = serde_json::from_str(&args.get(0).to_rust_string_lossy(scope));
+    let object = event_context(scope).and_then(|event| current_cell_event(&event));
+    if let (Ok(target), Some(object)) = (target, object) {
+        unjoined::keep_for_object(&object.storage, target);
+    }
+}
+
+/// The object that kept this target can no longer reach it.
+pub(super) fn op_ws_release_target(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Ok(target) = serde_json::from_str(&args.get(0).to_rust_string_lossy(scope)) {
+        unjoined::release(&target);
     }
 }
 
@@ -985,18 +1035,16 @@ pub(super) fn op_ws_bind_target(
     // join: the single-use token the 101 serialization minted does. It is
     // verified — and consumed — before anything is registered, and the
     // target's scope must match the registry, so a valid token cannot be
-    // retargeted by rewriting the target JSON. A tunneled target has no
-    // local socket to join; it only passes through to an external client.
-    if target.tunnel.is_some() {
-        return loader_throw(
-            scope,
-            "WebSocket bind: a tunneled upgrade cannot be kept, only passed through",
-        );
-    }
-    let joined = target.bind.is_some_and(|token| {
-        ws_registered_scope(target.id).as_deref() == Some(target.scope.as_str())
-            && ws_consume_bind_token(target.id, token)
-    });
+    // retargeted by rewriting the target JSON. The socket of an object on
+    // another node is not in this registry. Its park number is unguessable
+    // and taken once, which proves the same.
+    let tunnel = target.tunnel.and_then(unjoined::take_tunnel);
+    let local_target = target.tunnel.is_none().then_some(target.id);
+    let joined = tunnel.is_some()
+        || target.bind.is_some_and(|token| {
+            ws_registered_scope(target.id).as_deref() == Some(target.scope.as_str())
+                && unjoined::take_local(target.id, token)
+        });
     if !joined {
         return loader_throw(
             scope,
@@ -1009,25 +1057,33 @@ pub(super) fn op_ws_bind_target(
     let recording = ws_recording_owner(&cell, &owner);
     let (pull_tx, pull_rx) = ws_pull_channel();
     ws_pull_register(id, pull_rx, recording.clone());
-    // Tracked for retirement under the same rule for both ids: a Durable
-    // Object caller owns its sockets through the cell, so only
-    // request-owned binds track the joined target — tracking it for a cell
-    // bind would close the peer when the request ends.
-    track_bind_for_retirement(&owner.sockets, id, target.id, &cell);
+    // Tracked for retirement only when the request owns the bind: a Durable
+    // Object caller owns its sockets through the cell. The end of a loaded
+    // worker (empty scope) goes with the request, because nothing else
+    // reclaims its pull queue. The end of a Durable Object does not: the
+    // caller's close reaches it through the pipe, behind the frames the
+    // caller sent before it. Closing both would race the two.
+    let joined_worker = local_target.filter(|_| target.scope.is_empty());
+    track_bind_for_retirement(&owner.sockets, id, joined_worker, &cell);
     // The target endpoint outlives this request for a cell-owned bind: it is
     // not tracked for retirement, so record the cell as its cleanup scope
     // now and let cell shutdown sweep it by scope. The read owner keeps the
     // preparing request, so the loaded worker's `op_ws_next` stays readable
     // wherever its next poll runs. Request-owned binds keep the preparing
     // request's owner, which retirement reclaims.
-    if !cell.is_empty() {
-        ws_pull_set_cleanup_scope(target.id, &cell);
+    if let (false, Some(target)) = (cell.is_empty(), local_target) {
+        ws_pull_set_cleanup_scope(target, &cell);
     }
-    // Registered here, on the JS thread, so a frame sent between this op and
-    // the pipe task buffers as a pending frame instead of being dropped for
-    // a socket the registry has never heard of. `accept()` opens the socket
-    // synchronously, so that window is reachable by an ordinary `send()`.
+    // Registered here, on the JS thread, with its output queue: `accept()`
+    // opens the socket synchronously, so the caller can send, and even
+    // finish, before the pipe task runs.
     ws_register_outbound(id, &cell, facet, recording.clone());
+    let (outbound, outputs) = tokio::sync::mpsc::unbounded_channel();
+    let budget = ws_register_budgeted(
+        id,
+        outbound,
+        WsPipeBudget::new(crate::isolate_pipe::ISOLATE_PIPE_MAX_STAGED_BYTES),
+    );
     if cell.is_empty() {
         ws_mark_request_outbound(id);
     }
@@ -1045,7 +1101,12 @@ pub(super) fn op_ws_bind_target(
                 pull: Some(pull_tx),
                 headers: Vec::new(),
                 want_response: false,
-                target: Some(target),
+                target: Some(WsBind {
+                    target,
+                    tunnel,
+                    outputs,
+                    budget,
+                }),
                 // `scope` names the target, which keeps its own route.
                 facet: None,
                 reply: tx,
@@ -1251,7 +1312,7 @@ pub(super) fn op_ws_list(
         })
         .collect::<Vec<_>>();
     let json = serde_json::to_string(&rows).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &json).into());
 }
 
 /// One hibernatable socket's registry row, including an orphaned endpoint
@@ -1275,7 +1336,7 @@ pub(super) fn op_ws_get(
         Some(row) => row.to_string(),
         None => "null".to_string(),
     };
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &json).into());
 }
 
 /// Record the socket's close-reply policy for the host transport. Workerd's
@@ -1367,7 +1428,7 @@ pub(super) fn op_ws_auto_response_get(
         Some((request, response)) => serde_json::to_string(&[request, response]).unwrap(),
         None => "null".to_string(),
     };
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &json).into());
 }
 pub(super) fn op_ws_auto_response_ts(
     scope: &mut v8::PinScope,
@@ -1446,7 +1507,7 @@ pub(super) fn op_ws_auto_response_match(
     let text = value.to_rust_string_lossy(scope);
     let response = ws_auto_response(&cell, id, &text);
     match response {
-        Some(response) => rv.set(v8::String::new(scope, &response).unwrap().into()),
+        Some(response) => rv.set(v8_strings::app_text(scope, &response).into()),
         None => rv.set(v8::null(scope).into()),
     }
 }
@@ -1493,13 +1554,8 @@ pub(super) fn op_ws_hibernate_release(
 /// target comes from script (`Response._wsTarget`), so a responder may only
 /// present its own accepted socket — by registry ownership — or a target it
 /// was itself given, proven by the single-use token the 101 serialization
-/// minted (consumed here; the next serialization mints again). A tunneled
-/// target carries no local socket: its park id is unguessable and its claim
-/// single-use, so there is nothing further to prove here.
+/// minted (consumed here; the next serialization mints again).
 pub(super) fn verify_response_target(cell: Option<&str>, target: &WsTarget) -> Result<(), String> {
-    if target.tunnel.is_some() {
-        return Ok(());
-    }
     if let Some(cell) = cell {
         if target.scope == cell && ws_owned_by_cell(target.id, cell) {
             return Ok(());
@@ -1507,7 +1563,7 @@ pub(super) fn verify_response_target(cell: Option<&str>, target: &WsTarget) -> R
     }
     let joined = target.bind.is_some_and(|token| {
         ws_registered_scope(target.id).as_deref() == Some(target.scope.as_str())
-            && ws_consume_bind_token(target.id, token)
+            && unjoined::take_local(target.id, token)
     });
     if joined {
         return Ok(());

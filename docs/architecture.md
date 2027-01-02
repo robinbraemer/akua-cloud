@@ -115,7 +115,7 @@ A rehearsal shows that an app starts. It does not show that it calculates correc
 You set none of this. The rules come with the program.
 
 - **Objects fall asleep after 2 minutes** in which nobody asks them and nothing is left to do, much as on Cloudflare. What an object only keeps in a variable is gone then, what it stored stays. The next request wakes it. WebSockets with the hibernation API stay open, and alarms ring.
-- **An object with open work stays awake:** a `waitUntil()`, a timer, a `fetch()`, a call to somebody else. Each keeps it awake for at most 15 minutes from its own start. For anything longer, or anything that comes back, use an alarm. If work ends because its object had to leave memory, the log says so.
+- **An object with open work stays awake:** a `waitUntil()`, a timer, a `fetch()`, a call to somebody else. Each keeps it awake for at most 15 minutes from its own start. For anything longer, or anything that comes back, use an alarm. If work ends because its object had to leave memory, the log says so. A [deploy](status.md#known-limits) does not wait for it either.
 - **Old states go after 30 days.** Whenever an object moves or its machine restarts, it begins a new set of files in the storage. The machine that owns the object deletes the old set after 30 days, and only after it has checked that the new one is complete. This keeps the storage from growing without end. It is not an undo: there is no command that goes back to an older state.
 
 ## Links between machines

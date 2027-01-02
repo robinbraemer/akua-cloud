@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // A Durable Object that reports what type a boolean SQL bind is stored as,
 // and what the documented migration from INTEGER to TEXT does to a column.
 // Every answer is JSON with no timing in it, so the test compares text.
@@ -24,6 +25,12 @@ export class Store {
     const big = 9007199254740992;
     const bigRow = sql.exec("SELECT ? AS v, typeof(?) AS ty", big, big).one();
 
+    // An infinity is a number, and no NULL.
+    const ends = [Infinity, -Infinity, -0].map((n) => {
+      const { v, ty } = sql.exec("SELECT ? AS v, typeof(?) AS ty", n, n).one();
+      return Object.is(v, n) && ty === "real";
+    });
+
     // A Uint8Array with a custom valueOf() must be bound as BLOB without
     // invoking valueOf() (which could mutate the buffer or throw).
     let valueOfCalls = 0;
@@ -39,6 +46,7 @@ export class Store {
     return {
       bigTy: bigRow.ty,
       bigVal: bigRow.v,
+      ends,
       blobTy: blobRow.ty,
       blobHex: blobRow.h,
       valueOfCalls,

@@ -808,7 +808,7 @@ pub enum CellJob {
         scope: String,
         ws_id: u64,
         /// The opening of the facet that accepted the socket, for an event of
-        /// a facet's socket. See `facet_socket_refusal`.
+        /// a facet's socket. See `socket_refusal`.
         facet_opening: Option<u64>,
         data: WsIn,
         /// Released after the first turn, so the socket can deliver the next
@@ -3068,7 +3068,7 @@ pub struct WorkerConfig {
     federated_credentials: Vec<FederatedCredentialBinding>,
     /// Deployment version id stamped into OIDC tokens.
     version: String,
-    vars: Vec<(String, String)>,
+    vars: Vec<(String, serde_json::Value)>,
     node: String,
     /// The worker's non-main modules, so the main module can import siblings.
     modules: Vec<(String, StoredModuleSource)>,
@@ -6009,6 +6009,13 @@ impl Worker {
         })
     }
 
+    /// Run `work` with the cells of this isolate within reach.
+    #[cfg(test)]
+    pub(crate) fn with_cells_for_test<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _held = self.inner.as_ref().expect("the isolate lives").lock();
+        work()
+    }
+
     /// Whether either memory guard has condemned this isolate, for a test
     /// that has to see the state machine rather than its side effects. This is
     /// what the production ops read (`condemned()`), not just the heap flag.
@@ -7322,8 +7329,12 @@ fn start_cell_event<'s>(
     }
 }
 
-/// Why an event of a facet's socket must not run, if it must not.
+/// Why an event of a socket must not run, if it must not.
 ///
+/// A frame can wait here while its object is reset, and the next life never
+/// accepted the socket (`ws_disown`).
+///
+/// A facet needs more, because it can close without a reset.
 /// The check runs in the turn that would start the handler, so no abort or
 /// give-back can close the facet between the check and the dispatch. An
 /// event for a facet that is not open would otherwise reach `_instance`,
@@ -7334,7 +7345,10 @@ fn start_cell_event<'s>(
 /// reopened is a new actor that never accepted the socket, and a generation
 /// swap reopens a facet at the same epoch. The new isolate's owner counter
 /// starts again, so the facet's scope can repeat too.
-fn facet_socket_refusal(scope: &str, facet_opening: Option<u64>) -> Option<anyhow::Error> {
+fn socket_refusal(scope: &str, id: u64, facet_opening: Option<u64>) -> Option<anyhow::Error> {
+    if crate::ws_registry::ws_is_disowned(id) {
+        return Some(anyhow!(ACTOR_RESET_ERROR));
+    }
     let opening = facet_opening?;
     (storage::facet_opening(scope) != Some(opening))
         .then(|| anyhow!("the Durable Object facet that holds this WebSocket is no longer running"))
@@ -7523,7 +7537,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             // the facet can receive. A facet that is gone is the runtime that
             // dialed: typed so the shell answers the peer with 1012 instead of
             // an abnormal end when its handshake finishes late (#370).
-            if facet_socket_refusal(&scope, facet_opening).is_some() {
+            if socket_refusal(&scope, ws_id, facet_opening).is_some() {
                 let _ = reply.send(Err(anyhow::Error::new(crate::runtime::DialingRuntimeGone)));
                 return Begun::Nothing;
             }
@@ -7547,7 +7561,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             reply,
             ..
         } => {
-            if let Some(refusal) = facet_socket_refusal(&scope, facet_opening) {
+            if let Some(refusal) = socket_refusal(&scope, ws_id, facet_opening) {
                 let _ = reply.send(Err(refusal));
                 return Begun::Nothing;
             }
@@ -7586,10 +7600,10 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             was_clean,
             reply,
         } => {
-            // A facet that stopped is not told that its socket closed, as an
-            // aborted actor in workerd is not: the socket closed because the
-            // facet stopped, and no handler is left to run.
-            if facet_socket_refusal(&scope, facet_opening).is_some() {
+            // An object that was reset and a facet that stopped are not told
+            // that their socket closed, as an aborted actor in workerd is not:
+            // it closed because they ended, and no handler is left to run.
+            if socket_refusal(&scope, ws_id, facet_opening).is_some() {
                 let _ = reply.send(Ok(None));
                 return Begun::Nothing;
             }
@@ -9289,6 +9303,8 @@ ops! { OP_NAMES, install_op_functions,
         "__ws_hibernate_release" => websocket::op_ws_hibernate_release,
         "__ws_connect" => websocket::op_ws_connect,
         "__ws_bind_target" => websocket::op_ws_bind_target,
+        "__ws_keep_target" => websocket::op_ws_keep_target,
+        "__ws_release_target" => websocket::op_ws_release_target,
         "__ws_next" => websocket::op_ws_next,
         "__ws_hold" => websocket::op_ws_hold,
         "__ws_terminal_handled" => websocket::op_ws_terminal_handled,
@@ -9612,7 +9628,7 @@ fn rejected_promise<'s>(
 ) -> v8::Local<'s, v8::Value> {
     let resolver = v8::PromiseResolver::new(scope).unwrap();
     let promise = resolver.get_promise(scope);
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     let exception = v8::Exception::error(scope, message);
     resolver.reject(scope, exception);
     promise.into()
@@ -9886,11 +9902,14 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
+    let holder = websocket::SocketHolder::of(scope);
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response_native(response, true, &stream_service),
+            Ok(Ok(response)) => {
+                encode_http_response_native(response, Some(&holder), &stream_service)
+            }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -10092,13 +10111,13 @@ fn op_loader_full(
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
 fn loader_type_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -10700,6 +10719,7 @@ fn op_loader_fetch(
     };
     let gate = egress_gate_request(&event, cello_logic::Channel::Service);
     let stream_service = http_stream_service();
+    let holder = websocket::SocketHolder::of(scope);
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         // Own the lifetime's retirement until the driver takes it: an abort
@@ -10765,7 +10785,7 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response_native(response, true, &stream_service)
+        encode_http_response_native(response, Some(&holder), &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -11458,6 +11478,7 @@ fn op_facet_fetch(
     let host = FacetHost::of(scope, loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
+    let holder = websocket::SocketHolder::of(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
             host?,
@@ -11505,7 +11526,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response_native(response, true, &stream_service)
+                encode_http_response_native(response, Some(&holder), &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -11942,10 +11963,13 @@ fn op_do_call_impl(
         operator_ingress: false,
     };
     let stream_service = http_stream_service();
+    let holder = websocket::SocketHolder::of(scope);
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response_native(response, true, &stream_service),
+            Ok(Ok(response)) => {
+                encode_http_response_native(response, Some(&holder), &stream_service)
+            }
             // A handler exception is not a transport failure: it is the error
             // the stub call must reject with, name and message intact, so it
             // answers as a marked body the harness turns back into a throw.
@@ -13180,6 +13204,7 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
+        let holder = websocket::SocketHolder::of(scope);
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
@@ -13206,7 +13231,9 @@ fn op_fetch(
                 None => rx.await,
             };
             let result = match result {
-                Ok(Ok(response)) => encode_http_response_native(response, true, &stream_service),
+                Ok(Ok(response)) => {
+                    encode_http_response_native(response, Some(&holder), &stream_service)
+                }
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -13607,7 +13634,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response_native(response, false, &stream_service),
+            Ok(Ok(response)) => encode_http_response_native(response, None, &stream_service),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }
@@ -13677,7 +13704,7 @@ fn op_http_stream_tee(
     let ids = match tee_http_stream(&service, owner.tee_skew_budget(), source) {
         Ok(ids) => ids,
         Err(error) => {
-            let message = v8::String::new(scope, error).unwrap();
+            let message = v8_strings::app_text(scope, error);
             let exception = v8::Exception::type_error(scope, message);
             scope.throw_exception(exception);
             return;
@@ -13685,7 +13712,7 @@ fn op_http_stream_tee(
     };
     owner.replace_body_stream(stream_id, &service, ids);
     let json = serde_json::to_string(&ids).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &json).into());
 }
 
 fn op_http_stream_cancel(
@@ -14364,7 +14391,7 @@ fn op_timer_cancel(
 }
 
 fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -14546,11 +14573,7 @@ fn op_do_id(
                 );
                 return;
             }
-            rv.set(
-                v8::String::new(scope, &input.to_ascii_lowercase())
-                    .unwrap()
-                    .into(),
-            );
+            rv.set(v8_strings::app_text(scope, &input.to_ascii_lowercase()).into());
             return;
         }
         _ => {
@@ -14965,7 +14988,7 @@ fn op_url_parse(
     ];
     for (k, v) in fields {
         let key = static_key(scope, k);
-        let val = v8::String::new(scope, v).unwrap();
+        let val = v8_strings::app_text(scope, v);
         match o.set(scope, key.into(), val.into()) {
             Some(true) => {}
             // The setter threw. Its exception is already pending, and it names
@@ -15007,7 +15030,12 @@ fn op_urlpattern_parse(
 ) {
     use urlpattern::quirks;
     let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Ok(input) = serde_json::from_str::<quirks::StringOrInit>(&input) else {
+        return loader_type_error(
+            scope,
+            "The URLPattern input is not a string or an init object.",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let options = urlpattern::UrlPatternOptions {
@@ -15019,7 +15047,7 @@ fn op_urlpattern_parse(
     let p = match pattern {
         Ok(p) => p,
         Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let msg = v8_strings::app_text(scope, &e.to_string());
             let exc = v8::Exception::type_error(scope, msg);
             scope.throw_exception(exc);
             return;
@@ -15043,7 +15071,7 @@ fn op_urlpattern_parse(
         "hash": component(&p.hash),
         "hasRegexpGroups": p.has_regexp_groups,
     });
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &out.to_string()).into());
 }
 
 /// `$$urlPatternMatchInput(inputJson, baseURL?)` -> json `[8 strings]` in
@@ -15056,7 +15084,12 @@ fn op_urlpattern_match_input(
 ) {
     use urlpattern::quirks;
     let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Ok(input) = serde_json::from_str::<quirks::StringOrInit>(&input) else {
+        return loader_type_error(
+            scope,
+            "The URLPattern input is not a string or an init object.",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let null = v8::null(scope).into();
@@ -15067,7 +15100,7 @@ fn op_urlpattern_match_input(
         },
         Ok(None) => return rv.set(null),
         Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
+            let msg = v8_strings::app_text(scope, &e.to_string());
             let exc = v8::Exception::type_error(scope, msg);
             scope.throw_exception(exc);
             return;
@@ -15076,7 +15109,7 @@ fn op_urlpattern_match_input(
     let out = serde_json::json!([
         m.protocol, m.username, m.password, m.hostname, m.port, m.pathname, m.search, m.hash,
     ]);
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &out.to_string()).into());
 }
 
 fn op_atob(
@@ -15130,7 +15163,7 @@ fn op_atob(
             }
             // atob returns a binary string (latin1)
             let s: String = bytes.iter().map(|&b| b as char).collect();
-            rv.set(v8::String::new(scope, &s).unwrap().into());
+            rv.set(v8_strings::app_text(scope, &s).into());
         }
         Err(_) => {
             let msg = v8::String::new(scope, "Invalid base64").unwrap();
@@ -15631,6 +15664,9 @@ pub struct IoContext {
     /// a service-binding dispatch or a Durable Object call gets a context of
     /// its own rather than a frame inside this one.
     sockets: Mutex<Vec<u64>>,
+    /// Upgrades this event was handed. It takes along what nobody joined, and
+    /// no object kept (`ws::unjoined`).
+    unjoined: Mutex<Vec<WsTarget>>,
     /// HTMLRewriter instances this request created. Each holds a parked
     /// parser thread; freeing them at retirement is what reclaims the
     /// thread when a transform is abandoned unread — nothing else can,
@@ -16022,6 +16058,7 @@ impl IoContext {
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
+            unjoined: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
@@ -16060,6 +16097,7 @@ impl IoContext {
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
+            unjoined: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
@@ -16119,6 +16157,7 @@ impl IoContext {
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
             sockets: Mutex::new(Vec::new()),
+            unjoined: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
@@ -16477,7 +16516,7 @@ impl IoContext {
         self.events.lock().unwrap().frames.len()
     }
 
-    /// Close every isolate-polled socket this request opened.
+    /// Close every isolate-polled socket this request opened or was handed.
     ///
     /// Draining makes the operation idempotent. The drive loop calls it when
     /// the request retires, and `drop` covers every earlier failure path.
@@ -16487,6 +16526,8 @@ impl IoContext {
         if !deferred.is_empty() {
             self.sockets.lock().unwrap().extend(deferred);
         }
+        let unjoined: Vec<WsTarget> = self.unjoined.lock().unwrap().drain(..).collect();
+        crate::ws::unjoined::release_event(&unjoined);
         let rewriters: Vec<u64> = self.rewriters.lock().unwrap().drain(..).collect();
         for id in rewriters {
             html_rewriter::free(id);
@@ -16844,7 +16885,7 @@ fn op_vfs_mkdir(
         VfsMkdirResult::Created(None) => String::new(),
         VfsMkdirResult::Error(code) => code.to_string(),
     };
-    rv.set(v8::String::new(scope, &result).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &result).into());
 }
 
 /// Return `[kind, size]`, where kind is 0 for a missing path, 1 for a
@@ -17011,7 +17052,7 @@ fn op_vfs_write_file(
         Ok(()) => String::new(),
         Err(code) => code.to_string(),
     };
-    rv.set(v8::String::new(scope, &result).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &result).into());
 }
 
 fn op_wait_until<'s>(
@@ -17393,7 +17434,7 @@ fn op_btoa(
             .collect()
     });
     let s = base64::engine::general_purpose::STANDARD.encode(bytes);
-    rv.set(v8::String::new(scope, &s).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &s).into());
 }
 
 // ---- WHATWG text decoders (encoding_rs) ----
@@ -17489,7 +17530,7 @@ fn op_text_decoder_label(
     let label = args.get(0).to_rust_string_lossy(scope);
     if let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
         let name = enc.name().to_ascii_lowercase();
-        rv.set(v8::String::new(scope, &name).unwrap().into());
+        rv.set(v8_strings::app_text(scope, &name).into());
     }
 }
 
@@ -17552,7 +17593,7 @@ fn op_text_decoder_decode(
     if !last {
         text_decoders(scope).reinsert(id, dec);
     }
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &out).into());
 }
 
 /// `$$textDecoderDecodeOnce(name, view, fatal, ignoreBOM)` -> string, for
@@ -17582,7 +17623,7 @@ fn op_text_decoder_decode_once(
         enc.new_decoder_with_bom_removal()
     };
     match run_decoder(&mut dec, &bytes, fatal, true) {
-        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
+        Ok(out) => rv.set(v8_strings::app_text(scope, &out).into()),
         Err(()) => throw_invalid_encoded_data(scope),
     }
 }
@@ -17860,11 +17901,23 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         // cannot steal another upgrade's socket; a target with no stash —
         // notably a cell target carried through — is untouched, and its
         // token stays minted for the response verifier below.
+        (
+            Some(WsTarget {
+                scope,
+                tunnel: Some(parked),
+                ..
+            }),
+            None,
+        ) => {
+            let upgrade = crate::ws::unjoined::take_tunnel(parked)
+                .ok_or_else(|| anyhow!("tunneled upgrade {parked} is gone"))?;
+            Some(HttpResponseWebSocket::Tunnel { scope, upgrade })
+        }
         (Some(target), None) => {
             let handoff = websocket::ws_take_join_handoff(target.id);
             match (handoff, target.bind) {
                 (Some(worker), Some(token))
-                    if websocket::ws_consume_bind_token(target.id, token) =>
+                    if crate::ws::unjoined::take_local(target.id, token) =>
                 {
                     Some(HttpResponseWebSocket::Worker(worker))
                 }

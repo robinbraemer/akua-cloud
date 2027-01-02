@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): operator token for the internal listener; D1 export operator-ingress marker; trusted cell RPC; marker-aware tunnel negotiation; trusted-header control strip; unguessable tunneled-upgrade park ids.
 // Copyright 2026 Deno Land Inc. All rights reserved.
 
@@ -87,6 +88,38 @@ pub(crate) const CONTROL_HEADERS: [&str; 7] = [
     TRUSTED_HEADER,
     BODY_HEADER,
 ];
+
+/// The first byte of a header value that [`text_value`] had to encode. It is no
+/// ASCII, so a peer that does not know it finds no text, never a wrong one.
+const ENCODED: u8 = 0xff;
+
+/// Any text an application chose, as a header value: the name of an object or
+/// of a method. Most are plain and cross as they are. What a header would
+/// refuse or trim crosses percent-encoded.
+fn text_value(text: &str) -> hyper::header::HeaderValue {
+    let plain = text.bytes().all(|byte| matches!(byte, b' '..=b'~')) && text.trim() == text;
+    let bytes = if plain {
+        text.as_bytes().to_vec()
+    } else {
+        let all = percent_encoding::NON_ALPHANUMERIC;
+        let encoded = percent_encoding::utf8_percent_encode(text, all);
+        let encoded = encoded.flat_map(str::bytes);
+        std::iter::once(ENCODED).chain(encoded).collect()
+    };
+    hyper::header::HeaderValue::from_bytes(&bytes).expect("visible ASCII after the marker")
+}
+
+/// The text that [`text_value`] wrote.
+fn read_text(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
+    let value = headers.get(name)?;
+    match value.as_bytes().strip_prefix(&[ENCODED]) {
+        Some(encoded) => {
+            let text = percent_encoding::percent_decode(encoded).decode_utf8();
+            text.ok().map(|text| text.into_owned())
+        }
+        None => value.to_str().ok().map(str::to_string),
+    }
+}
 
 enum TunnelKind {
     Do,
@@ -256,11 +289,7 @@ async fn serve_do(
             };
             let control = TunnelControl {
                 scope,
-                name: inner
-                    .headers()
-                    .get(NAME_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_string),
+                name: read_text(inner.headers(), NAME_HEADER),
                 request_id: inner
                     .headers()
                     .get(REQUEST_ID_HEADER)
@@ -269,6 +298,24 @@ async fn serve_do(
                 capacity_handoff: inner.headers().get(HANDOFF_HEADER).is_some(),
                 operator_ingress: honored_operator(inner.headers(), marker_aware),
             };
+            // Values decode as UTF-8 with replacement, the way the ingress
+            // does, so a valid non-ASCII value is not dropped here (#295).
+            let headers: Vec<(String, String)> = inner
+                .headers()
+                .iter()
+                .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        cello::header_bytes::header_value_to_js(value.as_bytes()),
+                    )
+                })
+                .collect();
+            // Collected above, so the object sees the request as its caller
+            // wrote it, the way a local one does.
+            if requests_websocket_upgrade(&headers) {
+                complete_handshake(inner.headers_mut());
+            }
             // A tunneled upgrade is the client's own handshake, so the
             // owner answers it directly: fastwebsockets computes the 101
             // for the client's key, and the inner connection becomes the
@@ -288,19 +335,6 @@ async fn serve_do(
                 None
             };
             let (parts, body) = inner.into_parts();
-            // Values decode as UTF-8 with replacement, the way the ingress
-            // does, so a valid non-ASCII value is not dropped here (#295).
-            let headers = parts
-                .headers
-                .iter()
-                .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
-                .map(|(name, value)| {
-                    (
-                        name.as_str().to_string(),
-                        cello::header_bytes::header_value_to_js(value.as_bytes()),
-                    )
-                })
-                .collect();
             // An absent body crosses as absence, not as the empty stream its
             // `Content-Length: 0` framing would suggest (#142). An older peer
             // never negotiated the flag, so a header of that name there is
@@ -344,9 +378,9 @@ async fn serve_do(
                 operator_ingress: control.operator_ingress,
             };
             let outcome = dispatch_forwarded_fetch(app.clone(), control.scope, fetch, body).await;
-            let (target, worker_headers) = match outcome {
+            let (websocket, worker_headers) = match outcome {
                 ForwardedFetchOutcome::Reply(reply) => return Ok(reply),
-                ForwardedFetchOutcome::WebSocket { target, headers } => (target, headers),
+                ForwardedFetchOutcome::WebSocket { websocket, headers } => (websocket, headers),
             };
             let Some((accept, upgrade)) = client_upgrade else {
                 // `dispatch_forwarded_fetch` refuses a request without
@@ -354,25 +388,17 @@ async fn serve_do(
                 // that names the upgrade but is not a valid handshake. The
                 // socket is registered with the core by now, and the refusal
                 // must release it.
-                let refusal = super::websocket::refuse_websocket_without_upgrade(
-                    &app,
-                    HttpResponseWebSocket::Cell(target),
-                )
-                .await;
+                let refusal =
+                    super::websocket::refuse_websocket_without_upgrade(&app, websocket).await;
                 return Ok(peer_response(refusal));
             };
             // The cell accepted: hand the inner stream to the same socket
             // task a local client gets, and answer with the real 101. The
             // Worker's application headers ride along; the sidecars and
             // the hop framing die here.
-            tokio::spawn(async move {
-                match upgrade.await {
-                    Ok(socket) => super::websocket::websocket_task(app, target, socket).await,
-                    Err(error) => {
-                        cello::diagnostic!("cello tunneled upgrade failed: {error}");
-                    }
-                }
-            });
+            tokio::spawn(super::websocket::run_websocket_upgrade(
+                app, upgrade, websocket,
+            ));
             let (accept_parts, _) = accept.into_parts();
             let mut answer = Response::from_parts(
                 accept_parts,
@@ -409,6 +435,23 @@ async fn serve_do(
         .serve_connection(upgraded, service)
         .with_upgrades()
         .await;
+}
+
+/// Fill in what a handshake needs beyond `Upgrade: websocket`.
+///
+/// A Worker that fetches the upgrade itself sets only that field, which is all
+/// a local object asks for. The rest belongs to this hop: the calling node
+/// takes the 101 and drops its handshake fields, so nobody checks the accept
+/// value and the key need not be random.
+fn complete_handshake(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{HeaderValue, CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION};
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers
+        .entry(SEC_WEBSOCKET_KEY)
+        .or_insert(HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="));
+    headers
+        .entry(SEC_WEBSOCKET_VERSION)
+        .or_insert(HeaderValue::from_static("13"));
 }
 
 type TunnelSender = hyper::client::conn::http1::SendRequest<TunnelBody>;
@@ -534,7 +577,7 @@ fn inner_request(
     }
     inner = inner.header(SCOPE_HEADER, control.scope.as_str());
     if let Some(name) = &control.name {
-        inner = inner.header(NAME_HEADER, name);
+        inner = inner.header(NAME_HEADER, text_value(name));
     }
     if let Some(request_id) = control.request_id {
         inner = inner.header(REQUEST_ID_HEADER, cello::js::request_id_string(request_id));
@@ -687,21 +730,12 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle, marker_aw
             else {
                 return Ok::<_, Infallible>(peer_response(malformed_scope()));
             };
-            let name = inner
-                .headers()
-                .get(NAME_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
+            let name = read_text(inner.headers(), NAME_HEADER);
             let structured = inner
                 .headers()
                 .get(hyper::header::CONTENT_TYPE)
                 .is_some_and(|value| value.as_bytes() == b"application/octet-stream");
-            let Some(method) = inner
-                .headers()
-                .get(METHOD_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-            else {
+            let Some(method) = read_text(inner.headers(), METHOD_HEADER) else {
                 return Ok::<_, Infallible>(peer_response(response(
                     StatusCode::BAD_REQUEST,
                     "RPC method header is missing",
@@ -763,10 +797,10 @@ pub(crate) async fn rpc(
                 .method("POST")
                 .uri("/")
                 .header(SCOPE_HEADER, scope)
-                .header(METHOD_HEADER, method)
+                .header(METHOD_HEADER, text_value(method))
                 .header(hyper::header::CONTENT_TYPE, content_type);
             if let Some(name) = name {
-                inner = inner.header(NAME_HEADER, name);
+                inner = inner.header(NAME_HEADER, text_value(name));
             }
             if trusted {
                 inner = inner.header(TRUSTED_HEADER, "1");
@@ -778,70 +812,24 @@ pub(crate) async fn rpc(
     .await
 }
 
-/// The owner half of a tunneled WebSocket 101, parked until the caller's own
-/// client socket finishes upgrading.
-static TUNNEL_UPGRADES: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<u64, hyper::upgrade::OnUpgrade>>,
-> = std::sync::OnceLock::new();
-pub(crate) fn park_upgrade(upgrade: hyper::upgrade::OnUpgrade) -> u64 {
-    // Unguessable park numbers: the id round-trips through caller script
-    // (WsTarget.tunnel) before `claim_upgrade`, so a sequential counter lets
-    // any script splice its own client onto another upgrade's owner half.
-    // The single-use consume at claim already defeats replay; randomness
-    // defeats guessing. Same f64-safe nonzero space as socket ids.
-    loop {
-        let id = rand::random::<u64>() & 0x1FFF_FFFF_FFFF;
-        if id == 0 {
-            continue;
-        }
-        let mut parked = TUNNEL_UPGRADES
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap();
-        if parked.contains_key(&id) {
-            continue;
-        }
-        parked.insert(id, upgrade);
-        return id;
-    }
-}
-
-fn remove_upgrade(parked: u64) -> Option<hyper::upgrade::OnUpgrade> {
-    TUNNEL_UPGRADES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .remove(&parked)
-}
-
-/// Own one parked upgrade after its numeric id returns from JavaScript.
-///
-/// The id itself releases nothing. Binding it to this value makes every early
-/// response exit and every cancelled executor task remove the stored upgrade.
-/// A successful splice consumes the same value and takes the connection once.
-pub(crate) struct TunnelUpgradeClaim {
+/// Speak to the owner's socket from this node, as the client of the handshake
+/// it answered: the caller kept the socket for itself instead of passing it to
+/// a client whose bytes [`splice`] could copy.
+pub(crate) async fn into_socket(
     upgrade: hyper::upgrade::OnUpgrade,
-}
-
-pub(crate) fn claim_upgrade(parked: u64) -> anyhow::Result<TunnelUpgradeClaim> {
-    let upgrade = remove_upgrade(parked)
-        .ok_or_else(|| anyhow::anyhow!("tunneled upgrade {parked} is gone"))?;
-    Ok(TunnelUpgradeClaim { upgrade })
-}
-
-impl TunnelUpgradeClaim {
-    fn into_upgrade(self) -> hyper::upgrade::OnUpgrade {
-        self.upgrade
-    }
+) -> anyhow::Result<fastwebsockets::WebSocket<TokioIo<hyper::upgrade::Upgraded>>> {
+    Ok(fastwebsockets::WebSocket::after_handshake(
+        TokioIo::new(upgrade.await?),
+        fastwebsockets::Role::Client,
+    ))
 }
 
 /// Splice the upgraded client socket to the tunneled owner: the hop stops
 /// dispatching WebSocket frames and copies bytes until either side closes.
-pub(crate) async fn splice<S>(client: S, parked: TunnelUpgradeClaim) -> anyhow::Result<()>
+pub(crate) async fn splice<S>(client: S, upgrade: hyper::upgrade::OnUpgrade) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let upgrade = parked.into_upgrade();
     let inner = upgrade.await?;
     let inner = TokioIo::new(inner);
     let (mut client_read, mut client_write) = tokio::io::split(client);
@@ -1148,5 +1136,26 @@ mod operator_tests {
     #[test]
     fn tunnel_protocol_stays_frozen() {
         assert_eq!(TUNNEL_PROTOCOL, "cello-tunnel");
+    }
+}
+
+#[cfg(test)]
+mod text_header_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Whatever an application calls an object, the other node reads the
+        /// same, and a node that does not know the encoding reads nothing else.
+        #[test]
+        fn any_text_crosses_in_a_header(
+            text in prop_oneof![any::<String>(), "[ -~]{0,12}", "[ \t%\u{fc}\u{ff}a\n\0]{0,6}"],
+        ) {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(NAME_HEADER, text_value(&text));
+            let old = headers[NAME_HEADER].to_str().ok().map(str::to_string);
+            prop_assert!(old.is_none_or(|old| old == text && old.trim() == old));
+            prop_assert_eq!(read_text(&headers, NAME_HEADER), Some(text));
+        }
     }
 }

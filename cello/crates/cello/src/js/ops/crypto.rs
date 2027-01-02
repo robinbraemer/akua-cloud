@@ -1874,10 +1874,10 @@ pub(super) fn op_crypto_operation(
     match crypto_operation(&operation, &input) {
         Ok(value) => {
             let json = value.to_string();
-            rv.set(v8::String::new(scope, &json).unwrap().into());
+            rv.set(v8_strings::app_text(scope, &json).into());
         }
         Err(error) => {
-            let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+            let message = v8_strings::app_text(scope, &format!("crypto: {error}"));
             let exception = v8::Exception::error(scope, message);
             scope.throw_exception(exception);
         }
@@ -2936,7 +2936,7 @@ fn op_webcrypto_aes(
     };
     let tag_size = args.get(5).uint32_value(scope).unwrap_or(16) as usize;
     let throw = |scope: &mut v8::PinScope, error: anyhow::Error| {
-        let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+        let message = v8_strings::app_text(scope, &format!("crypto: {error}"));
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     };

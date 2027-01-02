@@ -16,13 +16,13 @@ use super::*;
 use crate::worker_cache;
 
 fn throw_cache_error(scope: &mut v8::PinScope, operation: &str, error: impl std::fmt::Display) {
-    let message = v8::String::new(scope, &format!("cache.{operation}: {error}")).unwrap();
+    let message = v8_strings::app_text(scope, &format!("cache.{operation}: {error}"));
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
 fn throw_cache_type_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::app_text(scope, message);
     scope.throw_exception(v8::Exception::type_error(scope, message));
 }
 

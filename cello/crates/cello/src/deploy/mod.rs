@@ -312,7 +312,7 @@ Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
 Worker projects require `esbuild` on PATH; asset-only projects do not. Static\n\
-assets, service bindings, string vars, and deploy-time secrets (--secrets-file)\n\
+assets, service bindings, vars, and deploy-time secrets (--secrets-file)\n\
 are supported. Routes are not; use Wrangler for route configuration.\n\
 A running node polls the deployment pointer and adopts the new version in\n\
 place; nothing restarts. Never run deploy concurrently with another deploy\n\
@@ -1411,7 +1411,7 @@ fn set_secret_binding(manifest: &mut Manifest, name: &str, value: &str) -> anyho
             }
             // A deploy-time secret replaces a config var of the same name,
             // as `cello deploy --secrets-file` does.
-            "plain_text" => {
+            "plain_text" | "json" => {
                 *binding = json!({
                     "type": "secret_text",
                     "name": name,
@@ -1933,6 +1933,10 @@ impl Built {
                     )),
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
+                        "Environment Variable".to_string(),
+                    )),
+                    Some("json") => Some((
+                        format!("env.{name} (JSON)"),
                         "Environment Variable".to_string(),
                     )),
                     Some("secret_text") => {
@@ -3839,12 +3843,17 @@ async fn ensure_discard_manifest(
 /// the version id hashes the whole manifest, so bytes at one prefix can only
 /// differ on a hash collision or a legacy identity. Every writer calls this
 /// before putting objects under the version prefix.
+///
+/// Refuse a manifest that no server can read back, too. One that got active
+/// would keep every server from starting.
 pub(crate) async fn verify_version_manifest(
     bucket: &Bucket,
     prefix: &str,
     manifest: &Manifest,
     bytes: &[u8],
 ) -> anyhow::Result<bool> {
+    serde_json::from_slice::<Manifest>(bytes)
+        .context("no server could load this config: a value in it is nested too deeply")?;
     let key = format!("{prefix}/manifest.json");
     let Some((existing, _)) = bucket.get(&key).await? else {
         return Ok(false);
@@ -5408,10 +5417,7 @@ fn read_project_source(
                     );
                     continue;
                 }
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| anyhow!("var binding {name} must be a string"))?;
-                vars.insert(name.as_str(), value);
+                vars.insert(name.as_str(), value.clone());
             }
         }
         Some(_) => bail!("config `vars` must be an object"),
@@ -5435,7 +5441,7 @@ fn read_project_source(
             VarOverrides::DevVars(entries) => vars.extend(
                 entries
                     .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
+                    .map(|(name, value)| (name.as_str(), value.as_str().into())),
             ),
             VarOverrides::DotEnv(entries) => {
                 // A config var of the same name is the override the entry
@@ -5461,7 +5467,7 @@ fn read_project_source(
                         // regardless (denoland/celld#219).
                         note!("warning: skipped the dotenv entry {name:?}, which the host injects as the node identity");
                     } else {
-                        vars.insert(name, value);
+                        vars.insert(name, value.as_str().into());
                     }
                 }
             }
@@ -5501,11 +5507,20 @@ fn read_project_source(
             if !valid_binding(name) {
                 bail!("invalid var binding name: {name:?}");
             }
-            bindings.push(json!({
-                "type": "plain_text",
-                "name": name,
-                "text": value,
-            }));
+            // Wrangler's two kinds: a string as it is, any other value as the
+            // JSON it reads back as.
+            bindings.push(match value {
+                Value::String(text) => json!({
+                    "type": "plain_text",
+                    "name": name,
+                    "text": text,
+                }),
+                value => json!({
+                    "type": "json",
+                    "name": name,
+                    "json": value,
+                }),
+            });
         }
         for (name, value) in inherited_secrets {
             // A binding the config now declares owns its name: Wrangler's

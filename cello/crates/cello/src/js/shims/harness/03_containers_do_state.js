@@ -402,6 +402,9 @@ class DurableObjectState {
     __primDefineProp(this, "_aborted", {
       value: false, enumerable: false, configurable: true, writable: true,
     });
+    __primDefineProp(this, "_constructed", {
+      value: undefined, enumerable: false, configurable: true, writable: true,
+    });
     __primDefineProp(this, "_gate", {
       value: Promise.resolve(),
       enumerable: false, configurable: true, writable: true,
@@ -908,6 +911,8 @@ class DurableObjectState {
   }
   abort(reason) {
     if (this._aborted) return;
+    // It would stop the object that took this one's place.
+    __assertObjectCurrent(this, "ActorCacheInterface");
     this._aborted = true;
     this.#reconcileOpenSections(reason);
     // The abort terminates the calling event, so the close each facet
@@ -1101,7 +1106,13 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    inst = new cls(state, __cell.env);
+    // Only the instance below is the object: a constructor that threw left
+    // none, and its state reads as one that was replaced.
+    try {
+      inst = new cls(state, __cell.env);
+    } finally {
+      state._constructed = true;
+    }
     Object.defineProperty(inst, "__celloState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
     // DurableObject` unless the js_rpc compat flag is on. Decided

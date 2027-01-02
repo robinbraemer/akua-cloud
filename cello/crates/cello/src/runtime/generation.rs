@@ -100,10 +100,10 @@ pub fn poll_interval() -> std::time::Duration {
     std::time::Duration::from_secs(seconds)
 }
 
-/// How long a resident cell may keep running a superseded generation after
-/// the node adopts a new one, before its swap is forced: its activity
-/// cancelled and its regular WebSockets closed with 1012. Zero forces every
-/// resident cell at the flip, which is what a Cloudflare deployment does.
+/// How long a resident cell may finish its work on a superseded generation
+/// after the node adopts a new one, before its swap is forced and the work
+/// cancelled. Its regular WebSockets close with 1012 as soon as that work is
+/// done. Zero forces every resident cell at the flip.
 /// `CELLO_DEPLOY_MAX_AGE_S`, default 60.
 pub fn max_age() -> std::time::Duration {
     // Not `positive_or`: zero is meaningful here.

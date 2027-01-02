@@ -556,13 +556,22 @@ const __rpcStreamFinalizer = new FinalizationRegistry((meta) => {
     __disposeStub(meta);
   } catch {}
 });
+// Tie a received stream to its handle. An object outlives its calls, and it
+// may keep a stream from one to read it in a later one.
+const __holdStream = (stream, meta) => {
+  meta.wrapper = new WeakRef(stream);
+  meta.kept = __currentActorScope() !== "";
+  __rpcStreamFinalizer.register(stream, meta);
+};
 // Whether an automatic disposal (param disposal, context end, drive
-// end) must spare this handle: a received stream whose wrapper is
-// still locked to a live reader. Anything else -- stubs, unlocked or
-// collected wrappers -- disposes as before, so a dropped stream still
-// frees its hold promptly at request end.
-const __streamHeld = (meta) =>
-  meta.wrapper !== undefined && meta.wrapper.deref()?.locked === true;
+// end) must spare this handle: a received stream that an object can still
+// reach, or one that is locked to a live reader. Anything else -- stubs,
+// collected wrappers, a stream a Worker never read -- is disposed, so a
+// dropped stream still frees its hold promptly at request end.
+const __streamHeld = (meta) => {
+  const stream = meta.wrapper?.deref();
+  return stream !== undefined && (meta.kept || stream.locked);
+};
 const __readableBridge = (reader) => {
   const bridge = {
     done: false,
@@ -743,15 +752,14 @@ const __exportUpload = (v) => {
         __upload_fail(id);
       } catch {}
     } finally {
+      // The reader keeps its lock: a stream that was sent is gone, and a
+      // second send must fail instead of arriving empty.
       pumps.delete(pump);
       if (!clean) {
         try {
           await reader.cancel();
         } catch {}
       }
-      try {
-        reader.releaseLock();
-      } catch {}
     }
   })();
   return id;
@@ -1458,8 +1466,7 @@ const __reviveStream = (marker, id, readable, handles) => {
         });
     __rpcStreamMeta.set(stream, meta);
     if (rctx !== undefined) {
-      meta.wrapper = new WeakRef(stream);
-      __rpcStreamFinalizer.register(stream, meta);
+      __holdStream(stream, meta);
     }
     return stream;
   }
@@ -1469,7 +1476,7 @@ const __reviveStream = (marker, id, readable, handles) => {
   // closed as foreign, as before.
   if (marker.h === 2 && readable) {
     // A revive after its invocation ended cancels the channel (the
-    // sender's pump stops) and arrives disposed, reading EOF. A live
+    // sender's pump stops) and arrives disposed, reading an error. A live
     // revive records this isolate as the holder for the retirement
     // backstop, and holds the channel past its call while a reader is
     // live; a finished read drops it at once, a dropped wrapper when
@@ -1513,8 +1520,7 @@ const __reviveStream = (marker, id, readable, handles) => {
     }, { highWaterMark: 0 });
     __rpcStreamMeta.set(stream, meta);
     if (rctx !== undefined) {
-      meta.wrapper = new WeakRef(stream);
-      __rpcStreamFinalizer.register(stream, meta);
+      __holdStream(stream, meta);
     }
     return stream;
   }
@@ -1561,8 +1567,7 @@ const __reviveStream = (marker, id, readable, handles) => {
           .finally(() => __disposeStub(meta)),
       });
   __rpcStreamMeta.set(stream, meta);
-  meta.wrapper = new WeakRef(stream);
-  __rpcStreamFinalizer.register(stream, meta);
+  __holdStream(stream, meta);
   return stream;
 };
 const __reviveSignal = (marker, id) => {

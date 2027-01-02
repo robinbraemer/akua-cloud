@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 use std::future::Future;
 
 // One direction of a WebSocket pipe: frames read from one socket's output
@@ -281,10 +282,11 @@ where
                             return (end, from);
                         }
                     }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        return (PipeDirectionEnd::Retired, from);
-                    }
+                    // A sender that goes away after its close changes
+                    // nothing: a request that ends queues the close and
+                    // drops its socket in one step, and the close still
+                    // stands behind the frames that wait.
+                    Err(_) => break,
                 }
             }
             // Reserve the head with a progress bound: each forwarded frame
@@ -521,6 +523,61 @@ mod tests {
             let terminal = rx.recv().await.expect("terminal");
             if !matches!(terminal, WsPull::Close(1000, _, _, _)) {
                 panic!("the close follows the data");
+            }
+        });
+    }
+
+    /// A request that ends queues a close and drops the sender. Wherever the
+    /// two land while earlier frames still cross, every frame arrives in
+    /// order and the direction ends with that close.
+    #[test]
+    fn a_close_outlives_its_sender() {
+        async fn steps(count: usize) {
+            for _ in 0..count {
+                tokio::task::yield_now().await;
+            }
+        }
+        let runtime = crate::asyncrt::shared_test_runtime();
+        runtime.block_on(async {
+            for frames in 0..4_usize {
+                for case in 0..4_usize.pow(4) {
+                    let [between, before_close, before_drop, sending] =
+                        [0, 1, 2, 3].map(|digit| case / 4_usize.pow(digit) % 4);
+                    let (tx, from) = tokio::sync::mpsc::unbounded_channel();
+                    let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+                    let arrived = std::cell::RefCell::new(Vec::new());
+                    let pipe = forward_pipe_direction(
+                        from,
+                        |frame| async {
+                            steps(sending).await;
+                            if let WsOut::Text(text) = frame {
+                                arrived.borrow_mut().push(text);
+                            }
+                            PipeSendOutcome::Sent
+                        },
+                        shutdown,
+                        WsPipeBudget::new(ISOLATE_PIPE_MAX_STAGED_BYTES),
+                    );
+                    let request = async {
+                        for index in 0..frames {
+                            tx.send(WsOut::Text(index.to_string())).expect("send");
+                            steps(between).await;
+                        }
+                        steps(before_close).await;
+                        tx.send(WsOut::Close(1001, "request ended".into()))
+                            .expect("close");
+                        steps(before_drop).await;
+                        drop(tx);
+                    };
+                    let ((end, _from), ()) = tokio::join!(pipe, request);
+                    let at = format!("{frames} frames, steps {case}");
+                    assert!(
+                        matches!(end, PipeDirectionEnd::Close(1001, _)),
+                        "{at}: {end:?}"
+                    );
+                    let sent: Vec<String> = (0..frames).map(|index| index.to_string()).collect();
+                    assert_eq!(*arrived.borrow(), sent, "{at}");
+                }
             }
         });
     }

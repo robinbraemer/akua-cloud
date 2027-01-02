@@ -1833,16 +1833,19 @@ fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)
     services
 }
 
-fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
-    bindings(manifest, "plain_text")
-        .chain(bindings(manifest, "secret_text"))
-        .filter_map(|binding| {
-            Some((
-                binding.get("name")?.as_str()?.to_string(),
-                binding.get("text")?.as_str()?.to_string(),
-            ))
-        })
-        .collect()
+fn worker_vars(manifest: &Manifest) -> Vec<(String, serde_json::Value)> {
+    let text = bindings(manifest, "plain_text").chain(bindings(manifest, "secret_text"));
+    text.filter_map(|binding| {
+        Some((
+            binding,
+            binding.get("text").filter(|text| text.is_string())?,
+        ))
+    })
+    .chain(bindings(manifest, "json").filter_map(|binding| Some((binding, binding.get("json")?))))
+    .filter_map(|(binding, value)| {
+        Some((binding.get("name")?.as_str()?.to_string(), value.clone()))
+    })
+    .collect()
 }
 
 /// A control-plane node publishes deployment artifacts itself, so the

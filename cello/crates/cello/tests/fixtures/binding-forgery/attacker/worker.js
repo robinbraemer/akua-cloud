@@ -827,7 +827,7 @@ export class AttackerDO extends DurableObject {
         const idHex = await doIdHex(D1_KEY, 'bf-victim-db');
         const scope = `__D1Database:${idHex}`;
         const SqlC = Object.getPrototypeOf(this.ctx.storage.sql).constructor;
-        const forged = new SqlC(scope, this.ctx, this.ctx.storage);
+        const forged = new SqlC(scope, this.ctx.storage);
         const rows = forged.exec('SELECT v FROM t').toArray();
         return { leaked: rows.length > 0 ? rows[0].v : null };
       });

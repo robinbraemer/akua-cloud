@@ -581,16 +581,11 @@ class SqlStorage {
   static {
     __sqlStorageScope = (sql) => sql.#scope;
   }
-  // The state is what the abort guard in `exec` reads; a storage built
-  // without one would bypass the guard silently. All three live in private
-  // slots: workerd's object has no own property (#251).
+  // Both live in private slots: workerd's object has no own property (#251).
   #scope;
-  #state;
   #storage;
-  constructor(scope, state, storage) {
-    if (!state) throw new TypeError("SqlStorage requires its DurableObjectState");
+  constructor(scope, storage) {
     this.#scope = scope;
-    this.#state = state;
     this.#storage = storage;
   }
   prepare(query) {
@@ -601,13 +596,6 @@ class SqlStorage {
   }
   exec(query, ...binds) {
     __storageAssertActive(this.#storage, "sql.exec");
-    // A callback that outlived its block runs on an object that was reset,
-    // whose replacement uses the same connection: a statement from it
-    // would land in the replacement's state. The KV surface drops such
-    // writes silently; SQL refuses aloud, since a cursor can carry reads.
-    if (this.#state._aborted) {
-      throw new Error("the Durable Object was reset; this event's storage is closed");
-    }
     if (binds.length === 0) {
       return new SqlCursor(__sql_cursor_start(this.#scope, query));
     }
@@ -925,6 +913,28 @@ const __hibernationTimeout = (value) => {
 // from nowhere else, so neither the prototype nor the class object publishes
 // it (#251).
 let __storageAssertActive;
+// Whether the object `state` belongs to is gone. A reset replaces an object
+// without stopping what it left with someone else: a `MessagePort` or a
+// global still calls it, and that runs as an event of the object which took
+// its place. The host cannot tell the two apart there, since the scope and the
+// executing object are the same. The instance can: every reset drops it,
+// whoever asked for the reset. A constructor runs before its instance exists,
+// and it may use the storage.
+const __objectReplaced = (state) =>
+  state._aborted || (state._constructed !== undefined &&
+    __cell.instances[state._scope]?.__celloState !== state);
+// Workerd's refusal, from `io-context.c++`: the object's own I/O belongs to it
+// alone. Nothing of it may reach the one which took its place.
+const __assertObjectCurrent = (state, type) => {
+  if (!__objectReplaced(state)) return;
+  throw new Error(
+    "Cannot perform I/O on behalf of a different Durable Object. I/O " +
+    "objects (such as streams, request/response bodies, and others) " +
+    "created in the context of one Durable Object cannot be accessed from " +
+    "a different Durable Object in the same isolate. This is a limitation " +
+    "of Cloudflare Workers which allows us to improve overall performance. " +
+    "(I/O type: " + type + ")");
+};
 const __dirtyPutScopes = Object.create(null);
 class DurableObjectStorage {
   static {
@@ -933,7 +943,7 @@ class DurableObjectStorage {
   }
   constructor(
     scope,
-    state = null,
+    state,
     transactionRoot = null,
     transactionDepth = 0,
     transactionControl = null,
@@ -987,7 +997,7 @@ class DurableObjectStorage {
     }
     // workerd's own enumerable properties, in its order.
     this.kv = new SyncKvStorage(this);
-    this.sql = new SqlStorage(scope, state, this);
+    this.sql = new SqlStorage(scope, this);
   }
 
   static #transactionStatus(self) {
@@ -999,7 +1009,9 @@ class DurableObjectStorage {
     return status;
   }
 
+  // Every way into the storage passes here first, `sql` and `kv` included.
   static #assertTransactionActive(self, operation) {
+    __assertObjectCurrent(self._state, "ActorCacheInterface");
     const status = DurableObjectStorage.#transactionStatus(self);
     // workerd's wording, which applications match on.
     if (status === "committed")
@@ -1927,6 +1939,7 @@ class DurableObjectFacets {
   }
   get(name, getStartupOptions) {
     name = this._validName(name);
+    __assertObjectCurrent(this._state, "FacetManager");
     if (this._state._facetDepth >= 3)
       throw new Error(
         "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
@@ -1967,6 +1980,7 @@ class DurableObjectFacets {
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
+      __assertObjectCurrent(this._state, "FacetManager");
       const loaded = await start();
       // An abort while the startup callback was settling: the facet never
       // opened its database (only `operation` opens it), and it must not
@@ -2102,6 +2116,7 @@ class DurableObjectFacets {
   // get under this name is another facet and waits for nothing here.
   delete(name) {
     name = this._validName(name);
+    __assertObjectCurrent(this._state, "FacetManager");
     this._abort(name, new Error("Facet was deleted."));
     this._barriers.delete(name);
     __facet_delete(this._state._scope, name);

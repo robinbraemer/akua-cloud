@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 static SHARED_RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
 static BLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[path = "staged_activation/every_order.rs"]
+mod every_order;
+
 fn rt() -> &'static tokio::runtime::Runtime {
     SHARED_RT.get_or_init(|| {
         let rt = tokio::runtime::Builder::new_multi_thread()

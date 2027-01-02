@@ -2368,7 +2368,7 @@ impl RuntimeManager {
     /// A loaded Worker's isolate stays alive while its root's record holds
     /// it. Any other facet runs in the root's own isolate, which the root's
     /// residency pins. A facet that closed in either place is refused by the
-    /// event's own first turn (`facet_socket_refusal`).
+    /// event's own first turn (`socket_refusal`).
     async fn facet_event<T>(
         &self,
         scope: &str,
@@ -4739,6 +4739,94 @@ export default { fetch() { return new Response('ok'); } };
             saw_handle,
             "the startup observation must find the starting handle"
         );
+    }
+
+    /// The next runtime waits for what this one left, so every way to stop a
+    /// cell passes on what its isolate measured. A stop that found no isolate
+    /// measured nothing, and says so.
+    #[test]
+    fn every_way_to_stop_a_cell_reports_what_it_left() {
+        use cello_logic::Written;
+        ensure_v8();
+        let runtime = crate::asyncrt::shared_test_runtime();
+        let dir = tempfile::tempdir().expect("test data dir");
+        let config = test_worker_config();
+        let pool = Arc::new(crate::pool::Pool::new(
+            pool_limits(),
+            admission_wait(),
+            Box::new({
+                let config = config.clone();
+                move || Worker::load_config(config.clone())
+            }),
+        ));
+        let manager = {
+            let _guard = runtime.enter();
+            RuntimeManager::start(
+                test_generation(pool, Some(config)),
+                RuntimeOptions {
+                    data_dir: dir.path().join("data"),
+                    replication: None,
+                    wake: None,
+                    alarm_observer: Arc::new(|_, _, _| {}),
+                    node: "n0".into(),
+                    region: "test".into(),
+                    bucket: None,
+                },
+            )
+            .expect("test manager starts")
+        };
+        runtime.block_on(async {
+            for (way, writes) in (0..3).flat_map(|way| [(way, false), (way, true)]) {
+                let cell = format!("ProbeDO:left-{way}-{writes}");
+                let database = manager.db_path(&cell, 1);
+                std::fs::create_dir_all(database.parent().expect("a parent dir"))
+                    .expect("cell storage dir");
+                manager
+                    .start_cell(cell.clone(), 1, true)
+                    .await
+                    .expect("the cell starts");
+                let slot = {
+                    let cells = manager.cells.lock().expect("cell registry poisoned");
+                    let resident = [&cells.starting, &cells.published]
+                        .into_iter()
+                        .find_map(|residents| residents.get(&cell));
+                    resident.expect("resident").residency.slot().clone()
+                };
+                slot.turn_cell(&cell, |worker| {
+                    worker.with_cells_for_test(|| {
+                        crate::storage::event_start_position(&cell).expect("open");
+                        if writes {
+                            crate::storage::sql_exec(&cell, "CREATE TABLE t (a)", &[])
+                                .expect("write");
+                        }
+                    })
+                })
+                .await;
+                let stop = async |left: &LeftBehind| match way {
+                    0 => manager.swap_out_cell(&cell, 1, left).await,
+                    1 => manager.park_cell(&cell, 1, left).await,
+                    _ => {
+                        manager
+                            .stop_cell(&cell, 1, StopMode::CloseInPlace, left)
+                            .await
+                    }
+                };
+                let left = LeftBehind::default();
+                stop(&left).await.expect("stops");
+                let written = left.written();
+                assert!(
+                    if writes {
+                        matches!(written, Written::UpTo(_))
+                    } else {
+                        written == Written::Nothing
+                    },
+                    "way {way}, writes {writes}: {written:?}"
+                );
+                let left = LeftBehind::default();
+                stop(&left).await.expect("nothing to stop");
+                assert_eq!(left.written(), Written::Unknown, "way {way}, again");
+            }
+        });
     }
 
     /// A committed write can advance the cached alarm position without

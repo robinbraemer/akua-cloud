@@ -105,9 +105,8 @@ pub type HttpChunkStream =
 pub struct WsTarget {
     pub id: u64,
     pub scope: String,
-    /// A parked tunneled 101 on the calling node (`peer_tunnel::splice`).
-    /// The id is meaningful only in the process that parked it, but it must
-    /// survive the isolate round trip, so it serializes.
+    /// The number of a parked [`HttpResponseWebSocket::Tunnel`], for the time
+    /// its caller's JavaScript holds it (`ws::unjoined`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<u64>,
     /// The single-use token that proves the holder may join this target:
@@ -121,6 +120,12 @@ pub struct WsTarget {
 pub enum HttpResponseWebSocket {
     Cell(WsTarget),
     Worker(WorkerWebSocket),
+    /// The caller's side of an upgrade that the object `scope` answered on
+    /// another node. Dropping it closes the connection.
+    Tunnel {
+        scope: String,
+        upgrade: hyper::upgrade::OnUpgrade,
+    },
 }
 
 pub struct HttpResponse {
@@ -686,7 +691,9 @@ pub struct WorkerConfigOptions {
     pub version: String,
     /// `limits`: `cpu_ms` and `subrequests` from the deployed config.
     pub invocation_limits: Option<crate::WorkerInvocationLimits>,
-    pub vars: Vec<(String, String)>,
+    /// `vars` and secrets. A string is itself; any other value is parsed
+    /// into the isolate from its JSON.
+    pub vars: Vec<(String, serde_json::Value)>,
     pub node: String,
     pub modules: Vec<(String, ModuleSource)>,
     pub compat: Compat,

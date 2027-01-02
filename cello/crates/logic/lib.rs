@@ -2099,7 +2099,7 @@ impl State {
     pub fn is_hibernatable(&self, id: &str) -> bool {
         self.cells
             .get(id)
-            .is_some_and(|cell| matches!(cell.phase, Phase::Resident { .. }))
+            .is_some_and(|cell| matches!(cell.phase, Phase::Resident { .. }) && !cell.swapping)
             && !self.is_active(id)
     }
 
@@ -2408,6 +2408,10 @@ impl State {
             } else {
                 self.activation_permits.insert(id.clone());
                 self.begin_cold_route(&id, &mut cell, start, effects);
+                // A node that leaves refuses it, and then it starts nothing.
+                if !phase_holds_activation(&cell.phase) {
+                    self.activation_permits.remove(&id);
+                }
             }
             self.cells.insert(id, cell);
         }
@@ -4102,9 +4106,12 @@ impl State {
         // its events wait for the restarted one like any request. Run here,
         // they kept a swapping cell busy past its single forced cancel, and a
         // gate one of them raised then waited for the swap that waited for it.
+        // After that cancel no socket's event runs here any more, as with a gate:
+        // nothing would cut off what it begins.
         let held_resident = self.node_authoritative()
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
+                    && !cell.swap_cancelled
                     && cell
                         .websockets
                         .get(&websocket)
@@ -5723,6 +5730,8 @@ impl State {
         if completing_resume {
             self.settle_local_resume(&id);
         }
+        // A cell that restarted with nothing to do can make room now.
+        self.shed_one(effects);
     }
 
     /// A release either published the cell as unowned or did not. Ownership
@@ -6165,20 +6174,26 @@ impl State {
     }
 
     /// Whether a swap can stop this cell's runtime now without cutting work
-    /// short: no request running, no output withheld by the gate, no alarm
-    /// handler in flight, and no regular or outbound socket, which cannot
-    /// outlive the isolate. The input gate is not consulted; a
+    /// short: no work, and no regular or outbound socket, which cannot outlive
+    /// the isolate.
+    fn swap_safe_point(&self, id: &str) -> bool {
+        self.swap_work_done(id)
+            && self.cells.get(id).is_some_and(|cell| {
+                cell.websockets
+                    .values()
+                    .all(|kind| matches!(kind, WebSocketKind::Hibernatable))
+            })
+    }
+
+    /// No request running, no output withheld by the gate, and no alarm
+    /// handler in flight. The input gate is not consulted; a
     /// `blockConcurrencyWhile` holder is a running request or alarm, so it is
     /// covered by those.
-    fn swap_safe_point(&self, id: &str) -> bool {
+    fn swap_work_done(&self, id: &str) -> bool {
         let Some(cell) = self.cells.get(id) else {
             return false;
         };
         !self.active_cells.contains_key(id)
-            && !cell
-                .websockets
-                .values()
-                .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
             && !matches!(cell.alarm, Some(AlarmState::Firing { .. }))
             && !self.cell_has_open_barrier(id)
     }
@@ -6194,11 +6209,14 @@ impl State {
     /// cell stops with `StopCause::Swap`, and `runtime_stopped` starts it
     /// again on the current generation at the same epoch.
     ///
-    /// A cell that never reaches a safe point — a regular WebSocket, an
-    /// endless request — is forced once the maximum age has passed, or at
-    /// once when its class is eager or the application reset it: its activity
-    /// is cancelled, which is what a Cloudflare deployment does to every
-    /// object unconditionally. The hibernatable sockets survive either way.
+    /// Work ends by itself and is waited for. A regular WebSocket does not, and
+    /// the cell answers nobody meanwhile, so once the work is done its sockets
+    /// disconnect, as they do on Cloudflare when the new code applies.
+    ///
+    /// A cell that never reaches a safe point — an endless request — is forced
+    /// once the maximum age has passed, or at once when its class is eager or
+    /// the application reset it: its activity is cancelled. The hibernatable
+    /// sockets survive either way.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
         // Before any announcement only a marked restart is stale.
         if self.draining || self.fenced || !self.node_authoritative() {
@@ -6241,13 +6259,15 @@ impl State {
             .collect();
         for id in nominated {
             if !self.swap_safe_point(&id) {
+                let only_sockets = self.swap_work_done(&id);
                 let eager = self.swap_is_eager(&id);
                 let cell = self.cells.get(&id).expect("nominated cell listed above");
                 let alarm = match cell.alarm {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
                 };
-                if !(forced_by_age || eager || cell.restart_now) || cell.swap_cancelled {
+                let force = (forced_by_age || eager || cell.restart_now) && !cell.swap_cancelled;
+                if !(force || only_sockets) {
                     continue;
                 }
                 let requests = self
@@ -6259,21 +6279,26 @@ impl State {
                     .cells
                     .get_mut(&id)
                     .expect("nominated cell listed above");
-                cell.swap_cancelled = true;
+                cell.swap_cancelled |= !only_sockets;
+                // The order takes them from the cell, so nothing asks for them
+                // again. This runs after every event, and the news of each one
+                // that closed is an event: a cell with a thousand sockets had
+                // half a million closed, and the node lost its lease meanwhile.
                 let websockets = cell
                     .websockets
-                    .iter()
-                    .filter(|(_, kind)| !matches!(kind, WebSocketKind::Hibernatable))
-                    .map(|(websocket, _)| *websocket)
+                    .extract_if(.., |_, kind| !matches!(kind, WebSocketKind::Hibernatable))
+                    .map(|(websocket, _)| websocket)
                     .collect();
                 effects.push(Effect::CancelCellActivity {
-                    cell: id,
+                    cell: id.clone(),
                     requests,
                     websockets,
                     alarm,
                     keep_hibernatable: true,
                 });
-                continue;
+                if !only_sockets {
+                    continue;
+                }
             }
             let op = self.cell_op(&id);
             let cell = self
@@ -6928,6 +6953,12 @@ impl State {
         }
         if self.is_active(id) {
             return Err(EvictRefusal::CellActive);
+        }
+        // Its next isolate comes first. An eviction ended the swap, and the next
+        // request called the eviction off: the old isolate served on, although
+        // its work was cut off, and nobody remembered that it had to go.
+        if cell.swapping {
+            return Err(EvictRefusal::CellTransitioning);
         }
         let (epoch, parked) = match cell.phase {
             Phase::Resident { epoch } => (epoch, false),
@@ -7749,6 +7780,22 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         if self.fenced {
+            return;
+        }
+        // The runtime that opened it may be stopping already: its news of the
+        // socket was still under way. Nothing would serve the transport.
+        let stopped = kind != WebSocketKind::Hibernatable
+            && self.cells.get(id).is_some_and(|cell| {
+                !matches!(
+                    cell.phase,
+                    Phase::Resident { .. } | Phase::EnsuringDurability { parked: false, .. }
+                )
+            });
+        if stopped {
+            effects.push(Effect::CloseWebSocket {
+                cell: id.to_string(),
+                websocket,
+            });
             return;
         }
         // A quiescing cell is leaving this node, and a socket accepted now

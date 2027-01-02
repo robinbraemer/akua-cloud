@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Property-key strings the host builds from a literal, made once at compile
@@ -74,4 +75,42 @@ pub(super) fn source<'s>(
     constant: &'static v8::OneByteConst,
 ) -> v8::Local<'s, v8::String> {
     v8::String::new_from_onebyte_const(scope, constant).expect("static JavaScript source")
+}
+
+/// Text an app made or can make grow. V8 holds no string longer than 2^29 - 24
+/// characters. The app then gets the `RangeError` its own JavaScript would
+/// throw, and never sees the empty string returned here.
+pub(crate) fn app_text<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: &str,
+) -> v8::Local<'s, v8::String> {
+    if let Some(text) = v8::String::new(scope, text) {
+        return text;
+    }
+    let message = v8::String::new(scope, "Invalid string length").unwrap();
+    let exception = v8::Exception::range_error(scope, message);
+    scope.throw_exception(exception);
+    v8::String::empty(scope)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_text_longer_than_v8_holds_is_an_error_of_the_app() {
+        crate::runtime::init_v8();
+        // V8 refuses it by its length alone, before it reads the zero pages.
+        let long = String::from_utf8(vec![0; 1 << 29]).expect("zeros are text");
+        let isolate = &mut v8::Isolate::new(Default::default());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let caught = std::pin::pin!(v8::TryCatch::new(scope));
+        let caught = &mut caught.init();
+        assert_eq!(super::app_text(caught, &long).length(), 0);
+        let error = caught.exception().expect("a thrown error");
+        assert_eq!(
+            error.to_rust_string_lossy(caught),
+            "RangeError: Invalid string length"
+        );
+    }
 }

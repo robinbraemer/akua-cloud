@@ -1319,6 +1319,36 @@ fn a_reset_drops_a_stopping_cell_s_sockets() {
     shell.state.validate().expect("state invariant");
 }
 
+/// A handler accepts a socket and its runtime is stopped at once, for its CPU
+/// limit say. The news of the socket arrives after the stop began. The cell used
+/// to take it: a stopping cell held a live transport and `validate` failed.
+#[test]
+fn a_stopping_cell_takes_no_late_socket() {
+    for kind in [WebSocketKind::Regular, WebSocketKind::Outbound] {
+        let mut shell = Shell::new(4, |effect| {
+            matches!(
+                effect,
+                Effect::StopRuntime { .. } | Effect::CloseWebSocket { .. }
+            )
+        });
+        shell.start();
+        shell.serve(1, "a");
+        shell.send(Event::RestartRuntime {
+            cell: "a".into(),
+            now: true,
+        });
+        let effects = shell.send(Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket: 7,
+            kind,
+        });
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::CloseWebSocket { websocket: 7, .. })));
+        shell.state.validate().expect("state invariant");
+    }
+}
+
 /// A hibernatable socket's event reaches a quiescing cell. It used to run
 /// locally, keeping a swapping cell busy past its single forced cancel
 /// until a gate it raised waited for the swap that waited for it: the
@@ -2862,74 +2892,121 @@ fn a_reset_does_not_wait_for_a_running_request() {
     );
 }
 
-/// A runtime can leave writes that no output names, for example those a handler
-/// made after its answer. The next runtime reads them, so what it answers waits
-/// for a proof, although it wrote nothing. An eviction that failed or was called
-/// off leaves the database open just as a restart does. After a runtime that
-/// wrote nothing, nobody waits.
-#[test]
-fn a_reader_after_a_restart_waits_for_what_the_last_runtime_left_unproven() {
-    let all = [Written::Nothing, Written::UpTo(7), Written::Unknown];
-    for (why, written) in (0..4).flat_map(|why| all.map(|written| (why, written))) {
-        let mut shell = Shell::new(2, |effect| {
+/// One read of "c". True if it is answered without a proof, and a proof always
+/// answers it.
+fn read_needs_no_proof(shell: &mut Shell, request: u64) -> bool {
+    let now_mono_ms = MONO_MS + 2_000;
+    shell.send(Event::RequestAt {
+        request,
+        cell: "c".into(),
+        now_mono_ms,
+    });
+    let released = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(effect, Effect::Release { request: r, result: Ok(()), .. } if *r == request)
+        })
+    };
+    let effects = shell.send(Event::OutputAt {
+        request,
+        channel: Channel::Response,
+        position: None,
+        observed: None,
+        epoch: None,
+        now_mono_ms,
+    });
+    let at_once = released(&effects);
+    if let Some(Effect::AwaitDurable { op, position, .. }) = shell.held.pop() {
+        let effects = shell.send(Event::DurableReached {
+            op,
+            result: Ok(position),
+            source: cello_logic::ProofSource::Fleet,
+        });
+        assert!(released(&effects), "{effects:?}");
+    }
+    shell.send(Event::ActivityFinished { request });
+    at_once
+}
+
+/// A node with "c" resident, whose stops and proofs wait for the test.
+fn shell_that_stops_by_hand() -> Shell {
+    let mut config = config(2);
+    config.ownership_on_evict = OwnershipOnEvict::Sticky;
+    config.idle_isolate_ms = Some(1_000);
+    let mut shell = Shell::with_config(
+        |effect| {
             matches!(
                 effect,
                 Effect::AwaitDurable { .. } | Effect::StopRuntime { .. }
             )
-        });
-        shell.start();
-        shell.serve(1, "c");
+        },
+        config,
+    );
+    shell.start();
+    shell.serve(1, "c");
+    shell
+}
+
+/// The stop that `event` asks for.
+fn stop_of(shell: &mut Shell, event: Event) -> u64 {
+    shell.send(event);
+    let Some(Effect::StopRuntime { op, .. }) = shell.held.pop() else {
+        panic!("expected the stop: {:?}", shell.held);
+    };
+    op
+}
+
+/// A runtime can leave writes that no output names, for example those a handler
+/// made after its answer. The next runtime reads them, so what it answers waits
+/// for a proof, although it wrote nothing. An eviction that failed or was called
+/// off leaves the database open just as a restart does, and so does a cell that
+/// only lost its idle isolate. After a runtime that wrote nothing, nobody waits.
+#[test]
+fn a_reader_after_a_restart_waits_for_what_the_last_runtime_left_unproven() {
+    let all = [Written::Nothing, Written::UpTo(7), Written::Unknown];
+    for (why, written) in (0..5).flat_map(|why| all.map(|written| (why, written))) {
+        let mut shell = shell_that_stops_by_hand();
         let cell = "c".into();
-        shell.send(match why {
+        let stop = match why {
             0 | 1 => Event::RestartRuntime {
                 cell,
                 now: why == 0,
             },
-            _ => Event::Evict { cell },
-        });
-        let Some(Effect::StopRuntime { op, .. }) = shell.held.pop() else {
-            panic!("expected the stop: {:?}", shell.held);
+            2 | 3 => Event::Evict { cell },
+            _ => Event::LoadSampled {
+                load: zero_load(1),
+                now_mono_ms: MONO_MS + 1_500,
+            },
         };
+        let op = stop_of(&mut shell, stop);
         shell.send(match why {
-            0 | 1 => Event::RuntimeStopped { op, written },
             2 => Event::RuntimeStopFailed { op, written },
-            _ => Event::RuntimeStopCancelled { op, written },
+            3 => Event::RuntimeStopCancelled { op, written },
+            _ => Event::RuntimeStopped { op, written },
         });
-        let mut read = |request| {
-            shell.send(Event::RequestAt {
-                request,
-                cell: "c".into(),
-                now_mono_ms: MONO_MS,
-            });
-            let released = |effects: &[Effect]| {
-                effects.iter().any(|effect| {
-                    matches!(effect, Effect::Release { request: r, result: Ok(()), .. } if *r == request)
-                })
-            };
-            let effects = shell.send(Event::OutputAt {
-                request,
-                channel: Channel::Response,
-                position: None,
-                observed: None,
-                epoch: None,
-                now_mono_ms: MONO_MS,
-            });
-            let at_once = released(&effects);
-            if let Some(Effect::AwaitDurable { op, position, .. }) = shell.held.pop() {
-                let effects = shell.send(Event::DurableReached {
-                    op,
-                    result: Ok(position),
-                    source: cello_logic::ProofSource::Fleet,
-                });
-                assert!(released(&effects), "{effects:?}");
-            }
-            shell.send(Event::ActivityFinished { request });
-            at_once
-        };
         let nothing = written == Written::Nothing;
-        assert_eq!(read(2), nothing, "the first one, {why}, {written:?}");
-        assert!(read(3), "one proof is enough");
+        let at_once = read_needs_no_proof(&mut shell, 2);
+        assert_eq!(at_once, nothing, "the first one, {why}, {written:?}");
+        assert!(
+            read_needs_no_proof(&mut shell, 3),
+            "one proof is enough, {why}, {written:?}"
+        );
         shell.state.validate().expect("state invariant");
+    }
+}
+
+/// Two deploys with no reader between them: the second runtime wrote nothing,
+/// and what the first left is still unproven.
+#[test]
+fn a_runtime_that_wrote_nothing_does_not_settle_what_the_one_before_it_left() {
+    for written in [Written::UpTo(7), Written::Unknown] {
+        let mut shell = shell_that_stops_by_hand();
+        for written in [written, Written::Nothing] {
+            let cell = "c".into();
+            let op = stop_of(&mut shell, Event::RestartRuntime { cell, now: false });
+            shell.send(Event::RuntimeStopped { op, written });
+        }
+        assert!(!read_needs_no_proof(&mut shell, 2), "{written:?}");
+        assert!(read_needs_no_proof(&mut shell, 3), "one proof is enough");
     }
 }
 
@@ -4360,4 +4437,156 @@ fn a_renewal_that_lands_after_the_lease_ran_out_is_no_authority() {
         assert_eq!(shell.state.node_authoritative(), holds);
         assert_eq!(shell.state.is_fenced(), !holds, "{effects:?}");
     }
+}
+
+/// A forced restart cuts the work of its cell off once. A socket whose news came
+/// after that stays until the work has ended, and a message on it used to begin
+/// work that nobody cut off any more: the cell stayed on its old code. Now it
+/// waits, like one on a socket that outlives the restart. Those reach the next
+/// isolate in the order in which they came, each once.
+#[test]
+fn a_forced_restart_admits_no_message_any_more() {
+    let mut shell = Shell::new(1, |_| false);
+    shell.start();
+    shell.serve(1, "a");
+    let opens = |websocket, kind| Event::WebSocketOpened {
+        cell: "a".into(),
+        websocket,
+        kind,
+    };
+    let says = |request, websocket| Event::WebSocketRequestAt {
+        request,
+        cell: "a".into(),
+        websocket,
+        now_ms: NOW_MS,
+        now_mono_ms: MONO_MS,
+    };
+    let admitted = |effects: &[Effect]| -> Vec<u64> {
+        let admitted = effects.iter().filter_map(|effect| match effect {
+            Effect::Complete { request, result } => {
+                assert_eq!(result, &Ok(cello_logic::Route::Local));
+                Some(*request)
+            }
+            _ => None,
+        });
+        admitted.collect()
+    };
+    shell.send(opens(7, WebSocketKind::Hibernatable));
+    shell.send(says(2, 7));
+    let effects = shell.send(Event::RestartRuntime {
+        cell: "a".into(),
+        now: true,
+    });
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::CancelCellActivity { requests, .. } if *requests == [2]
+    )));
+
+    shell.send(opens(8, WebSocketKind::Regular));
+    for (request, websocket) in [(3, 8), (4, 7), (5, 7)] {
+        let effects = shell.send(says(request, websocket));
+        assert_eq!(admitted(&effects), [0; 0], "{effects:?}");
+    }
+
+    let effects = shell.send(Event::ActivityFinished { request: 2 });
+    let stop = |effect: &Effect| matches!(effect, Effect::StopRuntime { .. });
+    let stop = effects.iter().position(stop).expect("the restart goes on");
+    assert!(effects[..stop].iter().any(|effect| matches!(
+        effect,
+        Effect::CancelCellActivity { websockets, .. } if *websockets == [8]
+    )));
+    assert_eq!(admitted(&effects[stop..]), [3, 4, 5], "{effects:?}");
+    assert!(shell.state.holds_websocket("a", 7));
+}
+
+/// A node that leaves starts nothing any more, and a cell whose turn to start
+/// comes then goes back to sleep. It used to keep its place in the line until
+/// the next event, which a debug build takes for a broken state.
+#[test]
+fn a_start_that_a_drain_refuses_gives_its_place_back() {
+    let mut cfg = config(4);
+    cfg.max_activations = 1;
+    cfg.max_releases = 1;
+    cfg.idle_isolate_ms = Some(1_000);
+    cfg.idle_evict_ms = Some(60_000);
+    let mut shell = Shell::with_config(
+        |effect| match effect {
+            Effect::StartRuntime { cell, .. } => cell == "b",
+            Effect::EnsureDurable { .. } => true,
+            _ => false,
+        },
+        cfg,
+    );
+    shell.start();
+    shell.serve(1, "a");
+    shell.send(Event::LoadSampled {
+        load: zero_load(1),
+        now_mono_ms: MONO_MS + 1_500,
+    });
+    let parked = cello_logic::Phase::Parked { epoch: 1 };
+    assert_eq!(shell.state.phase("a"), Some(&parked));
+
+    // Another one leaves already, so the drain does not get to this one yet.
+    shell.serve(4, "first");
+    for (request, cell) in [(2, "b"), (3, "a")] {
+        shell.send(Event::RequestAt {
+            request,
+            cell: cell.into(),
+            now_mono_ms: MONO_MS + 1_600,
+        });
+    }
+    let waits = cello_logic::Phase::WaitingActivation;
+    assert_eq!(shell.state.phase("a"), Some(&waits));
+    shell.send(Event::Evict {
+        cell: "first".into(),
+    });
+    shell.send(Event::ReleaseAll);
+    let starts = shell.held.iter().find_map(|effect| match effect {
+        Effect::StartRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+    let op = starts.expect("b starts");
+    let effects = shell.send(Event::RuntimeStarted {
+        op,
+        isolate: None,
+        generation: 0,
+        result: Ok(()),
+    });
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Complete {
+            request: 3,
+            result: Err(RequestError::NodeUnavailable)
+        }
+    )));
+}
+
+/// A cell that restarts has cut off its work, and another one waits for its
+/// place. The eviction used to come first and end the restart, and the next
+/// request called the eviction off: it ran on the isolate that had to go, and
+/// nobody remembered that.
+#[test]
+fn a_restart_comes_before_an_eviction() {
+    let mut shell = Shell::new(1, |effect| matches!(effect, Effect::EnsureDurable { .. }));
+    shell.start();
+    let asks = |request, cell: &str| Event::RequestAt {
+        request,
+        cell: cell.into(),
+        now_mono_ms: MONO_MS,
+    };
+    shell.send(asks(1, "a"));
+    shell.send(Event::RestartRuntime {
+        cell: "a".into(),
+        now: true,
+    });
+    shell.send(asks(2, "b"));
+    let effects = shell.send(Event::ActivityFinished { request: 1 });
+    let at = |wanted: fn(&Effect) -> bool| effects.iter().position(wanted);
+    let starts = at(|effect| matches!(effect, Effect::StartRuntime { cell, .. } if cell == "a"));
+    let leaves = at(|effect| matches!(effect, Effect::EnsureDurable { cell, .. } if cell == "a"));
+    assert!(starts.is_some() && starts < leaves, "{effects:?}");
+    // The next request calls the eviction off, and the new isolate takes it.
+    let effects = shell.send(asks(3, "a"));
+    let served = |effect: &Effect| matches!(effect, Effect::Complete { request: 3, result } if result.is_ok());
+    assert!(effects.iter().any(served), "{effects:?}");
 }

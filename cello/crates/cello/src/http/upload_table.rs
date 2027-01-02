@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): cross-isolate RPC
@@ -88,8 +89,8 @@ pub enum UploadRejection {
 enum UploadTerminal {
     /// The sender closed the origin: the receiver reads EOF.
     Closed,
-    /// The receiver cancelled: the receiver reads EOF and the sender's
-    /// next push is rejected so its pump stops.
+    /// The receiver cancelled: the sender's next push is rejected so its
+    /// pump stops, and a read that comes after all rejects.
     Cancelled,
     /// The origin errored, or the sender is gone (context end, abort,
     /// isolate retirement): the receiver's pull rejects with a
@@ -145,7 +146,7 @@ pub(crate) struct UploadState {
 /// What a pull resolved to: one chunk, or the end of the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PulledChunk {
-    /// Set when the stream ended cleanly (closed origin, or cancelled).
+    /// Set when the stream ended cleanly.
     /// Failures reject the pull instead of resolving.
     pub done: bool,
     pub bytes: Vec<u8>,
@@ -460,14 +461,16 @@ async fn pull_from(upload: &UploadState) -> Result<PulledChunk, String> {
             }
             match inner.terminal {
                 None => {}
-                Some(UploadTerminal::Closed) | Some(UploadTerminal::Cancelled) => {
+                Some(UploadTerminal::Closed) => {
                     inner.eof_observed = true;
                     return Ok(PulledChunk {
                         done: true,
                         bytes: Vec::new(),
                     });
                 }
-                Some(UploadTerminal::Failed) => {
+                // Cancelled too: the source did not end here, and whoever
+                // still reads must not take it for the end.
+                Some(UploadTerminal::Failed) | Some(UploadTerminal::Cancelled) => {
                     return Err(disconnect_error());
                 }
             }
@@ -699,8 +702,7 @@ mod upload_table_tests {
             table.push(ID, chunk("late")).await,
             Err("the receiver cancelled the upload".to_string())
         );
-        let end = table.pull(ID).await.expect("cancelled reads EOF");
-        assert!(end.done);
+        assert_eq!(table.pull(ID).await, Err(disconnect_error()));
     }
 
     #[tokio::test]

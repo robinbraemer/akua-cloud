@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): WebSocket join tokens; joinable targets for loaded-worker 101s (upstream #305); transparent fetch gzip/deflate decode (upstream #238). Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
@@ -7,7 +8,6 @@
 use crate::asyncrt;
 use crate::engine_api::HttpChunkStream;
 use crate::engine_api::HttpResponse;
-use crate::engine_api::HttpResponseWebSocket;
 use crate::engine_api::RequestBody;
 use anyhow::Result;
 use futures_util::StreamExt as _;
@@ -56,6 +56,7 @@ pub(crate) fn http_stream_idle_timeout_ms() -> u64 {
 }
 pub(crate) const HTTP_STREAM_REGISTRATION_CLOSED: &str = "the HTTP stream service is closed";
 const RESPONSE_STREAM_CONSUMER_CANCELED: &str = "response stream consumer canceled";
+const HTTP_STREAM_CANCELLED: &str = "response stream was cancelled before its end";
 const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is already in progress";
 /// Bytes all of one request's tee branches may buffer ahead of their
 /// siblings, in total. Past this the pump fails a copy nobody has read from
@@ -675,9 +676,10 @@ impl HttpStreamService {
         reason: HttpStreamTerminationReason,
     ) -> Result<Option<Vec<u8>>, String> {
         match reason {
-            HttpStreamTerminationReason::Finished | HttpStreamTerminationReason::Cancelled => {
-                Ok(None)
-            }
+            HttpStreamTerminationReason::Finished => Ok(None),
+            // Something took the body away before its end. Only the source
+            // itself may say that it is complete.
+            HttpStreamTerminationReason::Cancelled => Err(HTTP_STREAM_CANCELLED.to_string()),
             HttpStreamTerminationReason::Skewed => Err(HTTP_TEE_SKEW_MESSAGE.to_string()),
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
             HttpStreamTerminationReason::BackgroundExpired => Err(Self::background_expired_error()),
@@ -1088,7 +1090,7 @@ impl HttpStreamService {
                             Ok(Some(bytes))
                         } else {
                             Self::close_locked(&mut state, &mut drain);
-                            Ok(None)
+                            Err(HTTP_STREAM_CANCELLED.to_string())
                         }
                     }
                     Ok(None) => {
@@ -1924,7 +1926,7 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 /// sender lets the pipe task deliver the caller's frames to the loaded
 /// socket. `None` — no target — when the socket is already gone, and the
 /// caller then sees a null webSocket as before.
-fn joinable_worker_target(
+pub(crate) fn joinable_worker_target(
     worker: crate::ws_registry::WorkerWebSocket,
 ) -> Option<crate::engine_api::WsTarget> {
     use crate::ws_registry::{ws_mint_bind_token, ws_registered_scope, ws_stash_join_handoff};
@@ -1943,29 +1945,18 @@ fn joinable_worker_target(
 /// Encode a host response for the JS side. A text body crosses as a
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
-/// for real DO responses. `ws_target` is carried by the paths that can answer
+/// for real DO responses. `caller` is carried by the paths that can answer
 /// with a WebSocket upgrade: a Durable Object call, a service-binding call,
-/// and a loaded-worker fetch.
+/// and a loaded-worker fetch. It is the event that holds the socket then.
 pub(crate) fn encode_http_response_native(
     mut response: HttpResponse,
-    ws_target: bool,
+    caller: Option<&crate::js::SocketHolder>,
     stream_service: &Arc<HttpStreamService>,
 ) -> Result<crate::asyncrt::OpOut, String> {
-    let ws_target_json = if ws_target {
-        let target = match response.websocket.take() {
-            Some(HttpResponseWebSocket::Cell(target)) if target.tunnel.is_none() => {
-                let mut target = target;
-                target.bind = crate::js::ws_mint_bind_token(target.id);
-                Some(target)
-            }
-            Some(HttpResponseWebSocket::Cell(target)) => Some(target),
-            Some(HttpResponseWebSocket::Worker(worker)) => joinable_worker_target(worker),
-            _ => None,
-        };
-        target.and_then(|t| serde_json::to_string(&t).ok())
-    } else {
-        None
-    };
+    let ws_target_json = caller
+        .zip(response.websocket.take())
+        .and_then(|(caller, websocket)| caller.hand_out(websocket))
+        .and_then(|target| serde_json::to_string(&target).ok());
     let (stream_id, body) = if let Some(stream) = response.stream.take() {
         let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(stream))
         else {
@@ -1984,51 +1975,6 @@ pub(crate) fn encode_http_response_native(
             ws_target_json,
         },
     )))
-}
-
-#[allow(dead_code)]
-pub(crate) fn encode_http_response(
-    mut response: HttpResponse,
-    ws_target: bool,
-    stream_service: &Arc<HttpStreamService>,
-) -> Result<String, String> {
-    let mut obj = serde_json::json!({
-        "status": response.status,
-        "headers": response.headers,
-    });
-    if ws_target {
-        let target = match response.websocket.take() {
-            Some(HttpResponseWebSocket::Cell(target)) if target.tunnel.is_none() => {
-                let mut target = target;
-                // Mint the join token the caller's bind (or the next proxy's
-                // pass-through) must present. No metadata — an already
-                // released socket — mints nothing, and the join fails closed.
-                target.bind = crate::js::ws_mint_bind_token(target.id);
-                Some(target)
-            }
-            Some(HttpResponseWebSocket::Cell(target)) => Some(target),
-            // A loaded worker's own 101: the socket lives in the loaded
-            // isolate, so the caller joins it through a bind token plus the
-            // stashed input-queue sender, exactly like a cell target (the
-            // pipe task takes the sender when the caller binds).
-            Some(HttpResponseWebSocket::Worker(worker)) => joinable_worker_target(worker),
-            _ => None,
-        };
-        obj["wsTarget"] = serde_json::json!(target);
-    }
-    if let Some(stream) = response.stream.take() {
-        let Some(stream_id) = stream_service.register_source(HttpStreamSource::Stream(stream))
-        else {
-            return Err(HTTP_STREAM_REGISTRATION_CLOSED.into());
-        };
-        obj["streamId"] = serde_json::json!(stream_id);
-    } else {
-        match std::str::from_utf8(&response.body) {
-            Ok(text) => obj["body"] = serde_json::Value::String(text.into()),
-            Err(_) => obj["bodyBytes"] = serde_json::json!(response.body),
-        }
-    }
-    Ok(obj.to_string())
 }
 
 /// Reclaims a streamed request body if a host dispatch fails before the
@@ -2907,8 +2853,7 @@ pub(crate) fn prepare_http_stream_tee(
                     // finished to the branches: each live one fails with the
                     // termination's error after the bytes it already holds,
                     // so no consumer mistakes dropped bytes for the end of
-                    // the body. `Finished` and `Cancelled` are a clean end
-                    // (the source was closed deliberately), so they stay one.
+                    // the body. Only `Finished` is a clean end.
                     publish_tee_termination(&first, &second, source_id, reason);
                     break;
                 }

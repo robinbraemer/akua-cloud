@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): process.env probe fixture (upstream #296). Apache-2.0.
 import nodeProcess from "node:process";
 import { env as namedEnv } from "node:process";
@@ -65,6 +66,14 @@ export default {
         env: { FEATURE: "1", CELLO_NODE: "spoofed", constructor: "evil-payload", ["__proto__"]: "polluted" },
       }));
       return child.getEntrypoint().fetch(request);
+    }
+    if (new URL(request.url).pathname === "/json") {
+      const names = ["NUMBER", "ON", "NOTHING", "LIST", "OBJECT"];
+      return Response.json({
+        handlerEnv: names.map((name) => [typeof env[name], env[name]]),
+        procEnv: names.map((name) => nodeProcess.env[name]),
+        protoIntact: Object.getPrototypeOf(env.OBJECT) === Object.prototype,
+      });
     }
     return Response.json({
       vars: probe(() => env.FROM_VARS),

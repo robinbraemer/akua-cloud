@@ -3782,8 +3782,8 @@ impl Actor {
                     } else {
                         crate::js::ws_close_scope(&cell, 1012, "service restart");
                     }
+                    crate::ws_registry::ws_disown_closed(&websockets);
                     for websocket in websockets {
-                        crate::js::ws_unregister(websocket);
                         immediate.push_back(Event::WebSocketClosed {
                             cell: cell.clone(),
                             websocket,
@@ -4381,8 +4381,8 @@ impl Actor {
                 // the core it is gone, so the cell is not left believing it
                 // has a socket the node already closed.
                 crate::diagnostic!(
-                    "cello refused an outbound WebSocket for {cell}: the cell is \
-                     leaving this node or the node's outbound pin budget is spent"
+                    "cello refused a WebSocket for {cell}: the cell stopped or is \
+                     leaving this node, or the node's outbound pin budget is spent"
                 );
                 crate::js::ws_unregister(websocket);
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });
@@ -4600,4 +4600,49 @@ type ActorState = State;
 
 fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
     on_event_at(state, now_ms(), crate::asyncrt::mono_ms(), event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cello_logic::Written;
+
+    /// An isolate measures what it leaves once, as it closes the database. A
+    /// try that then failed must not take the measurement with it: the next
+    /// try finds nothing open.
+    #[test]
+    fn a_retried_stop_reports_what_the_first_try_measured() {
+        let mut tries = 0;
+        let stopped = crate::asyncrt::shared_test_runtime().block_on(report_stopped_when_released(
+            1,
+            "c".into(),
+            1,
+            "test",
+            None,
+            |left| {
+                tries += 1;
+                let first = tries == 1;
+                async move {
+                    left.note(if first {
+                        Written::UpTo(7)
+                    } else {
+                        Written::Nothing
+                    });
+                    anyhow::ensure!(!first, "the first try fails");
+                    Ok(())
+                }
+            },
+        ));
+        assert!(
+            matches!(
+                stopped.event,
+                Event::RuntimeStopped {
+                    op: 1,
+                    written: Written::UpTo(7)
+                }
+            ),
+            "{:?}",
+            stopped.event
+        );
+    }
 }

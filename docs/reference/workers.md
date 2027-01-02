@@ -39,7 +39,7 @@ What cello does not know stops the deploy, with the name of the setting. For the
 | `assets` | ✓ | Only through `env.ASSETS.fetch()`, not by themselves. [What to do](../guides/deploy.md#static-files) |
 | `worker_loaders` (Dynamic Workers) | ✓ | |
 | `artifacts` (Git) | ✓ | Creating and listing repositories. The address it returns is only reachable on the machine itself |
-| `vars` | ✓ | Text only, no numbers or objects |
+| `vars` | ✓ | Text, numbers, lists and objects. With several machines, update akua on all of them first: an older one leaves out everything but text, without a word |
 | `limits` | ✓ | `cpu_ms` stops an app that takes longer |
 | `version_metadata` | ✗ | cello wants `id`, `tag` and `timestamp` written in the file, so the usual form is refused |
 | `ai`, `send_email` | ○ | Only with a `service` of your own that does the work |

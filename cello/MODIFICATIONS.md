@@ -8,6 +8,7 @@ This list is generated. `M` is a changed file, `A` a new one. `.github` is left 
 
 ```
 M Cargo.lock
+M Cargo.toml
 M crates/cello/src/actor/effects.rs
 M crates/cello/src/actor/mod.rs
 M crates/cello/src/actor/production.rs
@@ -28,15 +29,21 @@ M crates/cello/src/fleet/dead_node_gc.rs
 M crates/cello/src/fleet/mod.rs
 A crates/cello/src/fleet/peer_clocks.rs
 M crates/cello/src/fleet/peer_probe.rs
+M crates/cello/src/http/http_streams.rs
+M crates/cello/src/http/upload_table.rs
 M crates/cello/src/js/mod.rs
 M crates/cello/src/js/ops/binding_policy.rs
 M crates/cello/src/js/ops/bootstrap.rs
 M crates/cello/src/js/ops/cache_ops.rs
 M crates/cello/src/js/ops/crypto.rs
 A crates/cello/src/js/ops/facet_runs.rs
+M crates/cello/src/js/ops/html_rewriter.rs
 M crates/cello/src/js/ops/modules.rs
 M crates/cello/src/js/ops/storage_ops.rs
 M crates/cello/src/js/ops/tcp.rs
+M crates/cello/src/js/ops/v8_strings.rs
+M crates/cello/src/js/ops/websocket.rs
+M crates/cello/src/js/ops/zlib.rs
 M crates/cello/src/js/shims/harness/01_http_body.js
 M crates/cello/src/js/shims/harness/02_r2_storage.js
 M crates/cello/src/js/shims/harness/03_containers_do_state.js
@@ -46,9 +53,11 @@ M crates/cello/src/js/shims/harness/07_workflows.js
 M crates/cello/src/js/shims/harness/08_globals_events.js
 M crates/cello/src/js/shims/harness/10_oidc.js
 M crates/cello/src/js/shims/web/cache.js
+M crates/cello/src/js/shims/web/url_pattern.js
 M crates/cello/src/lib.rs
 M crates/cello/src/main.rs
 M crates/cello/src/main/cli.rs
+M crates/cello/src/main/peer_tunnel.rs
 M crates/cello/src/main/websocket/mod.rs
 M crates/cello/src/ops/asyncrt.rs
 M crates/cello/src/ops/clean_reload.rs
@@ -57,12 +66,14 @@ M crates/cello/src/ops/machine.rs
 M crates/cello/src/ops/memory.rs
 M crates/cello/src/ops/operator_cell.rs
 M crates/cello/src/ops/staged_invoke.rs
+M crates/cello/src/runtime/cell_dispatch.rs
 M crates/cello/src/runtime/cell_host.rs
 M crates/cello/src/runtime/cell_runtime.rs
 M crates/cello/src/runtime/engine_api.rs
 M crates/cello/src/runtime/facet_streams.rs
 M crates/cello/src/runtime/generation.rs
 M crates/cello/src/runtime/host_channels.rs
+M crates/cello/src/runtime/isolate_pipe.rs
 M crates/cello/src/runtime/mod.rs
 A crates/cello/src/runtime/open_work.rs
 M crates/cello/src/runtime/pool.rs
@@ -72,6 +83,9 @@ M crates/cello/src/store/local_store.rs
 M crates/cello/src/store/storage/mod.rs
 M crates/cello/src/store/storage/tests.rs
 M crates/cello/src/wake/format.rs
+M crates/cello/src/ws/mod.rs
+M crates/cello/src/ws/registry.rs
+A crates/cello/src/ws/unjoined.rs
 M crates/cello/tests/common/mod.rs
 M crates/cello/tests/fetch_streams/fetch_streaming_upload_conformance.rs
 M crates/cello/tests/fetch_streams/response_stream_budget_conformance.rs
@@ -83,7 +97,12 @@ A crates/cello/tests/fixtures/buffers/worker.js
 A crates/cello/tests/fixtures/buffers/wrangler.json
 A crates/cello/tests/fixtures/critical-section/worker.js
 A crates/cello/tests/fixtures/critical-section/wrangler.json
+A crates/cello/tests/fixtures/do-across/worker.js
+A crates/cello/tests/fixtures/do-across/wrangler.json
+M crates/cello/tests/fixtures/do-sql-boolean/worker.js
 M crates/cello/tests/fixtures/do-ws/worker.js
+M crates/cello/tests/fixtures/env-probe/worker.js
+M crates/cello/tests/fixtures/env-probe/wrangler.json
 A crates/cello/tests/fixtures/facet-abort/worker.js
 A crates/cello/tests/fixtures/facet-abort/wrangler.json
 M crates/cello/tests/fixtures/facet-reset/worker.js
@@ -99,6 +118,7 @@ M crates/cello/tests/fixtures/stream-budget/index.js
 M crates/cello/tests/fixtures/woken-outbound/worker.js
 A crates/cello/tests/fixtures/ws-dial/worker.js
 A crates/cello/tests/fixtures/ws-dial/wrangler.json
+M crates/cello/tests/ops_lifecycle/env_probe_conformance.rs
 M crates/cello/tests/ops_lifecycle/main.rs
 A crates/cello/tests/ops_lifecycle/open_work_conformance.rs
 M crates/cello/tests/ops_lifecycle/shutdown_children_conformance.rs
@@ -108,10 +128,13 @@ A crates/cello/tests/runtime_rpc/app_ends_server_conformance.rs
 M crates/cello/tests/runtime_rpc/main.rs
 M crates/cello/tests/runtime_rpc/woken_outbound_conformance.rs
 M crates/cello/tests/staged_activation.rs
+A crates/cello/tests/staged_activation/every_order.rs
 A crates/cello/tests/storage_services/buffers_conformance.rs
 A crates/cello/tests/storage_services/co_hosted_scripts_conformance.rs
 A crates/cello/tests/storage_services/critical_section_conformance.rs
 M crates/cello/tests/storage_services/d1_concurrency_conformance.rs
+M crates/cello/tests/storage_services/do_remote_conformance.rs
+M crates/cello/tests/storage_services/do_sql_boolean_compat.rs
 A crates/cello/tests/storage_services/facet_abort_conformance.rs
 M crates/cello/tests/storage_services/facet_reset_conformance.rs
 M crates/cello/tests/storage_services/facet_storage_isolation.rs

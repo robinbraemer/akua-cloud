@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 //
 // Modified by Ryuz Corp (Cello): Durable Object SQL boolean bind type (#154).
@@ -314,6 +315,11 @@ fn absent_compatibility_date_keeps_integer() {
         "2**53 must bind as INTEGER"
     );
     assert_eq!(text(&edge, &["bigVal"]), "9007199254740992");
+    assert_eq!(
+        edge["ends"],
+        serde_json::json!([true, true, true]),
+        "infinities and -0"
+    );
     assert_eq!(
         text(&edge, &["blobTy"]),
         "blob",

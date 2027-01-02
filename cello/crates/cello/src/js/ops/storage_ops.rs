@@ -473,7 +473,7 @@ pub(super) fn op_sql_ingest(
         }),
         Err(error) => serde_json::json!({ "error": error }),
     };
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &out.to_string()).into());
 }
 /// `__sql_cursor_start(cell, query, bindsJson, byteBinds)` — open a native SQL
 /// cursor and hand back its first row.
@@ -538,8 +538,10 @@ pub(super) fn op_sql_cursor_start(
                 }
             } else if value.is_number() {
                 let n = value.number_value(scope).unwrap_or(f64::NAN);
-                if !n.is_finite() {
-                    out.push(rusqlite::types::Value::Null);
+                // An infinity and a negative zero are REAL values like any
+                // other. SQLite itself turns a NaN into NULL.
+                if !n.is_finite() || (n == 0.0 && n.is_sign_negative()) {
+                    out.push(rusqlite::types::Value::Real(n));
                 } else if n.abs() > 9_007_199_254_740_991.0 {
                     // Large numbers (e.g. 2**53 = 9007199254740992) must keep
                     // the exact JSON-derived SQLite INTEGER/REAL encoding and
@@ -732,7 +734,7 @@ pub(super) fn op_sql_cursor_start(
             set(scope, "cursorId", cursor_id);
             let names = v8::Array::new(scope, columns.len() as i32);
             for (index, name) in columns.iter().enumerate() {
-                let name = v8::String::new(scope, name).unwrap();
+                let name = v8_strings::app_text(scope, name);
                 names.set_index(scope, index as u32, name.into());
             }
             set(scope, "columns", names.into());
@@ -806,7 +808,7 @@ fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
     } else {
         format!("SQL error: {error}")
     };
-    let message = v8::String::new(scope, &text).unwrap();
+    let message = v8_strings::app_text(scope, &text);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
@@ -852,7 +854,7 @@ fn sql_value_to_v8<'s>(
         // value SQLite had stored. Both cursor ops read this arm, so row 1 and
         // row 2 of one result set report the same value.
         storage::SqlValue::Real(f) => v8::Number::new(scope, f).into(),
-        storage::SqlValue::Text(text) => v8::String::new(scope, &text).unwrap().into(),
+        storage::SqlValue::Text(text) => v8_strings::app_text(scope, &text).into(),
         // An ArrayBuffer, because that is what the `_decode` closure produced
         // from `{__cello_bytes: [...]}`. The bytes move into the backing store
         // without a copy, as `bytes_value` in `js.rs` does; a store the budget
@@ -980,7 +982,7 @@ pub(super) fn op_d1_run(
     };
     let request = args.get(1).to_rust_string_lossy(scope);
     let out = storage::d1_run_json(&cell, &request);
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    rv.set(v8_strings::app_text(scope, &out).into());
 }
 pub(super) fn op_storage_transaction_control(
     scope: &mut v8::PinScope,
@@ -1170,7 +1172,7 @@ pub(super) fn op_storage_sync_list_next(
                 return;
             };
             let pair = v8::Array::new(scope, 2);
-            let key = v8::String::new(scope, &key).unwrap();
+            let key = v8_strings::app_text(scope, &key);
             pair.set_index(scope, 0, key.into());
             pair.set_index(scope, 1, decoded);
             rv.set(pair.into());
@@ -1625,7 +1627,7 @@ pub(super) fn throw_storage_error(
     operation: &str,
     error: impl std::fmt::Display,
 ) {
-    let message = v8::String::new(scope, &format!("storage.{operation}: {error}")).unwrap();
+    let message = v8_strings::app_text(scope, &format!("storage.{operation}: {error}"));
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
@@ -1640,7 +1642,7 @@ pub(super) fn op_storage_delete_all(
     };
     let delete_alarm = args.get(1).boolean_value(scope);
     if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
-        let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
+        let message = v8_strings::app_text(scope, &format!("deleteAll: {error}"));
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     }

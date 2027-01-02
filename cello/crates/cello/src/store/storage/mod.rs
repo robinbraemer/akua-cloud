@@ -6093,9 +6093,11 @@ fn store_sql_critical_error(scope: &str, error: &str) {
     }
 }
 
-/// Drop the puts the object has queued and roll back its open transaction,
-/// because the object is reset: the events it still runs end with it.
+/// Drop the puts the object has queued, roll back its open transaction, and
+/// disconnect its sockets, because the object is reset: the events it still
+/// runs end with it, and none of its own may begin.
 pub(crate) fn discard_uncommitted(scope: &str) {
+    crate::ws_registry::ws_disown(scope);
     drop_queued_puts(scope);
     let _ = transaction_control(scope, "rollback", false, "");
     dbs(|d| {

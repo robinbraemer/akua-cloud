@@ -1321,6 +1321,25 @@ mod deploy_tests {
     }
 
     #[tokio::test]
+    async fn a_deploy_refuses_what_no_server_could_load() {
+        let bucket = Bucket::for_test();
+        let mut refused = 0;
+        for depth in 90..140 {
+            let mut manifest = secret_manifest("deep", &format!("v{depth}"), "TOKEN", "value");
+            let deep = (0..depth).fold(json!(1), |value, _| json!([value]));
+            manifest.raw_metadata["bindings"][0]["json"] = deep;
+            let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+            let prefix = format!("deploy/deep/{}", manifest.version);
+            let published = publish_version_manifest(&bucket, &prefix, &manifest, &bytes).await;
+            let loads = read_identified_manifest(&bucket, "deep", &manifest.version, &prefix).await;
+            let stored = loads.expect("whatever is stored can be read").is_some();
+            assert_eq!(published.is_ok(), stored, "{depth} levels");
+            refused += usize::from(!stored);
+        }
+        assert!((1..50).contains(&refused), "refused {refused} of 50");
+    }
+
+    #[tokio::test]
     async fn version_identity_covers_crons_and_manifests_are_immutable() {
         let dir = tempfile::tempdir().unwrap();
         let config = deploy_secrets_project(

@@ -409,6 +409,61 @@ fn redeploy(node: &Node) {
     assert!(answer.contains("\"adopted\""), "{answer}");
 }
 
+/// A socket of the object `name`, which accepts it with `accept()`.
+fn connect(node: &Node, name: &str) -> TcpStream {
+    let mut socket =
+        TcpStream::connect(("127.0.0.1", node.server.port())).expect("the node listens");
+    socket
+        .write_all(
+            format!(
+                "GET /fetch/{name} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("the handshake is written");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).expect("an answer");
+        head.extend(byte);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"), "{head:?}");
+    socket
+}
+
+/// A deploy disconnects such a socket. What its client still says until it
+/// hears of that is not for the new object, which never accepted it.
+#[test]
+fn a_deploy_leaves_the_new_object_no_stranger() {
+    let node = Node::start(&[TOKEN]);
+    let (before, _) = node.read("talks");
+    let mut socket = connect(&node, "talks");
+    let mut says = socket.try_clone().expect("a second handle");
+    let talks = std::thread::spawn(move || {
+        // A masked text frame of one letter, until nobody listens any more.
+        while says.write_all(&[0x81, 0x81, 0, 0, 0, 0, b'x']).is_ok() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    redeploy(&node);
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(node.read("talks"), (before + 1, Vec::new()));
+    }
+    let mut heard = Vec::new();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a timeout");
+    let _ = socket.read_to_end(&mut heard);
+    // A close frame begins with its length and the code.
+    let code = heard.get(2..4).map(|code| [code[0], code[1]]);
+    assert_eq!(code.map(u16::from_be_bytes), Some(1012), "{heard:?}");
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    talks.join().expect("the client ends");
+}
+
 /// Soon after a deploy the host is patient with an object it wants to restart:
 /// an open WebSocket may hold it back for a minute. A reset must not wait.
 #[test]
@@ -417,18 +472,7 @@ fn a_late_abort_does_not_wait_for_a_websocket_after_a_deploy() {
     node.read("abort");
     redeploy(&node);
     node.read("abort");
-    let mut socket =
-        TcpStream::connect(("127.0.0.1", node.server.port())).expect("the node listens");
-    socket
-        .write_all(
-            b"GET /fetch/abort HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
-              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-              Sec-WebSocket-Version: 13\r\n\r\n",
-        )
-        .expect("the handshake is written");
-    let mut head = [0; 12];
-    socket.read_exact(&mut head).expect("an answer");
-    assert_eq!(&head, b"HTTP/1.1 101");
+    let _socket = connect(&node, "abort");
     let before = node.read("abort").0;
     node.get("/start/abort?ms=300");
     std::thread::sleep(Duration::from_millis(600));

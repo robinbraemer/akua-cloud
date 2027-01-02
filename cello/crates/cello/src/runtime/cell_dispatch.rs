@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified by Ryuz Corp (Cello): D1 export operator-ingress marker.
 
@@ -353,10 +354,15 @@ async fn dispatch_local_fetch(
             body_guard.disarm();
             if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
                 accepted = Some(target.clone());
-                // workerd applies this check in the object's own response
-                // path, so the caller's `stub.fetch()` rejects whichever
-                // node the caller runs on.
-                anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
+            }
+            // workerd applies this check in the object's own response path, so
+            // the caller's `stub.fetch()` rejects whichever node the caller
+            // runs on.
+            anyhow::ensure!(
+                upgrade || response.websocket.is_none(),
+                "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}"
+            );
+            if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
                 let (cell, hibernatable) = crate::js::ws_core_registration(target);
                 let kind = if hibernatable {
                     WebSocketKind::Hibernatable

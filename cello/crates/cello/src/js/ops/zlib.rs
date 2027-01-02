@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! zlib: the one-shot `__zlib` op and the streaming compression backend.
@@ -155,10 +156,10 @@ pub(super) fn op_zlib(
         }
         Err(error) => {
             if let Some(exceeded) = error.downcast_ref::<OutputLimitExceeded>() {
-                let message = v8::String::new(scope, &exceeded.to_string()).unwrap();
+                let message = v8_strings::app_text(scope, &exceeded.to_string());
                 scope.throw_exception(v8::Exception::range_error(scope, message));
             } else {
-                let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
+                let message = v8_strings::app_text(scope, &format!("zlib: {error}"));
                 let exception = v8::Exception::error(scope, message);
                 scope.throw_exception(exception);
             }
@@ -767,7 +768,7 @@ fn zlib_stream_return(
             }
         }
         Err(error) => {
-            let message = v8::String::new(scope, &error.to_string()).unwrap();
+            let message = v8_strings::app_text(scope, &error.to_string());
             let exception = v8::Exception::type_error(scope, message);
             scope.throw_exception(exception);
         }

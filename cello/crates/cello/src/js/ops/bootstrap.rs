@@ -800,8 +800,9 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
 /// Copy the worker's string vars into `globalThis.process.env`, in place.
 ///
 /// Runs before the user module evaluates, so module-scope reads see the
-/// same values the handler's `env` argument carries. Only string entries
-/// cross: bindings are objects, and `process.env` is string-to-string.
+/// same values the handler's `env` argument carries. `process.env` is
+/// string-to-string, so a var that is no string crosses as its JSON, and
+/// bindings, which are objects, never cross.
 /// Gated on the `nodejs_compat` (or explicit populate) flag — without it
 /// `process.env` stays empty, as before. The object is mutated, never
 /// replaced, so a `node:process` named import bound at link time stays live.
@@ -822,7 +823,11 @@ pub(super) fn populate_process_env(scope: &mut v8::PinScope, config: &WorkerConf
         if name == "__proto__" || name == "constructor" || name == "prototype" {
             continue;
         }
-        lines.push_str(&format!("__pe[{name:?}] = {value:?};\n"));
+        let value = match value {
+            serde_json::Value::String(text) => format!("{text:?}"),
+            json => format!("JSON.stringify({})", js_json_literal(json)),
+        };
+        lines.push_str(&format!("__pe[{name:?}] = {value};\n"));
     }
     lines.push_str("}\n");
     run_internal_snippet(scope, &lines).ok_or_else(|| anyhow!("process.env install failed"))?;
@@ -859,6 +864,14 @@ pub(super) fn populate_loader_process_env(
         .call(tc, receiver, &[bytes, reserved.into()])
         .ok_or_else(|| anyhow!("loader process.env install: {}", exc!(tc)))?;
     Ok(())
+}
+
+/// The JavaScript expression for a JSON value. Parsed rather than pasted: a
+/// `__proto__` key is an ordinary one in JSON, and sets the prototype in an
+/// object literal.
+fn js_json_literal(value: &serde_json::Value) -> String {
+    let text = serde_json::Value::String(value.to_string());
+    format!("JSON.parse({text})")
 }
 
 pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
@@ -988,7 +1001,11 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
             ));
         }
         for (name, value) in vars {
-            lines.push_str(&format!("e[{:?}] = {:?};\n", name, value));
+            let value = match value {
+                serde_json::Value::String(text) => format!("{text:?}"),
+                json => js_json_literal(json),
+            };
+            lines.push_str(&format!("e[{name:?}] = {value};\n"));
         }
         // The node's own identity, after every deployment binding: the one
         // per-node value a bundle may learn, read-only (denoland/celld#219).

@@ -1,3 +1,4 @@
+// Modified from ryuzcorp/cello 0f9b2b1. See MODIFICATIONS.md.
 // Modified by Ryuz Corp (Cello): cross-node handler-failure shape (#226).
 // Apache-2.0.
 
@@ -40,9 +41,10 @@ use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn fixture_dir() -> PathBuf {
+fn fixture_dir(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/do-ws")
+        .join("tests/fixtures")
+        .join(name)
         .canonicalize()
         .expect("fixture exists")
 }
@@ -574,7 +576,7 @@ fn across_nodes(a: &TestNode, b: &TestNode, endpoint: &str) -> Result<(Value, Va
 
 #[test]
 fn a_handler_failure_keeps_its_shape_across_nodes() {
-    let fixture = fixture_dir();
+    let fixture = fixture_dir("do-ws");
     let project = fixture_tempdir("cello-do-remote-");
     copy_dir(&fixture, project.path());
     deploy_fixture(project.path());
@@ -696,4 +698,193 @@ fn a_handler_failure_keeps_its_shape_across_nodes() {
         "shape mismatches:\n{}",
         failures.join("\n")
     );
+}
+
+fn two_nodes(project: &Path) -> (TestNode, TestNode) {
+    copy_dir(&fixture_dir("do-across"), project);
+    deploy_fixture(project);
+    let store = project.join(".cello/dev/objects.sqlite3");
+    (
+        TestNode::boot(project, &store, "across-test-a"),
+        TestNode::boot(project, &store, "across-test-b"),
+    )
+}
+
+/// An application must not notice where its object lives: whatever a Worker
+/// and an object on the same node see of each other, they see across nodes.
+fn same_on_either_node(endpoint: &str) -> Value {
+    let project = fixture_tempdir("cello-do-across-");
+    let (a, b) = two_nodes(project.path());
+    let (local, cross_node) = across_nodes(&a, &b, endpoint)
+        .unwrap_or_else(|see| panic!("no instance crossed nodes; saw {see:?}"));
+    assert!(local["saw"].is_object(), "the route saw nothing: {local}");
+    assert_eq!(
+        serde_json::to_string_pretty(&local["saw"]).unwrap(),
+        serde_json::to_string_pretty(&cross_node["saw"]).unwrap(),
+        "left: same node, right: across nodes"
+    );
+    local["saw"].clone()
+}
+
+/// A Worker that fetches an upgrade and accepts the socket itself.
+#[test]
+fn a_worker_keeps_a_websocket_to_an_object_on_another_node() {
+    same_on_either_node("/socket");
+}
+
+/// A Worker that sends and is done in the same breath. Nothing it sent may be
+/// lost, and the object learns that the Worker is gone: the host may not have
+/// joined the two ends yet, so this repeats for the race.
+#[test]
+fn the_last_message_of_a_worker_arrives_before_its_end() {
+    const TIMES: usize = 60;
+    let project = fixture_tempdir("cello-do-across-");
+    let (a, b) = two_nodes(project.path());
+    let (local, cross_node) = across_nodes(&a, &b, "/seen")
+        .unwrap_or_else(|see| panic!("no instance crossed nodes; saw {see:?}"));
+    for asked in [local, cross_node] {
+        let node = if text(&asked, &["caller"]) == a.name {
+            &a
+        } else {
+            &b
+        };
+        let name = text(&asked, &["name"]);
+        for _ in 0..TIMES {
+            route(&node.public, &format!("/leave?name={name}")).expect("the Worker answers");
+        }
+        let (mut messages, mut ends) = (0, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ends < TIMES && Instant::now() < deadline {
+            let answer = route(&node.public, &format!("/seen?name={name}")).expect("it answers");
+            for saw in answer["saw"].as_array().expect("a list") {
+                messages += usize::from(saw == "the last message");
+                ends += usize::from(*saw == serde_json::json!([1001, "request ended", true]));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            (messages, ends),
+            (TIMES, TIMES),
+            "messages and ends the object saw, Worker on {}, object on {}",
+            node.name,
+            text(&asked, &["throwerNode"])
+        );
+    }
+}
+
+/// The other end of an upgrade belongs to whoever was handed it. A request that
+/// never accepts it takes it along when it ends, and the object learns it. An
+/// object may accept it in a later call.
+#[test]
+fn a_websocket_nobody_accepted_ends_with_its_request() {
+    const TIMES: usize = 20;
+    let project = fixture_tempdir("cello-do-across-");
+    let (a, b) = two_nodes(project.path());
+    let (local, cross_node) = across_nodes(&a, &b, "/seen")
+        .unwrap_or_else(|see| panic!("no instance crossed nodes; saw {see:?}"));
+    let gone = serde_json::json!([
+        1006,
+        "WebSocket disconnected without sending Close frame.",
+        false
+    ]);
+    for asked in [local, cross_node] {
+        let node = if text(&asked, &["caller"]) == a.name {
+            &a
+        } else {
+            &b
+        };
+        let name = text(&asked, &["name"]);
+        let ask = |endpoint: &str| {
+            route(&node.public, &format!("{endpoint}?name={name}")).expect("the Worker answers")
+        };
+        ask("/hold");
+        for _ in 0..TIMES {
+            ask("/unjoined");
+        }
+        let mut ends = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ends < 2 * TIMES && Instant::now() < deadline {
+            for saw in ask("/seen")["saw"].as_array().expect("a list") {
+                ends += usize::from(*saw == gone);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let place = format!("Worker on {}, {asked}", node.name);
+        assert_eq!(ends, 2 * TIMES, "ends the object saw, {place}");
+        assert_eq!(ask("/join")["saw"], "echo late", "{place}");
+    }
+}
+
+/// A name is any text, and it has to reach the other node.
+#[test]
+fn an_object_with_any_name_answers_on_another_node() {
+    let saw = same_on_either_node("/names");
+    let expected = serde_json::json!({
+        "müller": [true, 6, "echo hi"],
+        "🙂": [true, 2, "echo hi"],
+        "two\nlines": [true, 9, "echo hi"],
+        "a\0b": [true, 3, "echo hi"],
+        "a%20b": [true, 5, "echo hi"],
+        "tail ": [true, 5, "echo hi"],
+        "tab\t": [true, 4, "echo hi"],
+    });
+    assert_eq!(saw, expected);
+}
+
+/// A reset replaces an object, and nothing the old one left with others may
+/// reach the new one: its sockets end, and a callback that still comes around
+/// finds no storage. All of it as workerd answers.
+#[test]
+fn a_reset_object_leaves_nothing_that_still_reaches_it() {
+    let gone = serde_json::json!([
+        1006,
+        "WebSocket disconnected without sending Close frame.",
+        false
+    ]);
+    let refused = "Cannot perform I/O on behalf of a different Durable Object";
+    let saw = same_on_either_node("/reset");
+    assert_eq!(saw["/regular"], gone);
+    assert_eq!(saw["/hibernate"], gone);
+    assert_eq!(saw["dialed"], serde_json::json!([gone]));
+    assert_eq!(saw["port"], serde_json::json!([refused, "/hibernate"]));
+}
+
+/// Streams to random plans, in both directions: chunk sizes, a slow reader,
+/// one that leaves, a source that fails or never ends, an object that keeps
+/// the stream and reads it in its next call. Each one ends once, whole or with
+/// an error, and no source outlives its reader.
+#[test]
+fn a_stream_arrives_whole_or_breaks_off() {
+    let project = fixture_tempdir("cello-do-across-");
+    copy_dir(&fixture_dir("do-across"), project.path());
+    deploy_fixture(project.path());
+    let store = project.path().join(".cello/dev/objects.sqlite3");
+    let node = TestNode::boot(project.path(), &store, "streams-test");
+    for seed in 1..=5 {
+        let path = format!("/streams?name=streams&seed={seed}&count=40");
+        let answer = route(&node.public, &path).expect("the Worker answers");
+        assert_eq!(answer["saw"], serde_json::json!([]), "seed {seed}");
+    }
+    // What workerd answers, too.
+    let twice = route(&node.public, "/stream-twice?name=streams").expect("it answers");
+    let locked = "TypeError: The ReadableStream has been locked to a reader.";
+    assert_eq!(twice["saw"], serde_json::json!([3, locked]));
+    // The Worker leaves while the object reads: an error, not an end.
+    route(&node.public, "/stream-leave?name=streams&id=left").expect("it answers");
+    let read = source_end(&node, "streams", "left");
+    assert_eq!(
+        (&read["end"], &read["wrong"]),
+        (&"error".into(), &0.into()),
+        "{read}"
+    );
+}
+
+/// What `drain` in the fixture reports for the stream `id`, once it does.
+fn source_end(node: &TestNode, name: &str, id: &str) -> Value {
+    let path = format!("/source-end?name={name}&id={id}");
+    let seen = poll_until("the end of a stream", Duration::from_secs(20), || {
+        let answer = route(&node.public, &path).ok()?;
+        (!answer["saw"].is_null()).then(|| answer["saw"].to_string())
+    });
+    serde_json::from_str(&seen).expect("it was JSON")
 }

@@ -2901,6 +2901,7 @@ const __wsSyncState = (state) => {
     state.readyState = 1;
   }
 };
+const __wsUnjoinedFinalizer = new FinalizationRegistry(__ws_release_target);
 globalThis.WebSocket = class WebSocket extends EventTarget {
   #s;
   static #expose = (__wsHooks = {
@@ -3006,6 +3007,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       // response passed straight back out is left alone.
       state.polled = true;
       state.target = boundTarget;
+      // A request ends with everything it was handed. An object keeps its
+      // end of an upgrade until nobody can reach it any more.
+      if (__currentActorScope()) {
+        const kept = JSON.stringify(boundTarget);
+        __ws_keep_target(kept);
+        __wsUnjoinedFinalizer.register(this, kept);
+      }
     }
     if (dialed) {
       const standard = __cell.compat?.websocketStandardUrlAndExtensions === true;

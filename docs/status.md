@@ -90,6 +90,7 @@ An order, not a promise. There are no dates.
 - **A stream that an object keeps for later is empty then.** If a Worker passes a stream to an object, and the object reads it only in a later call, it gets zero bytes and a clean end, without an error: 50 of 50 on a Mac. At Cloudflare's workerd everything arrives. So start reading the stream in the same call that brings it. A fix is being worked on.
 - **A stream that is sent a second time arrives empty.** If a Worker passes the same stream to an object twice, the second one ends at once without an error: 100 of 100 on a Mac. The first one is complete. At Cloudflare's workerd the second call fails, as it should. Use `tee()` if you need a stream twice. A fix is being worked on.
 - `unhandledrejection` events never arrive. Tools that report errors miss them.
+- **Half of a group of writes can stay if the CPU limit hits in between.** If an object writes several things without an `await` in between, Cloudflare stores all of them or none. Here, with `storage.kv.put()` and `sql.exec()`, what was written before the limit hit stays. Everything inside `transactionSync()` is all or nothing, so use it for writes that belong together. A fix is planned.
 - `txn.rollback()` does not exist. Throw an error in the transaction instead. If your code catches the error of the missing call, everything the transaction wrote stays.
 - Secrets cannot be set.
 - A sleeping Durable Object gives back its JavaScript, not everything. A little memory and a few open files stay for each one.

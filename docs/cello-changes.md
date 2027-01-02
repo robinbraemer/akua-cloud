@@ -56,7 +56,7 @@ The power cuts were staged: we took away the files that could be missing afterwa
 An object can be stopped at any moment: by `ctx.abort()`, at its CPU or memory limit, by `process.exit()`, by a new version or a restart. We let a test make up programs and stop them at random, and went through 95 combinations of reason and transaction by hand.
 
 - **An open transaction ends with the request that opened it.** Before, it stayed open. Later requests wrote into it and were confirmed, and after a crash all of that was gone.
-- **Nothing of the old object reaches the new one.** Each life of an object in memory has a number of its own. A request with an old number can neither write nor send. The same holds for a facet after `facets.abort()`. One way is still open: [an open WebSocket](status.md#known-limits).
+- **Nothing of the old object reaches the new one.** Each life of an object in memory has a number of its own. A request with an old number can neither write nor send. The same holds for a facet after `facets.abort()`. Two ways are still open: [an open WebSocket, and a function that the object gave away](status.md#known-limits).
 - **The object answers again.** Before, a stopped request could keep its place in the line, and everybody behind it waited for good.
 - **A failed transaction takes back everything,** also `delete()`, `deleteAll()` and alarms in `transactionSync()`.
 - **A `put()` without `await` counts where it stands,** so nothing is sent before it is safe.
